@@ -11,6 +11,7 @@ mod set;
 
 pub(super) use dispatch::access_contract;
 pub(super) use family::{AccessSourceFamily, AccessSourceParts, EqualityIndexKind};
+pub(super) use leaf::ordered_range_cost;
 
 #[cfg(test)]
 mod tests;

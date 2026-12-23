@@ -235,7 +235,7 @@ fn access_order_range_direction_candidate_rejects_non_matching_shapes() {
         multi_order_keys(),
     );
 
-    assert!(!label_order.has_order_elision_candidate());
+    assert!(label_order.has_order_elision_candidate());
     assert!(!label_order.has_range_direction_candidate());
     assert!(!edge_scan_order.has_order_elision_candidate());
     assert!(!edge_scan_order.has_range_direction_candidate());

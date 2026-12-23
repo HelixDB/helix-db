@@ -60,7 +60,7 @@ impl optimizer::OptimizerRule for AccessPipelineOrderRule {
             }
             _ => {}
         }
-        match access_order_satisfaction(&order) {
+        match access_order_satisfaction(&order, input.indexes) {
             AccessOrderSatisfaction::Satisfied(access) if &access != pipeline.access() => {
                 support::access_pipeline_result(access, pipeline.ops().to_vec())
             }

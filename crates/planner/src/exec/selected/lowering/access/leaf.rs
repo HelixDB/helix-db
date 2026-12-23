@@ -74,6 +74,7 @@ impl ExecutableDagBuilder<'_> {
             | physical::PhysicalAccess::RuntimeInput
             | physical::PhysicalAccess::LabelScan
             | physical::PhysicalAccess::RangeIndex
+            | physical::PhysicalAccess::OrderedRange
             | physical::PhysicalAccess::VectorSearch
             | physical::PhysicalAccess::TextSearch
             | physical::PhysicalAccess::HybridSearch
@@ -165,6 +166,7 @@ impl ExecutableDagBuilder<'_> {
             | physical::PhysicalAccess::RuntimeInput
             | physical::PhysicalAccess::LabelScan
             | physical::PhysicalAccess::RangeIndex
+            | physical::PhysicalAccess::OrderedRange
             | physical::PhysicalAccess::VectorSearch
             | physical::PhysicalAccess::TextSearch
             | physical::PhysicalAccess::HybridSearch

@@ -37,6 +37,7 @@ pub(super) fn hard_cardinality_upper_bound(source: &NodeAccessPlan) -> Option<us
                     .map(|upper| sum.saturating_add(upper))
             })
         }
+        NodeAccessPlan::OrderedRange { scope, .. } => scope.hard_cardinality_upper_bound(),
         NodeAccessPlan::FromParam { .. }
         | NodeAccessPlan::FromVar { .. }
         | NodeAccessPlan::AllScan
@@ -82,7 +83,8 @@ pub(super) fn secondary_set_eligible(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
-        | NodeAccessPlan::BranchResidualUnion(_) => false,
+        | NodeAccessPlan::BranchResidualUnion(_)
+        | NodeAccessPlan::OrderedRange { .. } => false,
     }
 }
 
@@ -117,7 +119,8 @@ pub(super) fn set_canonicalization_candidate(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
-        | NodeAccessPlan::BranchResidualUnion(_) => false,
+        | NodeAccessPlan::BranchResidualUnion(_)
+        | NodeAccessPlan::OrderedRange { .. } => false,
     }
 }
 
@@ -148,7 +151,8 @@ pub(super) fn set_subsumption_candidate(source: &NodeAccessPlan) -> bool {
         | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
-        | NodeAccessPlan::BranchResidualUnion(_) => false,
+        | NodeAccessPlan::BranchResidualUnion(_)
+        | NodeAccessPlan::OrderedRange { .. } => false,
     }
 }
 
@@ -221,6 +225,10 @@ pub(super) fn direct_label(plan: &NodeAccessPlan) -> Option<&ir::NonEmptyString>
             ..
         }
         | NodeAccessPlan::RangeIndex {
+            key: catalog::ScopedPropertyDirectionKey { label, .. },
+            ..
+        }
+        | NodeAccessPlan::OrderedRange {
             key: catalog::ScopedPropertyDirectionKey { label, .. },
             ..
         }

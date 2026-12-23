@@ -232,7 +232,7 @@ fn rewrite_order(
         }
         _ => {}
     }
-    match rules::access::access_order_satisfaction(&order) {
+    match rules::access::access_order_satisfaction(&order, indexes) {
         rules::access::AccessOrderSatisfaction::Satisfied(rewritten) if &rewritten != access => {
             Some(rewritten)
         }

@@ -66,6 +66,7 @@ impl ExecutableDagBuilder<'_> {
             | ir::NodeAccessPlan::LabelScan { .. }
             | ir::NodeAccessPlan::EqualityIndex { .. }
             | ir::NodeAccessPlan::RangeIndex { .. }
+            | ir::NodeAccessPlan::OrderedRange { .. }
             | ir::NodeAccessPlan::VectorSearch { .. }
             | ir::NodeAccessPlan::TextSearch { .. }
             | ir::NodeAccessPlan::HybridSearch { .. } => {

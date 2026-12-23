@@ -4,7 +4,7 @@ use super::super::support::{
     access_pipeline_op, access_window_stream_contract, estimated_rows_after_op,
     physical_pipeline_from_first_and_rest, stream_pipeline_op_contract, with_cardinality,
 };
-use super::source::access_path_contract;
+use super::source::{access_path_contract, access_path_contract_with_demand};
 
 pub(in crate::rules) fn access_filter_pipeline_contract(
     filter: &logical::AccessFilter,
@@ -122,7 +122,8 @@ pub(in crate::rules) fn access_pipeline_physical_contract(
     properties::DeliveredProperties,
     cost::CostVector,
 ) {
-    let access = access_path_contract(pipeline.access(), storage, stats);
+    let demand_limit = pipeline_ordered_range_demand(pipeline, storage);
+    let access = access_path_contract_with_demand(pipeline.access(), demand_limit, storage, stats);
     let first = access_pipeline_op(pipeline.access(), access.access);
     let mut rest = Vec::new();
     let mut delivered = access.delivered;
@@ -176,4 +177,95 @@ pub(in crate::rules) fn access_pipeline_physical_contract(
         delivered,
         total_cost,
     )
+}
+
+fn pipeline_ordered_range_demand(
+    pipeline: &logical::AccessPipeline,
+    storage: &cost::StorageCostProfile,
+) -> Option<u64> {
+    let is_ordered_range = match pipeline.access() {
+        logical::AccessPath::Node(path) => {
+            matches!(
+                path.source().as_ref(),
+                ir::NodeAccessPlan::OrderedRange { .. }
+            )
+        }
+        logical::AccessPath::Edge(path) => {
+            matches!(
+                path.source().as_ref(),
+                ir::EdgeAccessPlan::OrderedRange { .. }
+            )
+        }
+    };
+    if !is_ordered_range {
+        return None;
+    }
+    let mut has_filter = false;
+    let mut skip_offset = 0_u64;
+    for op in pipeline.ops() {
+        match op {
+            logical::StreamPipelineOp::Order { ordering }
+                if exec::access_delivers_order(pipeline.access(), ordering) => {}
+            logical::StreamPipelineOp::Filter { .. }
+            | logical::StreamPipelineOp::Grep { .. }
+            | logical::StreamPipelineOp::IndexMembership { .. } => {
+                has_filter = true;
+            }
+            logical::StreamPipelineOp::Variable { .. } | logical::StreamPipelineOp::Distinct => {}
+            logical::StreamPipelineOp::Skip {
+                count: ir::StreamBoundPlan::Literal(count),
+            } => {
+                skip_offset = skip_offset.saturating_add(*count as u64);
+            }
+            logical::StreamPipelineOp::Limit {
+                count: ir::StreamBoundPlan::Literal(count),
+            } => {
+                let upper = skip_offset.saturating_add(*count as u64);
+                return Some(if has_filter {
+                    upper.saturating_mul(4)
+                } else {
+                    upper
+                });
+            }
+            logical::StreamPipelineOp::Limit {
+                count: ir::StreamBoundPlan::Expr(_),
+            }
+            | logical::StreamPipelineOp::Range {
+                range: ir::StreamRangePlan::Dynamic(_),
+            } => {
+                return Some(storage.default_range_index_rows.as_rows());
+            }
+            logical::StreamPipelineOp::Window { window } => {
+                if let Some(end) = window.end() {
+                    let upper = skip_offset.saturating_add(end as u64);
+                    return Some(if has_filter {
+                        upper.saturating_mul(4)
+                    } else {
+                        upper
+                    });
+                }
+                skip_offset = skip_offset.saturating_add(window.start() as u64);
+            }
+            logical::StreamPipelineOp::Range {
+                range: ir::StreamRangePlan::Literal(range),
+            } => {
+                let upper = skip_offset.saturating_add(range.end() as u64);
+                return Some(if has_filter {
+                    upper.saturating_mul(4)
+                } else {
+                    upper
+                });
+            }
+            logical::StreamPipelineOp::Skip {
+                count: ir::StreamBoundPlan::Expr(_),
+            }
+            | logical::StreamPipelineOp::Order { .. }
+            | logical::StreamPipelineOp::Expand { .. }
+            | logical::StreamPipelineOp::VectorSearch { .. }
+            | logical::StreamPipelineOp::TextSearch { .. }
+            | logical::StreamPipelineOp::HybridSearch { .. }
+            | logical::StreamPipelineOp::VariableWrite { .. } => break,
+        }
+    }
+    None
 }

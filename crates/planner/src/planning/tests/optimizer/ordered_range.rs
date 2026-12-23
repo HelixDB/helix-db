@@ -273,15 +273,479 @@ fn orders_the_range_index_cannot_deliver_keep_their_sort() {
         vec![("$id", Order::Asc), ("age", Order::Asc)],
         vec![("name", Order::Asc), ("$id", Order::Asc)],
     ] {
-        let plan = executable_traversal(
+        for traversal in [
             g().n_with_label_where("User", Predicate::gt("age", 0))
                 .order_by_multiple(orderings.clone())
                 .limit(10),
+            g().n_with_label("User")
+                .order_by_multiple(orderings.clone())
+                .limit(10),
+        ] {
+            let plan = executable_traversal(traversal, ctx(indexes.clone()));
+            assert!(
+                has_exec_op_family(&plan, ExecOpFamily::Order),
+                "{orderings:?} must sort: {plan:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unfiltered_label_order_by_with_limit_uses_ordered_range_index_for_nodes_and_edges() {
+    let id_asc = || ("$id", Order::Asc);
+    for physical in [RangeIndexDirection::Asc, RangeIndexDirection::Desc] {
+        for order in [Order::Asc, Order::Desc] {
+            let expected_iteration =
+                if (physical == RangeIndexDirection::Asc) == (order == Order::Asc) {
+                    crate::ir::RangeScanIteration::Forward
+                } else {
+                    crate::ir::RangeScanIteration::Reverse
+                };
+            let node_indexes = IndexCatalogSnapshot::default().with_node_range(
+                ScopedPropertyDirectionKey::try_new("Doc", "created_at", physical).unwrap(),
+            );
+            let edge_indexes = IndexCatalogSnapshot::default().with_edge_range(
+                ScopedPropertyDirectionKey::try_new("LINK", "weight", physical).unwrap(),
+            );
+            let node_ctx = ctx(node_indexes);
+            let edge_ctx = ctx(edge_indexes);
+
+            let node_cases = [
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by("created_at", order)
+                            .limit(20),
+                        node_ctx.clone(),
+                    ),
+                    Some(20),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by("created_at", order)
+                            .limit(20)
+                            .id(),
+                        node_ctx.clone(),
+                    ),
+                    Some(20),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by("created_at", order)
+                            .limit(20)
+                            .values(vec!["created_at"]),
+                        node_ctx.clone(),
+                    ),
+                    Some(20),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by_multiple(vec![("created_at", order), id_asc()])
+                            .skip(5)
+                            .limit(15),
+                        node_ctx.clone(),
+                    ),
+                    Some(20),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by_multiple(vec![("created_at", order), id_asc()])
+                            .range(10, 25),
+                        node_ctx.clone(),
+                    ),
+                    Some(25),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .dedup()
+                            .order_by("created_at", order)
+                            .limit(20),
+                        node_ctx.clone(),
+                    ),
+                    Some(20),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by("created_at", order)
+                            .dedup()
+                            .limit(20),
+                        node_ctx.clone(),
+                    ),
+                    Some(20),
+                ),
+                (
+                    executable_traversal(
+                        g().n_with_label("Doc")
+                            .order_by("created_at", order)
+                            .limit(StreamBound::expr(Expr::param("k"))),
+                        node_ctx.clone(),
+                    ),
+                    None,
+                ),
+            ];
+
+            for (plan, static_bound) in node_cases {
+                assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+                assert_no_exec_op_family(&plan, ExecOpFamily::Distinct);
+                let access = first_exec_access(&plan);
+                match static_bound {
+                    Some(bound) => assert!(
+                        matches!(
+                            access,
+                            ExecAccessPlan::Limited(limited)
+                                if matches!(
+                                    limited.limit(),
+                                    crate::exec::ExecAccessLimit::Static(limit)
+                                        if limit.get() == bound
+                                )
+                        ),
+                        "{physical:?}/{order:?}: {plan:#?}"
+                    ),
+                    None => assert!(
+                        matches!(
+                            access,
+                            ExecAccessPlan::Limited(limited)
+                                if matches!(limited.limit(), crate::exec::ExecAccessLimit::Dynamic(_))
+                        ),
+                        "{physical:?}/{order:?}: {plan:#?}"
+                    ),
+                }
+                assert!(
+                    matches!(
+                        unwrapped_first_exec_access(&plan),
+                        ExecAccessPlan::Node(ExecNodeAccessPlan::OrderedRange {
+                            key,
+                            iteration,
+                            scope: crate::exec::ExecNodeOrderedRangeScope::Label(label),
+                            ..
+                        }) if key.property == "created_at"
+                            && key.direction == physical
+                            && *iteration == expected_iteration
+                            && label == "Doc"
+                    ),
+                    "{physical:?}/{order:?}: {plan:#?}"
+                );
+                let diagnostics = crate::diagnostics::analyze(&plan, &node_ctx);
+                assert_eq!(
+                    diagnostics
+                        .statistics
+                        .node_accesses
+                        .reverse_range_index_scans,
+                    usize::from(expected_iteration == crate::ir::RangeScanIteration::Reverse),
+                    "{physical:?}/{order:?}: {plan:#?}"
+                );
+            }
+
+            let edge_cases = [
+                (
+                    executable_traversal(
+                        g().e_with_label("LINK").order_by("weight", order).limit(12),
+                        edge_ctx.clone(),
+                    ),
+                    12,
+                ),
+                (
+                    executable_traversal(
+                        g().e_with_label("LINK")
+                            .dedup()
+                            .order_by_multiple(vec![("weight", order), id_asc()])
+                            .range(4, 16)
+                            .id(),
+                        edge_ctx.clone(),
+                    ),
+                    16,
+                ),
+            ];
+            for (plan, bound) in edge_cases {
+                assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+                assert_no_exec_op_family(&plan, ExecOpFamily::Distinct);
+                assert!(
+                    matches!(
+                        first_exec_access(&plan),
+                        ExecAccessPlan::Limited(limited)
+                            if matches!(
+                                limited.limit(),
+                                crate::exec::ExecAccessLimit::Static(limit)
+                                    if limit.get() == bound
+                            )
+                    ),
+                    "{physical:?}/{order:?}: {plan:#?}"
+                );
+                assert!(
+                    matches!(
+                        unwrapped_first_exec_access(&plan),
+                        ExecAccessPlan::Edge(crate::exec::ExecEdgeAccessPlan::OrderedRange {
+                            key,
+                            iteration,
+                            scope: crate::exec::ExecEdgeOrderedRangeScope::Label(label),
+                            ..
+                        }) if key.property == "weight"
+                            && key.direction == physical
+                            && *iteration == expected_iteration
+                            && label == "LINK"
+                    ),
+                    "{physical:?}/{order:?}: {plan:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unfiltered_order_by_prefers_forward_matching_physical_range_direction() {
+    let indexes = IndexCatalogSnapshot::default()
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("Doc", "created_at", RangeIndexDirection::Asc)
+                .unwrap(),
+        )
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("Doc", "created_at", RangeIndexDirection::Desc)
+                .unwrap(),
+        );
+    for (order, expected_direction) in [
+        (Order::Asc, RangeIndexDirection::Asc),
+        (Order::Desc, RangeIndexDirection::Desc),
+    ] {
+        let plan = executable_traversal(
+            g().n_with_label("Doc")
+                .order_by("created_at", order)
+                .limit(20),
+            ctx(indexes.clone()),
+        );
+        assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+        assert!(
+            matches!(
+                unwrapped_first_exec_access(&plan),
+                ExecAccessPlan::Node(ExecNodeAccessPlan::OrderedRange {
+                    key,
+                    iteration: crate::ir::RangeScanIteration::Forward,
+                    ..
+                }) if key.direction == expected_direction
+            ),
+            "{order:?}: {plan:#?}"
+        );
+    }
+}
+
+#[test]
+fn unfiltered_order_by_with_residual_filter_uses_ordered_range_without_pushing_limit_past_filter() {
+    let indexes = IndexCatalogSnapshot::default().with_node_range(
+        ScopedPropertyDirectionKey::try_new("Doc", "created_at", RangeIndexDirection::Asc).unwrap(),
+    );
+    let plan = executable_traversal(
+        g().n_with_label_where("Doc", Predicate::neq("status", "deleted"))
+            .order_by("created_at", Order::Desc)
+            .limit(20),
+        ctx(indexes),
+    );
+    assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+    assert!(has_exec_op_family(&plan, ExecOpFamily::Filter), "{plan:#?}");
+    assert!(
+        has_exec_op_family(&plan, ExecOpFamily::Limit)
+            || has_exec_op_family(&plan, ExecOpFamily::Range),
+        "{plan:#?}"
+    );
+    assert!(
+        !matches!(first_exec_access(&plan), ExecAccessPlan::Limited(_)),
+        "limit must not bypass residual filter: {plan:#?}"
+    );
+    assert!(
+        matches!(
+            unwrapped_first_exec_access(&plan),
+            ExecAccessPlan::Node(ExecNodeAccessPlan::OrderedRange {
+                key,
+                iteration: crate::ir::RangeScanIteration::Reverse,
+                scope: crate::exec::ExecNodeOrderedRangeScope::Label(label),
+                ..
+            }) if key.property == "created_at" && label == "Doc"
+        ),
+        "{plan:#?}"
+    );
+}
+
+#[test]
+fn is_not_null_and_has_key_use_pure_range_index_all_for_order_by() {
+    let indexes = IndexCatalogSnapshot::default()
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("Doc", "created_at", RangeIndexDirection::Asc)
+                .unwrap(),
+        )
+        .with_edge_range(
+            ScopedPropertyDirectionKey::try_new("LINK", "weight", RangeIndexDirection::Desc)
+                .unwrap(),
+        );
+    for order in [Order::Asc, Order::Desc] {
+        for predicate in [
+            Predicate::is_not_null("created_at"),
+            Predicate::has_key("created_at"),
+        ] {
+            let plan = executable_traversal(
+                g().n_with_label_where("Doc", predicate.clone())
+                    .order_by("created_at", order)
+                    .limit(20),
+                ctx(indexes.clone()),
+            );
+            assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+            assert_no_exec_op_family(&plan, ExecOpFamily::Filter);
+            assert_no_exec_op_family(&plan, ExecOpFamily::Limit);
+            assert!(
+                matches!(
+                    unwrapped_first_exec_access(&plan),
+                    ExecAccessPlan::Node(ExecNodeAccessPlan::RangeIndex {
+                        key,
+                        range: crate::ir::IndexRange::All,
+                        ..
+                    }) if key.property == "created_at"
+                ),
+                "{order:?}/{predicate:?}: {plan:#?}"
+            );
+        }
+        for predicate in [
+            Predicate::is_not_null("weight"),
+            Predicate::has_key("weight"),
+        ] {
+            let plan = executable_traversal(
+                g().e_with_label_where("LINK", predicate.clone())
+                    .order_by("weight", order)
+                    .limit(10),
+                ctx(indexes.clone()),
+            );
+            assert_no_exec_op_family(&plan, ExecOpFamily::Order);
+            assert_no_exec_op_family(&plan, ExecOpFamily::Filter);
+            assert!(
+                matches!(
+                    unwrapped_first_exec_access(&plan),
+                    ExecAccessPlan::Edge(crate::exec::ExecEdgeAccessPlan::RangeIndex {
+                        key,
+                        range: crate::ir::IndexRange::All,
+                        ..
+                    }) if key.property == "weight"
+                ),
+                "{order:?}/{predicate:?}: {plan:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_range_cost_model_guards_unbounded_and_selective_sources() {
+    let mut indexes = IndexCatalogSnapshot::default()
+        .with_node_eq(ScopedPropertyKey::try_new("Doc", "tenant").unwrap())
+        .with_text(
+            crate::catalog::SearchIndexKey::try_new(
+                crate::catalog::ElementKind::Node,
+                "Doc",
+                "body",
+            )
+            .unwrap(),
+            crate::catalog::SearchIndexScope::Unscoped,
+        )
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("Doc", "created_at", RangeIndexDirection::Asc)
+                .unwrap(),
+        );
+    indexes.node_eq.insert(
+        ScopedPropertyKey::try_new("Doc", "slug").unwrap(),
+        crate::catalog::NodeEqualityIndexMeta::try_new("node_eq:Doc:slug")
+            .unwrap()
+            .with_uniqueness(crate::catalog::IndexUniqueness::Unique),
+    );
+
+    for order in [Order::Asc, Order::Desc] {
+        let plan = executable_traversal(
+            g().n_with_label("Doc").order_by("created_at", order),
             ctx(indexes.clone()),
         );
         assert!(
             has_exec_op_family(&plan, ExecOpFamily::Order),
-            "{orderings:?} must sort: {plan:#?}"
+            "unbounded {order:?} should keep explicit sort: {plan:#?}"
+        );
+        assert!(
+            matches!(
+                unwrapped_first_exec_access(&plan),
+                ExecAccessPlan::Node(ExecNodeAccessPlan::LabelScan { .. })
+            ),
+            "unbounded {order:?} should keep LabelScan: {plan:#?}"
+        );
+    }
+
+    let selective_eq = executable_traversal(
+        g().n_with_label_where("Doc", Predicate::eq("tenant", "rare"))
+            .order_by("created_at", Order::Desc)
+            .limit(20),
+        ctx(indexes.clone()),
+    );
+    assert!(
+        has_exec_op_family(&selective_eq, ExecOpFamily::Order),
+        "selective equality should keep explicit sort: {selective_eq:#?}"
+    );
+    assert!(
+        !matches!(
+            unwrapped_first_exec_access(&selective_eq),
+            ExecAccessPlan::Node(ExecNodeAccessPlan::OrderedRange { .. })
+        ),
+        "selective equality must not switch to OrderedRange: {selective_eq:#?}"
+    );
+
+    let broad_context = PlannerContext {
+        stats: StatsSnapshot::default()
+            .with_node_label_cardinality(NonEmptyString::new("Doc").unwrap(), 100_000)
+            .with_node_eq_cardinality(ScopedPropertyKey::try_new("Doc", "tenant").unwrap(), 50_000),
+        ..ctx(indexes.clone())
+    };
+    let broad_eq = executable_traversal(
+        g().n_with_label_where("Doc", Predicate::eq("tenant", "common"))
+            .order_by("created_at", Order::Desc)
+            .limit(20),
+        broad_context,
+    );
+    assert_no_exec_op_family(&broad_eq, ExecOpFamily::Order);
+    assert!(
+        matches!(
+            unwrapped_first_exec_access(&broad_eq),
+            ExecAccessPlan::Node(ExecNodeAccessPlan::OrderedRange {
+                scope: crate::exec::ExecNodeOrderedRangeScope::Set(_),
+                iteration: crate::ir::RangeScanIteration::Reverse,
+                ..
+            })
+        ),
+        "broad equality with limit should pick OrderedRange: {broad_eq:#?}"
+    );
+
+    for traversal in [
+        g().n_with_label_where("Doc", Predicate::eq("slug", "hello"))
+            .order_by("created_at", Order::Desc)
+            .limit(20),
+        g().n(NodeRef::ids(vec![1, 2, 3]))
+            .order_by("created_at", Order::Desc)
+            .limit(20),
+        g().text_search_nodes("Doc", "body", "rust", 50, None)
+            .order_by("created_at", Order::Desc)
+            .limit(20),
+    ] {
+        let plan = executable_traversal(traversal, ctx(indexes.clone()));
+        let uses_ordered_range = plan.steps().as_ref().iter().any(|step| {
+            let crate::exec::ExecOp::Access { plan } = &step.op else {
+                return false;
+            };
+            let mut source = plan.as_ref();
+            while let ExecAccessPlan::Limited(limited) = source {
+                source = limited.source();
+            }
+            matches!(
+                source,
+                ExecAccessPlan::Node(ExecNodeAccessPlan::OrderedRange { .. })
+            )
+        });
+        assert!(
+            !uses_ordered_range,
+            "point/unique/text source must not become OrderedRange: {plan:#?}"
         );
     }
 }

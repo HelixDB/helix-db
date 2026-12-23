@@ -1691,3 +1691,87 @@ async fn full_input_adapters_reject_invalid_shapes_under_zero_demand() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn unfiltered_ordered_range_desc_limit_reads_bounded_entries_and_records() {
+    use helix_ast::index::RangeIndexDirection;
+    use helix_planner::{catalog, properties};
+    use std::sync::atomic::Ordering;
+
+    for (direction, iteration) in [
+        (RangeIndexDirection::Asc, ir::RangeScanIteration::Reverse),
+        (RangeIndexDirection::Desc, ir::RangeScanIteration::Forward),
+    ] {
+        let db_name = format!("ordered-range-bounded-reads-{direction:?}");
+        let cfg = match direction {
+            RangeIndexDirection::Asc => {
+                test_support::in_memory_config(&db_name).with_range_index("Doc", "created_at")
+            }
+            RangeIndexDirection::Desc => {
+                test_support::in_memory_config(&db_name).with_range_desc_index("Doc", "created_at")
+            }
+        };
+        let db = test_support::open_db_with_config(cfg).await;
+        let mut write = helix_ast::batch::write_batch();
+        let mut expected_vars = Vec::new();
+        for idx in 0..400_i64 {
+            let props = if idx % 20 == 0 {
+                Vec::new()
+            } else {
+                vec![("created_at", helix_ast::value::PropertyInput::from(idx))]
+            };
+            let var = format!("d{idx}");
+            if idx >= 395 {
+                expected_vars.push(var.clone());
+            }
+            write = write.var_as(&var, helix_ast::traversal::g().add_n("Doc", props));
+        }
+        let seeded = db
+            .query(helix_ast::query::QueryRequest::write(
+                write.returning(expected_vars.clone()),
+            ))
+            .await
+            .unwrap();
+        let expected_top = expected_vars
+            .iter()
+            .rev()
+            .map(|var| seeded[var][0]["$id"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+
+        let key =
+            catalog::ScopedPropertyDirectionKey::try_new("Doc", "created_at", direction).unwrap();
+        let index_name = format!("node_range:Doc:created_at:{direction:?}");
+        let access = exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::OrderedRange {
+            index: catalog::NodeRangeIndexMeta::new(test_support::name(&index_name)),
+            key,
+            iteration,
+            scope: exec::ExecNodeOrderedRangeScope::Label(test_support::name("Doc")),
+        })
+        .limited_by(exec::ExecAccessLimit::Static(
+            properties::PositiveUsize::new(5).unwrap(),
+        ));
+
+        let mut ctx = ExecutionContext::new(&db, context::ParamBindings::default());
+        let actual = ctx.execute_access(&access).await.unwrap();
+        assert_eq!(
+            actual,
+            ExecutionValue::Stream(
+                expected_top
+                    .into_iter()
+                    .map(|id| ExecutionRow::current(ElementRef::Node(id)))
+                    .collect()
+            )
+        );
+        let visited = ctx.range_reads.entries.load(Ordering::Relaxed);
+        let auth_reads = ctx.range_reads.reads.load(Ordering::Relaxed);
+        assert!(
+            visited <= 15,
+            "{direction:?}: expected O(5) entries visited, got {visited}"
+        );
+        assert!(
+            auth_reads <= 15,
+            "{direction:?}: expected O(5) authoritative reads, got {auth_reads}"
+        );
+        db.close().await.unwrap();
+    }
+}

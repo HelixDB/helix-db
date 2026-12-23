@@ -803,12 +803,19 @@ fn rule_schedule_routes_access_order_feature_candidates() {
 
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_order_expr(
+            ir::NodeAccessPlan::AllScan,
+            order_keys("age", helix_ast::traversal::Order::Asc),
+        ))),
+        ["any", "order_broad"]
+    );
+    assert_eq!(
+        rule_ids(schedule.rules_for_expr(&access_order_expr(
             ir::NodeAccessPlan::LabelScan {
                 label: ir::NonEmptyString::new("User").unwrap(),
             },
             order_keys("age", helix_ast::traversal::Order::Asc),
         ))),
-        ["any", "order_broad"]
+        ["any", "elision", "order_broad"]
     );
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_order_expr(

@@ -22,6 +22,9 @@ pub(crate) fn node_range_ordering(plan: &ir::NodeAccessPlan) -> properties::Deli
     if matches!(plan, ir::NodeAccessPlan::HybridSearch { .. }) {
         return properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
     }
+    if let ir::NodeAccessPlan::OrderedRange { key, iteration, .. } = plan {
+        return range_ordering(key, *iteration);
+    }
     match exec::node_secondary_set(plan) {
         Some(
             exec::ExecNodeSecondarySetPlan::Range(driver)
@@ -34,6 +37,9 @@ pub(crate) fn node_range_ordering(plan: &ir::NodeAccessPlan) -> properties::Deli
 pub(crate) fn edge_range_ordering(plan: &ir::EdgeAccessPlan) -> properties::DeliveredOrdering {
     if matches!(plan, ir::EdgeAccessPlan::HybridSearch { .. }) {
         return properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
+    }
+    if let ir::EdgeAccessPlan::OrderedRange { key, iteration, .. } = plan {
+        return range_ordering(key, *iteration);
     }
     match exec::edge_secondary_set(plan) {
         Some(
@@ -65,19 +71,35 @@ pub(crate) fn access_delivers_order(
 /// whose remaining membership work is fully represented by index inputs.
 pub(crate) fn range_access_can_push_limit(access: &logical::AccessPath) -> bool {
     match access {
-        logical::AccessPath::Node(path) => match exec::node_secondary_set(path.source().as_ref()) {
-            Some(exec::ExecNodeSecondarySetPlan::Range(_)) => true,
-            Some(exec::ExecNodeSecondarySetPlan::OrderedIntersect { filters, .. }) => {
-                filters.iter().all(node_index_membership)
-            }
-            _ => false,
+        logical::AccessPath::Node(path) => match path.source().as_ref() {
+            ir::NodeAccessPlan::OrderedRange { scope, .. } => match scope.as_ref().as_ref() {
+                ir::NodeAccessPlan::LabelScan { .. } => true,
+                other => exec::node_secondary_set(other)
+                    .as_ref()
+                    .is_some_and(node_index_membership),
+            },
+            source => match exec::node_secondary_set(source) {
+                Some(exec::ExecNodeSecondarySetPlan::Range(_)) => true,
+                Some(exec::ExecNodeSecondarySetPlan::OrderedIntersect { filters, .. }) => {
+                    filters.iter().all(node_index_membership)
+                }
+                _ => false,
+            },
         },
-        logical::AccessPath::Edge(path) => match exec::edge_secondary_set(path.source().as_ref()) {
-            Some(exec::ExecEdgeSecondarySetPlan::Range(_)) => true,
-            Some(exec::ExecEdgeSecondarySetPlan::OrderedIntersect { filters, .. }) => {
-                filters.iter().all(edge_index_membership)
-            }
-            _ => false,
+        logical::AccessPath::Edge(path) => match path.source().as_ref() {
+            ir::EdgeAccessPlan::OrderedRange { scope, .. } => match scope.as_ref().as_ref() {
+                ir::EdgeAccessPlan::LabelScan { .. } => true,
+                other => exec::edge_secondary_set(other)
+                    .as_ref()
+                    .is_some_and(edge_index_membership),
+            },
+            source => match exec::edge_secondary_set(source) {
+                Some(exec::ExecEdgeSecondarySetPlan::Range(_)) => true,
+                Some(exec::ExecEdgeSecondarySetPlan::OrderedIntersect { filters, .. }) => {
+                    filters.iter().all(edge_index_membership)
+                }
+                _ => false,
+            },
         },
     }
 }
@@ -116,12 +138,14 @@ pub(crate) fn executable_range_ordering(
 ) -> properties::DeliveredOrdering {
     match plan {
         exec::ExecAccessPlan::Limited(limited) => executable_range_ordering(limited.source()),
-        exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::RangeIndex {
-            key, iteration, ..
-        })
-        | exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::RangeIndex {
-            key, iteration, ..
-        }) => range_ordering(key, *iteration),
+        exec::ExecAccessPlan::Node(
+            exec::ExecNodeAccessPlan::RangeIndex { key, iteration, .. }
+            | exec::ExecNodeAccessPlan::OrderedRange { key, iteration, .. },
+        )
+        | exec::ExecAccessPlan::Edge(
+            exec::ExecEdgeAccessPlan::RangeIndex { key, iteration, .. }
+            | exec::ExecEdgeAccessPlan::OrderedRange { key, iteration, .. },
+        ) => range_ordering(key, *iteration),
         exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::SecondarySet {
             set:
                 exec::ExecNodeSecondarySetPlan::Range(driver)

@@ -63,6 +63,19 @@ pub enum ExecEdgeAccessPlan {
         #[serde(default)]
         iteration: ir::RangeScanIteration,
     },
+    /// Rows of `scope` ordered by a range index, including rows missing the
+    /// indexed property in full `ORDER BY` total order.
+    OrderedRange {
+        /// Index metadata.
+        index: catalog::EdgeRangeIndexMeta,
+        /// Indexed property key and direction.
+        key: catalog::ScopedPropertyDirectionKey,
+        /// Traversal within the physical lane.
+        #[serde(default)]
+        iteration: ir::RangeScanIteration,
+        /// Label-scoped rows ordered by the index.
+        scope: ExecEdgeOrderedRangeScope,
+    },
     /// V2-aware secondary-ID set evaluated before row materialization.
     SecondarySet {
         /// Logical secondary-index set contract.
@@ -108,6 +121,29 @@ pub enum ExecEdgeAccessPlan {
         /// Predicate every returned row satisfies.
         residual: ir::PredicatePlan,
     },
+}
+
+/// Rows an ordered range scan over an edge label draws from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecEdgeOrderedRangeScope {
+    /// Every edge with the label.
+    Label(ir::NonEmptyString),
+    /// A secondary-index set on the label.
+    Set(ExecEdgeSecondarySetPlan),
+}
+
+impl ExecEdgeOrderedRangeScope {
+    /// Build the executable scope for an ordered range scan.
+    pub(crate) fn of(scope: &ir::EdgeAccessPlan) -> Self {
+        match scope {
+            ir::EdgeAccessPlan::LabelScan { label } => Self::Label(label.clone()),
+            scope => Self::Set(
+                exec::edge_secondary_set(scope)
+                    .expect("an ordered range scope is a label scan or an index-only set"),
+            ),
+        }
+    }
 }
 
 /// Rows a edge substring filter draws its candidates from.

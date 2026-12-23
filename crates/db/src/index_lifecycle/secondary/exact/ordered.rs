@@ -577,6 +577,10 @@ impl OrderedRangeCursor {
         self
     }
 
+    pub(crate) fn into_membership(self) -> Vec<bitmap::Bitmap> {
+        self.membership
+    }
+
     /// Accept only rows every `residual` admits, checked on the record read
     /// that verifies each scanned entry. The first [`Self::next`] races the
     /// [raced](ResidualRange::raced) ones, as

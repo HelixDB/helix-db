@@ -38,7 +38,9 @@ impl optimizer::OptimizerRule for AccessOrderRule {
             AccessOrderRangeDirectionRewrite::Rewritten(access) => {
                 AccessOrderSatisfaction::Satisfied(access)
             }
-            AccessOrderRangeDirectionRewrite::NotApplicable => access_order_satisfaction(order),
+            AccessOrderRangeDirectionRewrite::NotApplicable => {
+                access_order_satisfaction(order, input.indexes)
+            }
         };
         let AccessOrderSatisfaction::Satisfied(access) = candidate else {
             return optimizer::RuleResult::NotApplicable;
