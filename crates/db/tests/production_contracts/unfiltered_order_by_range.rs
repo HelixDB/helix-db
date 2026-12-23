@@ -1,7 +1,9 @@
 //! Unfiltered `orderBy(p, Asc|Desc).limit(K)` parity against unindexed full scans.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use db::query_service::HelixQueryService;
 use db::{HelixDB, HelixDbSource};
 use helix_ast::batch;
 use helix_ast::expr::{Expr, Predicate, StreamBound};
@@ -480,4 +482,171 @@ async fn unfiltered_order_by_observes_staged_writes_updates_and_deletes_in_write
     );
 
     db.close().await.expect("ryw fixture closes");
+}
+
+#[tokio::test]
+async fn set_scoped_ordered_range_matches_full_scan_and_reports_intersection_diagnostics() {
+    let db = HelixDB::open(HelixDbSource::InMemory {
+        database: "set-scoped-order-by-parity".to_owned(),
+    })
+    .await
+    .expect("set-scoped parity fixture opens");
+
+    let mut write = batch::write_batch();
+    for idx in 0..48 {
+        let tenant = format!("t{}", idx % 6);
+        let mut props = vec![
+            ("tenant", PropertyInput::from(tenant)),
+            (
+                "flag",
+                PropertyInput::from(if idx % 5 == 0 { "skip" } else { "keep" }),
+            ),
+        ];
+        if idx % 4 != 0 {
+            props.push(("k", PropertyInput::from(((idx * 7) % 11) as i64)));
+        }
+        write = write.var_as(&format!("n_{idx}"), traversal::g().add_n("Scoped", props));
+    }
+    for idx in 0..36 {
+        let from = format!("n_{idx}");
+        let to = format!("n_{}", idx + 1);
+        let tenant = format!("t{}", idx % 6);
+        let mut props = vec![
+            ("tenant", PropertyInput::from(tenant)),
+            (
+                "flag",
+                PropertyInput::from(if idx % 5 == 0 { "skip" } else { "keep" }),
+            ),
+        ];
+        if idx % 3 != 0 {
+            props.push(("w", PropertyInput::from(((idx * 5) % 9) as i64)));
+        }
+        write = write.var_as(
+            &format!("e_{idx}"),
+            traversal::g()
+                .n(NodeRef::var(from))
+                .add_e("SCOPED_REL", NodeRef::var(to), props),
+        );
+    }
+    db.query(QueryRequest::write(write.returning(Vec::<String>::new())))
+        .await
+        .expect("set-scoped parity dataset commits");
+
+    let broad_tenants: Vec<String> = (0..64).map(|i| format!("t{i}")).collect();
+    let broad_pred =
+        || Predicate::is_in("tenant", PropertyValue::StringArray(broad_tenants.clone()));
+    let absent_tenants: Vec<String> = (100..164).map(|i| format!("t{i}")).collect();
+    let absent_pred =
+        || Predicate::is_in("tenant", PropertyValue::StringArray(absent_tenants.clone()));
+
+    let mut queries = Vec::new();
+    for order in [Order::Asc, Order::Desc] {
+        let tag = match order {
+            Order::Asc => "asc",
+            Order::Desc => "desc",
+        };
+        for (scope_tag, pred) in [("broad", broad_pred()), ("absent", absent_pred())] {
+            for limit in [0_usize, 1, 5, 12, 50] {
+                queries.push((
+                    format!("node_{scope_tag}_{tag}_limit_{limit}"),
+                    traversal::g()
+                        .n_with_label_where("Scoped", pred.clone())
+                        .order_by("k", order)
+                        .limit(limit)
+                        .id(),
+                    None,
+                ));
+            }
+            queries.push((
+                format!("node_{scope_tag}_{tag}_skip_limit"),
+                traversal::g()
+                    .n_with_label_where("Scoped", pred.clone())
+                    .order_by_multiple(vec![("k", order), ("$id", Order::Asc)])
+                    .skip(3)
+                    .limit(6)
+                    .id(),
+                None,
+            ));
+            queries.push((
+                format!("node_{scope_tag}_{tag}_residual"),
+                traversal::g()
+                    .n_with_label_where(
+                        "Scoped",
+                        Predicate::and(vec![pred.clone(), Predicate::neq("flag", "skip")]),
+                    )
+                    .order_by("k", order)
+                    .limit(8)
+                    .id(),
+                None,
+            ));
+            queries.push((
+                format!("edge_{scope_tag}_{tag}_limit_10"),
+                traversal::g()
+                    .e_with_label_where("SCOPED_REL", pred.clone())
+                    .order_by("w", order)
+                    .limit(10)
+                    .id(),
+                None,
+            ));
+        }
+    }
+
+    let before = run_suite(&db, &queries).await;
+
+    for (spec, label) in [
+        (IndexSpec::node_equality("Scoped", "tenant"), "Scoped"),
+        (IndexSpec::node_range("Scoped", "k"), "Scoped"),
+        (
+            IndexSpec::edge_equality("SCOPED_REL", "tenant"),
+            "SCOPED_REL",
+        ),
+        (IndexSpec::edge_range("SCOPED_REL", "w"), "SCOPED_REL"),
+    ] {
+        create_active_index(&db, spec, label).await;
+    }
+
+    let after = run_suite(&db, &queries).await;
+    for (name, expected) in &before {
+        let actual = &after[name];
+        assert_eq!(
+            actual, expected,
+            "set-scoped ordered range diverged from full-scan orderBy for {name}"
+        );
+    }
+
+    let db = Arc::new(db);
+    let response = HelixQueryService::new(Arc::clone(&db))
+        .execute_query(QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "node_out",
+                    traversal::g()
+                        .n_with_label_where("Scoped", broad_pred())
+                        .order_by("k", Order::Desc)
+                        .limit(5)
+                        .id(),
+                )
+                .var_as(
+                    "edge_out",
+                    traversal::g()
+                        .e_with_label_where("SCOPED_REL", broad_pred())
+                        .order_by("w", Order::Desc)
+                        .limit(5)
+                        .id(),
+                )
+                .returning(["node_out", "edge_out"]),
+        ))
+        .await
+        .expect("set-scoped query succeeds");
+    let stats = &response.diagnostics().statistics;
+    assert_eq!(
+        stats.explicit_sorts, 0,
+        "set-scoped queries must elide explicit sorts via OrderedRange: {stats:?}"
+    );
+    assert_eq!(stats.node_accesses.range_index_scans, 1, "{stats:?}");
+    assert_eq!(stats.node_accesses.equality_index_lookups, 64, "{stats:?}");
+    assert_eq!(stats.edge_accesses.range_index_scans, 1, "{stats:?}");
+    assert_eq!(stats.edge_accesses.equality_index_lookups, 64, "{stats:?}");
+
+    db.close().await.expect("set-scoped parity fixture closes");
 }
