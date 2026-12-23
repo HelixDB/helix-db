@@ -40,6 +40,10 @@ pub(super) const NOW_MILLIS: u64 = 1;
 pub(super) async fn test_db(name: &str) -> Db {
     let db = Db::builder(name, Arc::new(InMemory::new()))
         .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .with_settings(slatedb::Settings {
+            flush_interval: Some(std::time::Duration::from_millis(1)),
+            ..slatedb::Settings::default()
+        })
         .build()
         .await
         .expect("vector driver test database opens");

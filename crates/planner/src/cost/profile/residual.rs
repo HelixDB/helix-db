@@ -23,7 +23,7 @@ struct Evaluation {
 impl Evaluation {
     fn property(&mut self, property: &str) {
         match property {
-            "$id" | "$score" | "$distance" | "$match_count" | "$matches" => {}
+            "$id" | "$score" | "$distance" | "$rrf_score" | "$match_count" | "$matches" => {}
             "$from" | "$to" | "$from.$id" | "$to.$id" => {
                 self.reads.insert(GraphRead::EdgeEndpoints);
             }
@@ -254,7 +254,7 @@ mod tests {
     fn residual_cost_distinguishes_virtual_properties_and_endpoint_blobs() {
         let profile = StorageCostProfile::default();
         let virtuals = Predicate::and(
-            ["$id", "$score", "$distance"]
+            ["$id", "$score", "$distance", "$rrf_score"]
                 .into_iter()
                 .map(|name| Predicate::eq(name, 1))
                 .collect(),

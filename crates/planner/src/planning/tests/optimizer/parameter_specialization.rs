@@ -1,3 +1,4 @@
+use crate::exec;
 use crate::planning::tests::support::*;
 use helix_ast::query::QueryRequest;
 
@@ -553,4 +554,151 @@ fn ordinary_request_parameters_specialize_non_indexable_predicates_recursively()
     );
 
     assert_eq!(parameterized.steps(), literal.steps());
+}
+
+#[test]
+fn counts_after_an_equality_filter_plan_with_and_without_the_parameter_value() {
+    let param = || NonEmptyString::new("t").unwrap();
+    let shapes = |predicate: Predicate| {
+        let users = || g().n_with_label("User").where_(predicate.clone());
+        let follows = || g().e_with_label("FOLLOWS").where_(predicate.clone());
+        [
+            users().count().into_ast(),
+            users().bind("u").count().into_ast(),
+            users().as_("u").count().into_ast(),
+            users().bind("u").limit(3_usize).count().into_ast(),
+            follows().count().into_ast(),
+            follows().bind("u").count().into_ast(),
+            follows().as_("u").count().into_ast(),
+            follows().bind("u").limit(3_usize).count().into_ast(),
+        ]
+    };
+    for uniqueness in [IndexUniqueness::NonUnique, IndexUniqueness::Unique] {
+        let mut indexes = builtin_label_indexes();
+        indexes.node_eq.insert(
+            ScopedPropertyKey::try_new("User", "tenant").unwrap(),
+            NodeEqualityIndexMeta::try_new("user_tenant")
+                .unwrap()
+                .with_uniqueness(uniqueness),
+        );
+        indexes.edge_eq.insert(
+            ScopedPropertyKey::try_new("FOLLOWS", "tenant").unwrap(),
+            EdgeEqualityIndexMeta::try_new("follows_tenant")
+                .unwrap()
+                .with_uniqueness(uniqueness),
+        );
+        let unbound = ctx(indexes);
+        let mut bound = unbound.clone();
+        bound.params = ParamBindings::default()
+            .with_query_value(param(), QueryValue::String("acme".to_owned()))
+            .into();
+        for (parameterized, literal) in shapes(Predicate::eq_param("tenant", "t"))
+            .into_iter()
+            .zip(shapes(Predicate::eq("tenant", "acme")))
+        {
+            // With a value, the parameter plans as the literal does.
+            assert_eq!(
+                executable_ast(parameterized.clone(), bound.clone()).steps(),
+                executable_ast(literal, unbound.clone()).steps(),
+                "{parameterized:?}"
+            );
+            // Without one, the count reads the parameter when it runs, and
+            // still counts from the index.
+            let plan = executable_ast(parameterized.clone(), unbound.clone());
+            let [step] = plan.steps() else {
+                panic!("one count step for {parameterized:?}: {:?}", plan.steps());
+            };
+            let ExecOp::Count { plan } = &step.op else {
+                panic!("a count for {parameterized:?}: {:?}", step.op);
+            };
+            let read = match plan.as_ref() {
+                ExecCountPlan::NodeDynamicEquality(count) => &count.param,
+                ExecCountPlan::EdgeDynamicEquality(count) => &count.param,
+                ExecCountPlan::Stream(stream) => match &stream.cursor {
+                    exec::ExecCountCursorPlan::Variable { input, .. } => match input.as_ref() {
+                        exec::ExecCountCursorPlan::NodeDynamicEquality { param, .. }
+                        | exec::ExecCountCursorPlan::EdgeDynamicEquality { param, .. } => param,
+                        input => panic!("an index cursor for {parameterized:?}: {input:?}"),
+                    },
+                    cursor => panic!("a bound cursor for {parameterized:?}: {cursor:?}"),
+                },
+                plan => panic!("an index count for {parameterized:?}: {plan:?}"),
+            };
+            assert_eq!(*read, param(), "{parameterized:?}");
+        }
+    }
+}
+
+#[test]
+fn counts_combining_an_unbound_equality_parameter_with_other_predicates_use_their_indexes() {
+    use exec::ExecCountCursorPlan as C;
+    type Expected = fn(&C) -> bool;
+    let indexes = builtin_label_indexes()
+        .with_node_eq(ScopedPropertyKey::try_new("User", "tenant").unwrap())
+        .with_node_eq(ScopedPropertyKey::try_new("User", "status").unwrap())
+        .with_node_range(
+            ScopedPropertyDirectionKey::try_new("User", "age", RangeIndexDirection::Asc).unwrap(),
+        );
+    let tenant = || Predicate::eq_param("tenant", "t");
+    let cases: [(Predicate, Expected); 5] = [
+        (
+            Predicate::and(vec![tenant(), Predicate::eq("status", "active")]),
+            |cursor| {
+                matches!(cursor, C::Intersect { driver, rest }
+                    if matches!(driver.as_ref(), C::NodeDynamicEquality { .. })
+                        && matches!(rest.as_ref(), [C::NodeBitmap(_)]))
+            },
+        ),
+        (
+            Predicate::and(vec![tenant(), Predicate::gt("age", 18_i64)]),
+            |cursor| {
+                matches!(cursor, C::Intersect { driver, rest }
+                    if matches!(driver.as_ref(), C::NodeDynamicEquality { .. })
+                        && matches!(rest.as_ref(), [C::NodeRange(_)]))
+            },
+        ),
+        (
+            Predicate::and(vec![tenant(), Predicate::eq("unindexed", 1_i64)]),
+            |cursor| {
+                matches!(cursor, C::Filter { input, .. }
+                    if matches!(input.as_ref(), C::NodeDynamicEquality { .. }))
+            },
+        ),
+        (
+            Predicate::or(vec![tenant(), Predicate::eq("tenant", "acme")]),
+            |cursor| {
+                matches!(cursor, C::Union { driver, rest }
+                    if matches!(driver.as_ref(), C::NodeDynamicEquality { .. })
+                        && matches!(rest.as_ref(), [C::NodeBitmap(_)]))
+            },
+        ),
+        (
+            Predicate::or(vec![tenant(), Predicate::eq("status", "active")]),
+            |cursor| {
+                matches!(cursor, C::Union { driver, rest }
+                    if matches!(driver.as_ref(), C::NodeDynamicEquality { .. })
+                        && matches!(rest.as_ref(), [C::NodeBitmap(_)]))
+            },
+        ),
+    ];
+    for (predicate, expected) in cases {
+        let plan = executable_traversal(
+            g().n_with_label("User").where_(predicate.clone()).count(),
+            ctx(indexes.clone()),
+        );
+        let [step] = plan.steps() else {
+            panic!("one count step for {predicate:?}: {:?}", plan.steps());
+        };
+        let ExecOp::Count { plan } = &step.op else {
+            panic!("a count for {predicate:?}: {:?}", step.op);
+        };
+        let ExecCountPlan::Stream(stream) = plan.as_ref() else {
+            panic!("a cursor count for {predicate:?}: {plan:?}");
+        };
+        assert!(
+            expected(&stream.cursor),
+            "{predicate:?}: {:?}",
+            stream.cursor
+        );
+    }
 }

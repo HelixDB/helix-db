@@ -71,6 +71,11 @@ fn count_plans(
     input: &logical::RootStream,
     rule: &optimizer::RuleInput<'_>,
 ) -> Result<Vec<exec::ExecCountPlan>, RuleRejection> {
+    if reads_hybrid_search(input) {
+        return Ok(vec![exec::ExecCountPlan::InputRows {
+            window: exec::ExecCountWindowPlan::identity(),
+        }]);
+    }
     match input {
         logical::RootStream::Access(access) => access_count_plans(access, rule),
         logical::RootStream::Pipeline(pipeline) if has_variable_write(pipeline.ops()) => {
@@ -207,6 +212,31 @@ fn root_pipeline_count(
     }))
 }
 
+/// Whether the stream reads a hybrid search, as a source or as a pipeline
+/// step. Its rows exist only once both arms are fused, so counting it
+/// materializes them: there is no count cursor for hybrid search.
+fn reads_hybrid_search(stream: &logical::RootStream) -> bool {
+    match stream {
+        logical::RootStream::Access(access) => access.reads_hybrid_search(),
+        logical::RootStream::Pipeline(pipeline) => {
+            pipeline
+                .ops()
+                .iter()
+                .any(|op| matches!(op, logical::StreamPipelineOp::HybridSearch { .. }))
+                || reads_hybrid_search(pipeline.input())
+        }
+        logical::RootStream::VariableSource(_)
+        | logical::RootStream::Mutation(_)
+        | logical::RootStream::Branch(_)
+        | logical::RootStream::Repeat(_)
+        | logical::RootStream::Reserved(_)
+        | logical::RootStream::Project(_)
+        | logical::RootStream::Cardinality(_)
+        | logical::RootStream::Aggregate(_)
+        | logical::RootStream::VariableWrite(_) => false,
+    }
+}
+
 fn has_variable_write(ops: &[logical::StreamPipelineOp]) -> bool {
     ops.iter()
         .any(|op| matches!(op, logical::StreamPipelineOp::VariableWrite { .. }))
@@ -276,6 +306,7 @@ fn append_window(
         | logical::StreamPipelineOp::Expand { .. }
         | logical::StreamPipelineOp::VectorSearch { .. }
         | logical::StreamPipelineOp::TextSearch { .. }
+        | logical::StreamPipelineOp::HybridSearch { .. }
         | logical::StreamPipelineOp::Variable { .. }
         | logical::StreamPipelineOp::VariableWrite { .. }
         | logical::StreamPipelineOp::Distinct => Err(rejection("non_window_suffix_operator")),
@@ -363,6 +394,11 @@ fn fold_cursor(
                     input: Box::new(cursor),
                     plan: plan.clone(),
                 };
+            }
+            // `count_plans` counts every stream with a hybrid step through
+            // its materialized rows before any cursor is folded.
+            logical::StreamPipelineOp::HybridSearch { .. } => {
+                return Err(rejection("hybrid_search_counts_input_rows"));
             }
             logical::StreamPipelineOp::Variable { op } => {
                 flush_positioned_window!();
@@ -489,6 +525,9 @@ fn node_count_plans(
             k: k.clone(),
             window,
         }),
+        ir::NodeAccessPlan::HybridSearch { .. } => {
+            return Err(rejection("hybrid_search_counts_input_rows"));
+        }
         ir::NodeAccessPlan::Intersect(children) => {
             return node_intersection_count_plans(children, window, rule);
         }
@@ -617,6 +656,9 @@ fn edge_count_plans(
             k: k.clone(),
             window,
         }),
+        ir::EdgeAccessPlan::HybridSearch { .. } => {
+            return Err(rejection("hybrid_search_counts_input_rows"));
+        }
         ir::EdgeAccessPlan::Intersect(children) => {
             return edge_intersection_count_plans(children, window, rule);
         }
@@ -734,12 +776,12 @@ fn classify_equality(
             return Ok(EqualityValue::Dynamic(param.clone()));
         }
         ir::IndexValue::Param(param) => {
-            let value = if let Some(value) = params.values.get(param) {
-                value.clone()
-            } else if let Some(value) = params.query_values.get(param) {
-                query_property_value(value)?
-            } else {
-                return Err(rejection("missing_planning_equality_parameter"));
+            let value = match (params.values.get(param), params.query_values.get(param)) {
+                (Some(value), _) => value.clone(),
+                (None, Some(value)) => query_property_value(value)?,
+                // A plan made before its parameters are bound reads the value
+                // when it runs, as the row access of the same index does.
+                (None, None) => return Ok(EqualityValue::Dynamic(param.clone())),
             };
             ir::SecondaryIndexLiteral::new(value)
                 .map_err(|_| rejection("unsupported_planning_equality_parameter"))?
@@ -1389,6 +1431,7 @@ fn node_bitmap_expr(
         | ir::NodeAccessPlan::RangeIndex { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
+        | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::BranchResidualUnion(_) => Ok(None),
@@ -1454,6 +1497,7 @@ fn edge_bitmap_expr(
         | ir::EdgeAccessPlan::RangeIndex { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => Ok(None),
@@ -2826,16 +2870,17 @@ mod tests {
             access(node_path(node_equality(
                 "user_email",
                 "email",
-                ir::IndexValue::Param(name("missing")),
+                ir::IndexValue::Param(name("email")),
                 catalog::IndexUniqueness::NonUnique,
             ))),
-            context::ParamBindings::default(),
+            context::ParamBindings::default()
+                .with_query_value(name("email"), QueryValue::Array(Vec::new())),
             BTreeSet::new(),
         );
         assert!(matches!(
             rejected,
             optimizer::RuleResult::Rejected(RuleRejection { reason })
-                if reason.as_ref() == "missing_planning_equality_parameter"
+                if reason.as_ref() == "unsupported_planning_equality_parameter"
         ));
     }
 
@@ -2948,15 +2993,20 @@ mod tests {
             plans(apply(source(), query_params, BTreeSet::new())).as_slice(),
             [exec::ExecCountPlan::NodeAuthoritativeScan(_)]
         ));
-        assert!(matches!(
-            plans(apply(
-                source(),
-                context::ParamBindings::default(),
-                BTreeSet::from([foreach_container.clone()]),
-            ))
-            .as_slice(),
-            [exec::ExecCountPlan::NodeDynamicEquality(_)]
-        ));
+        // Without a value, the count reads the parameter when it runs, in a
+        // foreach body or not.
+        for late_bound in [BTreeSet::new(), BTreeSet::from([foreach_container.clone()])] {
+            assert!(matches!(
+                plans(apply(
+                    source(),
+                    context::ParamBindings::default(),
+                    late_bound,
+                ))
+                .as_slice(),
+                [exec::ExecCountPlan::NodeDynamicEquality(dynamic)]
+                    if dynamic.param == parameter
+            ));
+        }
 
         let edge_source = || {
             access(edge_path(edge_equality(
@@ -2965,15 +3015,18 @@ mod tests {
                 ir::IndexValue::Param(parameter.clone()),
             )))
         };
-        assert!(matches!(
-            plans(apply(
-                edge_source(),
-                context::ParamBindings::default(),
-                BTreeSet::from([foreach_container]),
-            ))
-            .as_slice(),
-            [exec::ExecCountPlan::EdgeDynamicEquality(_)]
-        ));
+        for late_bound in [BTreeSet::new(), BTreeSet::from([foreach_container])] {
+            assert!(matches!(
+                plans(apply(
+                    edge_source(),
+                    context::ParamBindings::default(),
+                    late_bound,
+                ))
+                .as_slice(),
+                [exec::ExecCountPlan::EdgeDynamicEquality(dynamic)]
+                    if dynamic.param == parameter
+            ));
+        }
     }
 
     #[test]
@@ -4102,44 +4155,51 @@ mod tests {
         assert!(trailing_count_window(&[invalid_limit()]).is_err());
         assert!(fold_cursor(exec::ExecCountCursorPlan::NodeFullScan, &[invalid_limit()],).is_err());
 
-        let missing_node = || {
+        // A bound value no index can hold is the one equality a count rejects.
+        let unindexable = || {
+            context::ParamBindings::default()
+                .with_query_value(name("status"), QueryValue::Array(Vec::new()))
+        };
+        let unindexable_node = || {
             node_equality(
                 "node_eq:User:status",
                 "status",
-                ir::IndexValue::Param(name("missing")),
+                ir::IndexValue::Param(name("status")),
                 catalog::IndexUniqueness::NonUnique,
             )
         };
-        let missing_edge = || {
+        let unindexable_edge = || {
             edge_equality(
                 "edge_eq:LIKES:status",
                 "status",
-                ir::IndexValue::Param(name("missing")),
+                ir::IndexValue::Param(name("status")),
             )
         };
         let node_source = |plan| ir::NodeAccessSourcePlan::new(plan).unwrap();
         let edge_source = |plan| ir::EdgeAccessSourcePlan::new(plan).unwrap();
 
-        with_rule_input(|rule| {
-            let missing_path = node_path(missing_node());
+        with_rule_input_bindings(unindexable(), BTreeSet::new(), |rule| {
+            let unindexable_path = node_path(unindexable_node());
             for stream in [
-                logical::AccessStream::Path(missing_path.clone()),
+                logical::AccessStream::Path(unindexable_path.clone()),
                 logical::AccessStream::Order(logical::AccessOrder::new(
-                    missing_path.clone(),
+                    unindexable_path.clone(),
                     ordering(),
                 )),
-                logical::AccessStream::Distinct(logical::AccessDistinct::new(missing_path.clone())),
+                logical::AccessStream::Distinct(logical::AccessDistinct::new(
+                    unindexable_path.clone(),
+                )),
                 logical::AccessStream::Window(logical::AccessWindow::new(
-                    missing_path.clone(),
+                    unindexable_path.clone(),
                     logical::AccessWindowRange::new(1, Some(2)).unwrap(),
                 )),
                 logical::AccessStream::Filter(logical::AccessFilter::new(
-                    missing_path.clone(),
+                    unindexable_path.clone(),
                     predicate(),
                 )),
                 logical::AccessStream::Pipeline(
                     logical::AccessPipeline::new(
-                        missing_path,
+                        unindexable_path,
                         ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
                     )
                     .unwrap(),
@@ -4149,7 +4209,7 @@ mod tests {
                 assert!(access_count_plans(&stream, rule).is_err());
             }
             assert!(access_stream_cursor(
-                &logical::AccessStream::Path(edge_path(missing_edge())),
+                &logical::AccessStream::Path(edge_path(unindexable_edge())),
                 rule,
             )
             .is_err());
@@ -4161,7 +4221,7 @@ mod tests {
             .unwrap();
             assert!(access_pipeline_count(&invalid_access_suffix, rule).is_err());
             let invalid_access_cursor = logical::AccessPipeline::new(
-                node_path(missing_node()),
+                node_path(unindexable_node()),
                 ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
             )
             .unwrap();
@@ -4188,7 +4248,9 @@ mod tests {
             )
             .is_err());
             let invalid_root_cursor = logical::RootPipeline::new(
-                logical::RootStream::Access(logical::AccessStream::Path(node_path(missing_node()))),
+                logical::RootStream::Access(logical::AccessStream::Path(node_path(
+                    unindexable_node(),
+                ))),
                 ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
             )
             .unwrap();
@@ -4204,7 +4266,7 @@ mod tests {
             assert!(root_pipeline_count(&invalid_root_fold, rule).is_err());
 
             let node_bitmap_error = ir::NodeAccessPlan::Union(ir::AtLeast::from_pair(
-                node_source(missing_node()),
+                node_source(unindexable_node()),
                 node_source(node_equality(
                     "node_eq:User:role",
                     "role",
@@ -4220,7 +4282,7 @@ mod tests {
             .is_err());
             let node_cursor_error = ir::NodeAccessPlan::Union(ir::AtLeast::from_pair(
                 node_source(ir::NodeAccessPlan::AllScan),
-                node_source(missing_node()),
+                node_source(unindexable_node()),
             ));
             assert!(node_count_plans(
                 &node_cursor_error,
@@ -4229,7 +4291,7 @@ mod tests {
             )
             .is_err());
             let node_residual_error = ir::NodeAccessPlan::ScanThenFilter {
-                source: node_source(missing_node()),
+                source: node_source(unindexable_node()),
                 residual: predicate(),
             };
             assert!(node_count_plans(
@@ -4239,7 +4301,7 @@ mod tests {
             )
             .is_err());
             let node_intersection_error = ir::NodeAccessPlan::Intersect(ir::AtLeast::from_pair(
-                node_source(missing_node()),
+                node_source(unindexable_node()),
                 node_source(node_range_plan()),
             ));
             assert!(node_count_plans(
@@ -4250,7 +4312,7 @@ mod tests {
             .is_err());
             let node_range_filter_error = ir::NodeAccessPlan::Intersect(ir::AtLeast::from_pair(
                 node_source(node_range_plan()),
-                node_source(missing_node()),
+                node_source(unindexable_node()),
             ));
             assert!(node_count_plans(
                 &node_range_filter_error,
@@ -4262,7 +4324,7 @@ mod tests {
                 ir::NodeAccessPlan::Intersect(ir::AtLeast::from_pair_and_rest(
                     node_source(node_range_plan()),
                     node_source(node_range_plan()),
-                    vec![node_source(missing_node())],
+                    vec![node_source(unindexable_node())],
                 ));
             assert!(node_count_plans(
                 &node_fallback_error,
@@ -4272,7 +4334,7 @@ mod tests {
             .is_err());
 
             let edge_bitmap_error = ir::EdgeAccessPlan::Union(ir::AtLeast::from_pair(
-                edge_source(missing_edge()),
+                edge_source(unindexable_edge()),
                 edge_source(edge_equality(
                     "edge_eq:LIKES:kind",
                     "kind",
@@ -4287,7 +4349,7 @@ mod tests {
             .is_err());
             let edge_cursor_error = ir::EdgeAccessPlan::Union(ir::AtLeast::from_pair(
                 edge_source(ir::EdgeAccessPlan::AllScan),
-                edge_source(missing_edge()),
+                edge_source(unindexable_edge()),
             ));
             assert!(edge_count_plans(
                 &edge_cursor_error,
@@ -4296,7 +4358,7 @@ mod tests {
             )
             .is_err());
             let edge_residual_error = ir::EdgeAccessPlan::ScanThenFilter {
-                source: edge_source(missing_edge()),
+                source: edge_source(unindexable_edge()),
                 residual: predicate(),
             };
             assert!(edge_count_plans(
@@ -4306,7 +4368,7 @@ mod tests {
             )
             .is_err());
             let edge_intersection_error = ir::EdgeAccessPlan::Intersect(ir::AtLeast::from_pair(
-                edge_source(missing_edge()),
+                edge_source(unindexable_edge()),
                 edge_source(edge_range_plan()),
             ));
             assert!(edge_count_plans(
@@ -4317,7 +4379,7 @@ mod tests {
             .is_err());
             let edge_range_filter_error = ir::EdgeAccessPlan::Intersect(ir::AtLeast::from_pair(
                 edge_source(edge_range_plan()),
-                edge_source(missing_edge()),
+                edge_source(unindexable_edge()),
             ));
             assert!(edge_count_plans(
                 &edge_range_filter_error,
@@ -4329,7 +4391,7 @@ mod tests {
                 ir::EdgeAccessPlan::Intersect(ir::AtLeast::from_pair_and_rest(
                     edge_source(edge_range_plan()),
                     edge_source(edge_range_plan()),
-                    vec![edge_source(missing_edge())],
+                    vec![edge_source(unindexable_edge())],
                 ));
             assert!(edge_count_plans(
                 &edge_fallback_error,
@@ -5355,6 +5417,139 @@ mod tests {
         assert_eq!(
             huge.authoritative_graph_reads,
             source.authoritative_graph_reads
+        );
+    }
+
+    fn hybrid_plan() -> Box<ir::HybridSearchPlan> {
+        Box::new(ir::HybridSearchPlan::doc_for_tests(
+            search_limit(),
+            search_limit(),
+            search_limit(),
+        ))
+    }
+
+    #[test]
+    fn hybrid_search_counts_its_materialized_rows_and_has_no_count_cursor() {
+        let input_rows = vec![exec::ExecCountPlan::InputRows {
+            window: exec::ExecCountWindowPlan::identity(),
+        }];
+        let node = || {
+            node_path(ir::NodeAccessPlan::HybridSearch {
+                plan: hybrid_plan(),
+            })
+        };
+        let edge = || {
+            edge_path(ir::EdgeAccessPlan::HybridSearch {
+                plan: hybrid_plan(),
+            })
+        };
+        for input in [
+            access(node()),
+            access(edge()),
+            logical::RootStream::Access(logical::AccessStream::Distinct(
+                logical::AccessDistinct::new(node()),
+            )),
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(
+                    access(edge()),
+                    ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
+                )
+                .unwrap(),
+            )),
+        ] {
+            assert_eq!(
+                plans(apply(
+                    input,
+                    context::ParamBindings::default(),
+                    BTreeSet::new()
+                )),
+                input_rows
+            );
+        }
+
+        with_rule_input(|rule| {
+            let rejected = |result: Result<Vec<exec::ExecCountPlan>, RuleRejection>| {
+                assert_eq!(
+                    result.unwrap_err(),
+                    rejection("hybrid_search_counts_input_rows")
+                );
+            };
+            rejected(node_count_plans(
+                &ir::NodeAccessPlan::HybridSearch {
+                    plan: hybrid_plan(),
+                },
+                exec::ExecCountWindowPlan::identity(),
+                rule,
+            ));
+            rejected(edge_count_plans(
+                &ir::EdgeAccessPlan::HybridSearch {
+                    plan: hybrid_plan(),
+                },
+                exec::ExecCountWindowPlan::identity(),
+                rule,
+            ));
+        });
+    }
+
+    fn within_hybrid() -> logical::StreamPipelineOp {
+        logical::StreamPipelineOp::HybridSearch {
+            plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(*hybrid_plan())),
+        }
+    }
+
+    #[test]
+    fn within_hybrid_search_counts_its_materialized_rows_and_has_no_count_cursor() {
+        let input_rows = vec![exec::ExecCountPlan::InputRows {
+            window: exec::ExecCountWindowPlan::identity(),
+        }];
+        let scan = || node_path(ir::NodeAccessPlan::AllScan);
+        let access_pipeline = |ops: Vec<logical::StreamPipelineOp>| {
+            logical::RootStream::Access(logical::AccessStream::Pipeline(
+                logical::AccessPipeline::new(scan(), ir::AtLeast::try_from_vec(ops).unwrap())
+                    .unwrap(),
+            ))
+        };
+        let limit = || logical::StreamPipelineOp::Limit {
+            count: ir::StreamBoundPlan::Literal(3),
+        };
+        let out = || logical::StreamPipelineOp::Expand { plan: expand() };
+        for input in [
+            access_pipeline(vec![within_hybrid()]),
+            access_pipeline(vec![within_hybrid(), limit()]),
+            access_pipeline(vec![out(), within_hybrid(), out()]),
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(access(scan()), ir::AtLeast::from_one(within_hybrid()))
+                    .unwrap(),
+            )),
+            logical::RootStream::Pipeline(Box::new(
+                logical::RootPipeline::new(
+                    access_pipeline(vec![within_hybrid()]),
+                    ir::AtLeast::from_one(logical::StreamPipelineOp::Distinct),
+                )
+                .unwrap(),
+            )),
+        ] {
+            assert_eq!(
+                plans(apply(
+                    input,
+                    context::ParamBindings::default(),
+                    BTreeSet::new()
+                )),
+                input_rows
+            );
+        }
+        assert!(!logical::AccessStream::Pipeline(
+            logical::AccessPipeline::new(scan(), ir::AtLeast::from_one(out())).unwrap()
+        )
+        .reads_hybrid_search());
+
+        assert_eq!(
+            append_window(exec::ExecCountWindowPlan::identity(), &within_hybrid()).unwrap_err(),
+            rejection("non_window_suffix_operator")
+        );
+        assert_eq!(
+            fold_cursor(exec::ExecCountCursorPlan::NodeFullScan, &[within_hybrid()]).unwrap_err(),
+            rejection("hybrid_search_counts_input_rows")
         );
     }
 }

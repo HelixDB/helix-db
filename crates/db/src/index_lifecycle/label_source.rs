@@ -749,18 +749,34 @@ pub(crate) mod testing {
         id: u64,
         properties: &[Property],
     ) {
+        put_source_rows(db, scope, kind, [(id, properties)]).await;
+    }
+
+    /// Writes each `(id, properties)` of `rows` as a source row and adds the
+    /// id to its label's bitmap, all in one commit. Fixtures that need many
+    /// rows but not many commits use it: every commit waits for its WAL
+    /// flush, so a commit per row makes a large fixture slow.
+    #[cfg(any(test, feature = "index-lifecycle-testing"))]
+    pub(crate) async fn put_source_rows<'a>(
+        db: &slatedb::Db,
+        scope: DataScope,
+        kind: IndexElementKind,
+        rows: impl IntoIterator<Item = (u64, &'a [Property])>,
+    ) {
         let transaction = db
             .begin(slatedb::IsolationLevel::Snapshot)
             .expect("source write begins");
-        for label in label_of(properties).into_iter() {
-            stage_member(&transaction, scope, kind, label, id).await;
+        for (id, properties) in rows {
+            for label in label_of(properties).into_iter() {
+                stage_member(&transaction, scope, kind, label, id).await;
+            }
+            transaction
+                .put(
+                    super::source_key(scope, kind, id),
+                    crate::encoding::v2::values::property::encode_properties(properties),
+                )
+                .expect("source row stages");
         }
-        transaction
-            .put(
-                super::source_key(scope, kind, id),
-                crate::encoding::v2::values::property::encode_properties(properties),
-            )
-            .expect("source row stages");
         transaction.commit().await.expect("source write commits");
     }
 

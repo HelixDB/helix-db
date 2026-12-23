@@ -22,8 +22,9 @@ pub(super) use path::{
     node_access_path_from_plan, AccessPathFromPlan,
 };
 pub(super) use sets::{
-    edge_intersection_from_sources, edge_union_from_sources, node_intersection_from_sources,
-    node_union_from_sources,
+    edge_intersection_from_sources, edge_predicate_intersection_from_sources,
+    edge_union_from_sources, node_intersection_from_sources,
+    node_predicate_intersection_from_sources, node_union_from_sources,
 };
 
 #[cfg(test)]

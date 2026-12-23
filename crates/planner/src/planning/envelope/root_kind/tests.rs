@@ -3,6 +3,7 @@
 use super::*;
 use helix_ast::expr::{Predicate, StreamBound};
 use helix_ast::graph::{EdgeRef, NodeRef};
+use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
 use helix_ast::index::IndexSpec;
 use helix_ast::projection::{BindingProjection, Projection};
 use helix_ast::traversal::{AggregateFunction, Order, RepeatConfig, SubTraversal};
@@ -16,6 +17,14 @@ fn input() -> Box<AstNode> {
 
 fn predicate() -> Predicate {
     Predicate::eq("name", "alice")
+}
+
+fn vector_arm() -> HybridVectorArm {
+    HybridVectorArm::with("embedding", PropertyInput::param("vector"), 10_usize)
+}
+
+fn text_arm() -> HybridTextArm {
+    HybridTextArm::with("body", PropertyInput::param("query"), 10_usize)
 }
 
 #[test]
@@ -85,6 +94,54 @@ fn ast_root_kind_names_are_stable_for_all_ast_variants() {
                 k: StreamBound::literal(10),
             },
             "text_search_edges",
+        ),
+        (
+            AstNode::HybridSearchNodes {
+                label: "User".to_owned(),
+                tenant_value: None,
+                vector: vector_arm(),
+                text: text_arm(),
+                rrf_k: RrfK::DEFAULT,
+                limit: StreamBound::literal(10),
+            },
+            "hybrid_search_nodes",
+        ),
+        (
+            AstNode::HybridSearchEdges {
+                label: "LIKES".to_owned(),
+                tenant_value: None,
+                vector: vector_arm(),
+                text: text_arm(),
+                rrf_k: RrfK::DEFAULT,
+                limit: StreamBound::literal(10),
+            },
+            "hybrid_search_edges",
+        ),
+        (
+            AstNode::HybridSearchNodesWithin {
+                input: input(),
+                label: "User".to_owned(),
+                tenant_value: None,
+                vector: vector_arm(),
+                text: text_arm(),
+                rrf_k: RrfK::DEFAULT,
+                limit: StreamBound::literal(10),
+            },
+            "hybrid_search_nodes_within",
+        ),
+        (
+            AstNode::HybridSearchEdgesWithin {
+                input: Box::new(AstNode::Edges {
+                    reference: EdgeRef::All,
+                }),
+                label: "LIKES".to_owned(),
+                tenant_value: None,
+                vector: vector_arm(),
+                text: text_arm(),
+                rrf_k: RrfK::DEFAULT,
+                limit: StreamBound::literal(10),
+            },
+            "hybrid_search_edges_within",
         ),
         (
             AstNode::Out {

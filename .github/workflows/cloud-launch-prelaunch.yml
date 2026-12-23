@@ -59,6 +59,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run one independently bounded release-scale contract
         run: >-
           cargo test --release -p db --features production-scale
@@ -74,6 +76,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Complete stable failpoint and coordinator contracts
         run: >-
           cargo test --release -p db --lib -- --nocapture --test-threads=1
@@ -93,6 +97,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Vector kernel recall and throughput diagnostic
         run: >-
           cargo test --release -p db
@@ -107,6 +113,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Ten stable real-LocalFileSystem runs
         run: >-
           cargo test --release -p helix-db-testkit --test sustained_local_disk
@@ -146,6 +154,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: sdks/typescript
       - run: cargo fmt --all -- --check

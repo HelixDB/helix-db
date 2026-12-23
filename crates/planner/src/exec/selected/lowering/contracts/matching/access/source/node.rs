@@ -45,7 +45,8 @@ pub(super) fn selected_node_access_match(
         | (ir::NodeAccessPlan::LabelScan { .. }, physical::PhysicalAccess::LabelScan)
         | (ir::NodeAccessPlan::RangeIndex { .. }, physical::PhysicalAccess::RangeIndex)
         | (ir::NodeAccessPlan::VectorSearch { .. }, physical::PhysicalAccess::VectorSearch)
-        | (ir::NodeAccessPlan::TextSearch { .. }, physical::PhysicalAccess::TextSearch) => {
+        | (ir::NodeAccessPlan::TextSearch { .. }, physical::PhysicalAccess::TextSearch)
+        | (ir::NodeAccessPlan::HybridSearch { .. }, physical::PhysicalAccess::HybridSearch) => {
             SelectedAccessShapeMatch::Matched
         }
         (ir::NodeAccessPlan::Intersect(_), physical::PhysicalAccess::SetIntersection)
@@ -86,6 +87,7 @@ pub(super) fn selected_node_access_match(
             | ir::NodeAccessPlan::RangeIndex { .. }
             | ir::NodeAccessPlan::VectorSearch { .. }
             | ir::NodeAccessPlan::TextSearch { .. }
+            | ir::NodeAccessPlan::HybridSearch { .. }
             | ir::NodeAccessPlan::Intersect(_)
             | ir::NodeAccessPlan::Union(_)
             | ir::NodeAccessPlan::BranchResidualUnion(_)

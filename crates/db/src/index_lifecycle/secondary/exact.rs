@@ -631,6 +631,7 @@ async fn consume_active_range_rows<A: ExactRangeAccumulator>(
             direction,
             key_value,
             query,
+            &[],
             &UnobservedRangeScan,
         )
         .await?

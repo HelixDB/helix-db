@@ -19,6 +19,7 @@ pub(super) fn simplify(
         | ir::EdgeAccessPlan::RangeIndex { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => {
@@ -71,6 +72,7 @@ fn nested_union(
         | ir::EdgeAccessPlan::RangeIndex { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::Intersect(_)
@@ -93,6 +95,7 @@ fn nested_intersection(
         | ir::EdgeAccessPlan::RangeIndex { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::Union(_)

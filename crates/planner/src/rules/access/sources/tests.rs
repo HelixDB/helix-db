@@ -603,3 +603,93 @@ fn edge_intersections_merge_same_key_bounds() {
         ir::EdgeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(dynamic).unwrap())
     );
 }
+
+#[test]
+fn intersections_drive_from_the_narrowest_range() {
+    let created = |range| node_range("createdAt", range);
+    let score = |range| node_range("score", range);
+    let status = node_source(ir::NodeAccessPlan::EqualityIndex {
+        index: catalog::NodeEqualityIndexMeta::try_new("post_status").unwrap(),
+        key: catalog::ScopedPropertyKey::try_new("Post", "status").unwrap(),
+        value: literal(1),
+    });
+    let window = || between(int(10, true), int(20, false));
+    let point = || between(int(7, true), int(7, true));
+    for (sources, expected) in [
+        // The narrowest range takes the first range's place; the other
+        // sources keep their order.
+        (
+            vec![score(lower(3, true)), status.clone(), created(window())],
+            vec![created(window()), score(lower(3, true)), status.clone()],
+        ),
+        (
+            vec![status.clone(), score(lower(3, true)), created(point())],
+            vec![status.clone(), created(point()), score(lower(3, true))],
+        ),
+        // A point is narrower than a bounded range, which is narrower than
+        // a half-open one, which is narrower than an unbounded one.
+        (
+            vec![score(window()), created(point())],
+            vec![created(point()), score(window())],
+        ),
+        (
+            vec![score(ir::IndexRange::All), created(upper(3, true))],
+            vec![created(upper(3, true)), score(ir::IndexRange::All)],
+        ),
+        // Equal widths keep the written order. A bounded parameter range is
+        // never a point: its bounds are unknown until runtime.
+        (
+            vec![score(lower(3, true)), created(upper(3, true))],
+            vec![score(lower(3, true)), created(upper(3, true))],
+        ),
+        (
+            vec![
+                score(window()),
+                created(between(param_bound("a"), param_bound("a"))),
+            ],
+            vec![
+                score(window()),
+                created(between(param_bound("a"), param_bound("a"))),
+            ],
+        ),
+    ] {
+        assert_eq!(
+            node_predicate_intersection_from_sources(sources),
+            ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(expected).unwrap())
+        );
+    }
+    // Set rules rebuild through the plain constructor, which keeps the order
+    // it is given, and a reverse range an ordering chose keeps its place.
+    let written = vec![score(lower(3, true)), created(window())];
+    assert_eq!(
+        node_intersection_from_sources(written.clone()),
+        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(written).unwrap())
+    );
+    let ordered = vec![
+        node_source(ir::NodeAccessPlan::RangeIndex {
+            iteration: ir::RangeScanIteration::Reverse,
+            index: catalog::NodeRangeIndexMeta::try_new("post_score").unwrap(),
+            key: catalog::ScopedPropertyDirectionKey::try_new(
+                "Post",
+                "score",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+            range: lower(3, true),
+        }),
+        created(point()),
+    ];
+    assert_eq!(
+        node_predicate_intersection_from_sources(ordered.clone()),
+        ir::NodeAccessPlan::Intersect(ir::AtLeast::<_, 2>::try_from_vec(ordered).unwrap())
+    );
+    let since = |range| edge_range("since", range);
+    let weight = |range| edge_range("weight", range);
+    assert_eq!(
+        edge_predicate_intersection_from_sources(vec![since(lower(0, true)), weight(window())]),
+        ir::EdgeAccessPlan::Intersect(ir::AtLeast::<_, 2>::from_pair(
+            weight(window()),
+            since(lower(0, true)),
+        ))
+    );
+}

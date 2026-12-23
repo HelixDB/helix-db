@@ -23,7 +23,7 @@ permissions:
 
 concurrency:
   group: sdk-query-parity-macos-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Labels OSS telemetry from this workflow's Helix processes as internal.
@@ -62,12 +62,29 @@ jobs:
         run: |
           cargo fetch --locked
           cargo fetch --locked --manifest-path bindings/uniffi-bindgen/Cargo.toml
+      # The Go generator rarely changes and takes 30-60 min to build cold at
+      # one job, so cache the binary alone (tens of MB). bindings/uniffi-bindgen
+      # is its own workspace with its own lock file, so its sources and the
+      # toolchain are a complete key. PR runs only read the entry.
+      - name: Restore Go embedded binding generator
+        id: go-bindgen
+        uses: actions/cache/restore@v4
+        with:
+          path: bindings/uniffi-bindgen/target/debug/helixdb-uniffi-bindgen-go
+          key: uniffi-bindgen-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'bindings/uniffi-bindgen/**', '!bindings/uniffi-bindgen/target/**') }}
       - name: Build Go embedded binding generator
+        if: steps.go-bindgen.outputs.cache-hit != 'true'
         run: >-
           cargo build --locked
           --manifest-path bindings/uniffi-bindgen/Cargo.toml
           --no-default-features --features go
           --bin helixdb-uniffi-bindgen-go
+      - name: Save Go embedded binding generator
+        if: steps.go-bindgen.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: bindings/uniffi-bindgen/target/debug/helixdb-uniffi-bindgen-go
+          key: ${{ steps.go-bindgen.outputs.cache-primary-key }}
       - name: Prebuild embedded binding generators
         run: |
           cargo build --locked -p helixdb-uniffi --features bindgen --bin helixdb-uniffi-bindgen

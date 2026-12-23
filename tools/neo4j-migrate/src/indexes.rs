@@ -53,6 +53,19 @@ pub async fn create(sink: &Sink, spec: IndexSpec) -> anyhow::Result<Option<Strin
     }
 }
 
+/// Helix starts an abort's cleanup once the abort is durable, unless the
+/// client is gone by then. A migrator stopped in between leaves the index
+/// aborting, and `index_busy`, with nothing cleaning it up. Creating an index
+/// that already exists changes nothing and makes Helix look for such work.
+async fn wake_worker(sink: &Sink) -> anyhow::Result<()> {
+    create(
+        sink,
+        IndexSpec::node_unique_equality(STATE_LABEL, STATE_KEY),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Wait until an index build succeeds; fails if it blocks or aborts.
 pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
     wait_for(sink, operation_id, None).await
@@ -60,13 +73,16 @@ pub async fn wait(sink: &Sink, operation_id: &str) -> anyhow::Result<()> {
 
 /// A uniqueness conversion has no mirrored operation ID in the checkpoint.
 /// Requeue a blocked build once per finalize invocation, at its durable
-/// position. Persistent bad data must return control to the operator.
+/// position. Persistent bad data must return control to the operator, and
+/// only after an abort: no later command could find the build again, and it
+/// would keep rejecting writes even after Neo4j drops the constraint.
 async fn wait_for(
     sink: &Sink,
     operation_id: &str,
     unique: Option<&IndexSpec>,
 ) -> anyhow::Result<()> {
     let mut retried = false;
+    let mut blocker = None;
     let mut delay = Duration::from_millis(50);
     loop {
         let response = sink
@@ -84,18 +100,30 @@ async fn wait_for(
                          Check constraint values, repeat verification and rerun `finalize`."
                     ))
                 };
-                if status == "aborted" || retried {
+                if status == "aborted" {
                     return Err(problem(
-                        find_str(&response, "message")
-                            .or_else(|| find_str(&response, "blocker_code"))
+                        blocker
+                            .as_deref()
                             .unwrap_or("Uniqueness could not be enforced."),
                     )
                     .into());
                 }
+                let (action, request) = match retried {
+                    false => ("retry", requests::retry_index_operation(operation_id)),
+                    true => {
+                        blocker.get_or_insert_with(|| {
+                            let cause = find_str(&response, "message")
+                                .or_else(|| find_str(&response, "blocker_code"))
+                                .unwrap_or("source data");
+                            format!("The build was blocked by {cause}.")
+                        });
+                        ("abort", requests::abort_index_operation(operation_id))
+                    }
+                };
                 retried = true;
-                sink.send(&requests::retry_index_operation(operation_id), true)
+                sink.send(&request, true)
                     .await
-                    .map_err(|err| problem(&format!("retry failed: {err}")))?;
+                    .map_err(|err| problem(&format!("{action} failed: {err}")))?;
             }
             _ => {}
         }
@@ -327,15 +355,14 @@ async fn lookup_build(
         }
         Err(err) if err.code() == Some("index_not_found") => Ok(BuildLookup::Missing),
         Err(err) if err.code() == Some("index_operation_not_found") => Ok(BuildLookup::Expired),
+        // The message identifies an older server. The code does not: a
+        // self-hosted one sends `invalid_query_json`, a Helix Cloud gateway
+        // sends `invalid_request`.
         Err(SendError::Rejected {
             status: 400,
-            code,
             message,
-        }) if code == "invalid_query_json"
-            && message.contains("unknown variant `get_index_build`") =>
-        {
-            Ok(BuildLookup::Unsupported)
-        }
+            ..
+        }) if message.contains("unknown variant `get_index_build`") => Ok(BuildLookup::Unsupported),
         Err(err) => Err(err).with_context(|| format!("looking up index build {index:?}")),
     }
 }
@@ -539,6 +566,14 @@ impl Builds {
         // when it is shorter than the usual polling interval.
         tokio::time::timeout(budget, async {
             self.poll(sink).await;
+            if self.has_pending() {
+                // Best effort, and bounded: a create that keeps failing must
+                // not hold up the polls that abort blocked builds.
+                let _ = tokio::time::timeout(WATCH_EVERY.min(budget / 4), wake_worker(sink))
+                    .await
+                    .unwrap_or_else(|elapsed| Err(elapsed.into()))
+                    .inspect_err(|err| tracing::warn!(%err, "waking the index worker failed"));
+            }
             self.watch(sink, every.min(budget / 4)).await;
         })
         .await
@@ -606,9 +641,10 @@ impl Builds {
     }
 }
 
-/// Make mirrored uniqueness constraints unique, once replay is finished and
-/// the source is read-only: drop each non-unique equality index and build
-/// the unique one, waiting for it. Fails if the data has duplicates.
+/// Check that every current Neo4j index is active in Helix, then make
+/// mirrored uniqueness constraints unique, once replay is finished and the
+/// source is read-only: drop each non-unique equality index and build the
+/// unique one, waiting for it. Fails if the data has duplicates.
 pub async fn finalize(
     sink: &Sink,
     builds: &Builds,
@@ -616,6 +652,44 @@ pub async fn finalize(
     deadline: Instant,
 ) -> anyhow::Result<()> {
     builds.ensure_complete(indexes)?;
+    // CDC carries no index changes, so Neo4j may define indexes that no run
+    // has mirrored yet. Only read here: `run --retry-indexes` creates them.
+    let mut current = Builds::default();
+    let mut missing = Vec::new();
+    for spec in indexes
+        .iter()
+        .filter(|index| !matches!(index, SourceIndex::Unique { .. }))
+        .filter_map(mirror_spec)
+    {
+        match lookup_build(sink, &spec, deadline).await? {
+            BuildLookup::Retained(operation_id) => {
+                current.tracked.push(Tracked::new(MirroredBuild {
+                    index: spec,
+                    operation_id,
+                }))
+            }
+            BuildLookup::Missing | BuildLookup::Expired => missing.push(format!("{spec:?}")),
+            BuildLookup::Unsupported => {
+                tracing::warn!(
+                    "Helix cannot look up indexes by definition. \
+                     Indexes added or changed in Neo4j since mirroring are not checked."
+                );
+                break;
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(BuildError::Incomplete(format!(
+            "Neo4j defines indexes that Helix does not have. Use `run --retry-indexes`, \
+             then repeat verification and `finalize`. {}",
+            missing.join(", ")
+        ))
+        .into());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    current.wait(sink, remaining, WATCH_EVERY).await?;
+    current.ensure_complete(indexes)?;
+
     // A uniqueness conversion may start several new operations. Share the
     // original deadline across the requests and all of their status polls.
     async fn bounded<T>(
@@ -660,7 +734,26 @@ pub async fn finalize(
             property,
             unique: true,
         };
-        let Some(op) = bounded(deadline, &unique, create(sink, unique.clone())).await?? else {
+        // Rerunnable: an earlier finalize may have stopped while aborting its
+        // blocked build. The index cannot be created until that is cleaned up.
+        let created = bounded(deadline, &unique, async {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                match create(sink, unique.clone()).await {
+                    Err(err)
+                        if err.downcast_ref::<SendError>().and_then(SendError::code)
+                            == Some("index_busy") =>
+                    {
+                        tracing::info!(?unique, "waiting for an earlier build to be cleaned up");
+                    }
+                    created => return created,
+                }
+                wake_worker(sink).await?;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        });
+        let Some(op) = created.await?? else {
             tracing::info!(?unique, "uniqueness constraint already active");
             continue;
         };

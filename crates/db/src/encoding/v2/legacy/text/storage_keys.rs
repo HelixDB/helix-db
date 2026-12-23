@@ -25,6 +25,10 @@ pub(crate) fn manifest_key(scope: DataScope, index_name: &str) -> Bytes {
     data_metadata_key(scope, format!("text_manifest:{index_name}").as_bytes())
 }
 
+pub(crate) fn manifest_scan_prefix(scope: DataScope) -> Bytes {
+    data_metadata_key(scope, b"text_manifest:")
+}
+
 pub(crate) fn manifest_prefix(
     scope: DataScope,
     element_type: LegacyTextMetadataElement,
@@ -80,6 +84,7 @@ mod tests {
             manifest_key(scope, "fts:n:Post:body").as_ref(),
             b"\xfftext_manifest:fts:n:Post:body"
         );
+        assert_eq!(manifest_scan_prefix(scope).as_ref(), b"\xfftext_manifest:");
         assert_eq!(
             transaction_guard_key(scope, "x").as_ref(),
             b"\xfftext_guard:x"

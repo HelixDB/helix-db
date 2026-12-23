@@ -5,6 +5,7 @@
 //! planning rules.
 
 mod equality;
+mod hybrid_search;
 mod range;
 mod search;
 
@@ -15,9 +16,13 @@ pub use equality::{
     RuntimeEqualitySet, SecondaryIndexLiteral, SecondaryIndexLiteralError,
     MAX_INDEXED_EQUALITY_BYTES,
 };
+pub use hybrid_search::{
+    HybridSearchPlan, HybridSearchPlanError, HybridTenantScope, HybridTextArmPlan,
+    HybridVectorArmPlan, RankArmRef, RestrictedHybridSearchPlan, RRF_SCORE_PROPERTY,
+};
 pub use range::{
     BoundInclusivity, IndexBetweenRange, IndexBound, IndexRange, RangeIndexF32, RangeIndexF64,
-    RangeIndexLiteral, RangeIndexValue,
+    RangeIndexLiteral, RangeIndexValue, RangeWidth,
 };
 pub use search::{
     RestrictedTextSearchPlan, RestrictedVectorSearchPlan, SearchIndexPlan, SearchTenantPlan,

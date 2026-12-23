@@ -67,6 +67,41 @@ pub(in crate::rules::access) fn node_intersection_from_sources(
     }
 }
 
+/// [`node_intersection_from_sources`] for the sources a predicate's
+/// conjuncts became, driven by its narrowest range.
+///
+/// The narrowest range ([`ir::IndexRange::width`], first among equals) moves
+/// to the place of the first range, because the first range drives an ordered
+/// intersection and bounds the records it reads: a bounded `between` drives
+/// before a one-sided bound whichever order the query wrote them in. Only the
+/// rewrite of a predicate into index sources ranks. Set rules rebuild
+/// intersections an ordering may have arranged, so they keep the order they
+/// are given, and a reverse range (only an ordering reverses a scan) keeps
+/// its place here too.
+pub(in crate::rules::access) fn node_predicate_intersection_from_sources(
+    plans: Vec<ir::NodeAccessSourcePlan>,
+) -> ir::NodeAccessPlan {
+    let plan = node_intersection_from_sources(plans);
+    let ir::NodeAccessPlan::Intersect(children) = &plan else {
+        return plan;
+    };
+    ir::NodeAccessPlan::Intersect(
+        ir::AtLeast::try_from_vec(narrowest_range_first(
+            children.iter().cloned().collect(),
+            |source| {
+                let ir::NodeAccessPlan::RangeIndex {
+                    range, iteration, ..
+                } = source.as_ref()
+                else {
+                    return None;
+                };
+                Some((range, *iteration))
+            },
+        ))
+        .expect("reordering keeps the intersection's arity"),
+    )
+}
+
 pub(in crate::rules::access) fn edge_union_from_sources(
     plans: Vec<ir::EdgeAccessSourcePlan>,
 ) -> ir::EdgeAccessPlan {
@@ -121,6 +156,62 @@ pub(in crate::rules::access) fn edge_intersection_from_sources(
             ir::AtLeast::<_, 2>::from_pair_and_rest(first, second, rest),
         ),
     }
+}
+
+/// The edge counterpart of [`node_predicate_intersection_from_sources`].
+pub(in crate::rules::access) fn edge_predicate_intersection_from_sources(
+    plans: Vec<ir::EdgeAccessSourcePlan>,
+) -> ir::EdgeAccessPlan {
+    let plan = edge_intersection_from_sources(plans);
+    let ir::EdgeAccessPlan::Intersect(children) = &plan else {
+        return plan;
+    };
+    ir::EdgeAccessPlan::Intersect(
+        ir::AtLeast::try_from_vec(narrowest_range_first(
+            children.iter().cloned().collect(),
+            |source| {
+                let ir::EdgeAccessPlan::RangeIndex {
+                    range, iteration, ..
+                } = source.as_ref()
+                else {
+                    return None;
+                };
+                Some((range, *iteration))
+            },
+        ))
+        .expect("reordering keeps the intersection's arity"),
+    )
+}
+
+/// Move the narrowest range of `plans` to the place of the first range,
+/// unless a range is reverse; other plans keep their order. `range` reads a
+/// plan's range and iteration.
+fn narrowest_range_first<S>(
+    mut plans: Vec<S>,
+    range: impl Fn(&S) -> Option<(&ir::IndexRange, ir::RangeScanIteration)>,
+) -> Vec<S> {
+    let ranges = plans
+        .iter()
+        .enumerate()
+        .filter_map(|(position, plan)| {
+            range(plan).map(|(bounds, iteration)| (position, bounds.width(), iteration))
+        })
+        .collect::<Vec<_>>();
+    if ranges
+        .iter()
+        .any(|(_, _, iteration)| *iteration == ir::RangeScanIteration::Reverse)
+    {
+        return plans;
+    }
+    let (Some(&(first, _, _)), Some(&(narrowest, _, _))) = (
+        ranges.first(),
+        ranges.iter().min_by_key(|(_, width, _)| *width),
+    ) else {
+        return plans;
+    };
+    let narrowest = plans.remove(narrowest);
+    plans.insert(first, narrowest);
+    plans
 }
 
 /// Fold every range of `plans` into the first kept range with the same key

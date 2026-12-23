@@ -593,8 +593,6 @@ def validate_fuzz_matrices(root: Path, catalog: Catalog) -> list[str]:
     errors = []
     for path in (root / ".github" / "workflows").glob("*.yml"):
         text = path.read_text()
-        if "cargo fuzz run ${{ matrix.target }}" not in text:
-            continue
         for match in MATRIX_FUZZ.finditer(text):
             directory = match.group("directory")
             target = match.group("target")

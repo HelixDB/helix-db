@@ -32,24 +32,96 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run complete normalized planner shard
         env:
           HELIX_PLANNER_SHARD_COUNT: "4"
           HELIX_PLANNER_SHARD_INDEX: ${{ matrix.shard }}
         run: cargo run --release -p helix-db-testkit --example check_planner_matrix
 
+  # Each fuzz workspace builds every target once, with the same sanitizer
+  # and flags `cargo fuzz run` uses; the run legs below fuzz one target
+  # each from those binaries.
+  fuzz-build:
+    name: Build fuzz targets in ${{ matrix.fuzz_dir }}
+    runs-on: ubuntu-24.04-arm
+    # ~12-14 min on 4 jobs on EC2 (c8g/m8g), peak rustc RSS ~13.6 GB.
+    # This runner has 16 GB, so the build runs 2 jobs (see below).
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fuzz_dir: [crates/db-testkit/fuzz, crates/db/fuzz]
+    # cargo-fuzz passes -Z flags, so override the stable rust-toolchain.toml
+    # pin with a dated nightly: a new one each day breaks builds. Not
+    # nightly-2026-11-01, which cannot compile db (rust-lang/rust#165263,
+    # reverted in nightly-2026-11-03).
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-11-03
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+      # No rust-cache: the sanitizer build only runs nightly, and its target
+      # directory would push PR caches out of the full repository cache.
+      # The sanitized binaries are 300-700 MB, too large for GNU ld's aarch64
+      # branches ("relocation truncated to fit: R_AARCH64_CALL26"), so link
+      # with the toolchain's rust-lld, which inserts range-extension thunks.
+      # cargo-fuzz appends its own flags to these.
+      - name: Build every fuzz target
+        working-directory: ${{ matrix.fuzz_dir }}
+        env:
+          RUSTFLAGS: -Clinker-features=+lld -Clink-self-contained=+linker -Zunstable-options
+          # One rustc peaked at ~13.6 GB; 2 jobs keeps it from overlapping
+          # other large compiles or links on the 16 GB runner.
+          CARGO_BUILD_JOBS: "2"
+        run: cargo fuzz build
+      - name: Report memory and disk headroom
+        if: always()
+        run: |
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+      - name: Collect the fuzz binaries
+        id: artifact
+        working-directory: ${{ matrix.fuzz_dir }}
+        env:
+          FUZZ_DIR: ${{ matrix.fuzz_dir }}
+        run: |
+          mkdir "$RUNNER_TEMP/fuzz-targets"
+          targets=$(cargo fuzz list)
+          for target in $targets; do
+            cp "target/aarch64-unknown-linux-gnu/release/$target" "$RUNNER_TEMP/fuzz-targets/"
+          done
+          echo "name=fuzz-targets-${FUZZ_DIR//\//-}" >> "$GITHUB_OUTPUT"
+      # About 2 GB of binaries per workspace, 300-400 MB zipped.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/fuzz-targets/
+          if-no-files-found: error
+          retention-days: 1
+
   fuzz:
     name: Fuzz ${{ matrix.target }}
+    needs: fuzz-build
+    # A workspace that fails to build fails only its own legs, at download.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04-arm
-    # A cold leg builds cargo-fuzz and the ASAN target before its five-minute
-    # window; set from a cold estimate, tighten to the measured p95 + 5 min.
-    timeout-minutes: 40
+    # The checked-in corpus, then a five-minute fuzz window.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
           - fuzz_dir: crates/db-testkit/fuzz
             target: query_json
+          - fuzz_dir: crates/db-testkit/fuzz
+            target: query_json_arena
           - fuzz_dir: crates/db-testkit/fuzz
             target: planner_context_ast
           - fuzz_dir: crates/db-testkit/fuzz
@@ -70,21 +142,37 @@ jobs:
             target: current_index_v2_bitmap
     steps:
       - uses: actions/checkout@v6
-      # A dated nightly: a new one each day breaks builds and cache keys.
-      - uses: dtolnay/rust-toolchain@master
+      - name: Name the build artifact
+        id: artifact
+        env:
+          FUZZ_DIR: ${{ matrix.fuzz_dir }}
+        run: echo "name=fuzz-targets-${FUZZ_DIR//\//-}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v5
         with:
-          toolchain: nightly-2026-11-01
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.fuzz_dir }}
-          workspaces: ${{ matrix.fuzz_dir }} -> target
-      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/fuzz-targets
+      # What `cargo fuzz run <target> -- -max_total_time=300` runs, without
+      # rebuilding: the target's corpus directory, its artifact prefix, and
+      # the ASAN options cargo-fuzz sets.
       - name: Run checked-in regression corpus and five-minute fuzz window
         working-directory: ${{ matrix.fuzz_dir }}
-        # cargo-fuzz passes -Z flags, so override the stable rust-toolchain.toml pin.
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-11-01
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=300
+          ASAN_OPTIONS: detect_odr_violation=0
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_BINARIES: ${{ runner.temp }}/fuzz-targets
+        run: |
+          chmod +x "$FUZZ_BINARIES/$FUZZ_TARGET"
+          mkdir -p "corpus/$FUZZ_TARGET" "artifacts/$FUZZ_TARGET"
+          "$FUZZ_BINARIES/$FUZZ_TARGET" -artifact_prefix="artifacts/$FUZZ_TARGET/" \
+            -max_total_time=300 "corpus/$FUZZ_TARGET"
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: ${{ matrix.fuzz_dir }}/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 14
 
   workload-matrix:
     name: Deterministic workload seeds
@@ -94,6 +182,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Oversized V4 bitmap cleanup and reopen
         run: >-
           cargo test -p db
@@ -112,6 +202,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Writers, readers, builds, and publication under compaction and restarts
         env:
           SOAK_SEEDS: "4"
@@ -142,6 +234,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Public vector create, search, drop, and residue contract
         run: >-
           cargo test --release -p db --features production-scale

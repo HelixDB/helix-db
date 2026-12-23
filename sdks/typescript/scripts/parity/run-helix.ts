@@ -20,7 +20,7 @@ import { cargoTarget, goGeneratedRoot, resultsRoot, rustGeneratedRoot, typescrip
 import { cypherFixturePath, readCypherCases, verifyCypherResults } from "./cypher-results.js";
 import { writeCypherCase } from "./cypher-client.js";
 
-const EXPECTED_RUNTIME = 240;
+const EXPECTED_RUNTIME = 243;
 const cypherCases = await readCypherCases();
 const TRANSACTION_CONFLICT_ATTEMPTS = 8;
 
@@ -189,7 +189,12 @@ async function runInstance(instance: Instance, dataRoot: string) {
       }
     }
 
-    for (const file of ["025-read-text-search-nodes.json", "027-read-text-search-edges.json"]) {
+    for (const file of [
+      "025-read-text-search-nodes.json",
+      "027-read-text-search-edges.json",
+      "028b-read-hybrid-search-nodes.json",
+      "028c-read-hybrid-search-edges.json",
+    ]) {
       const json = await readFile(join(instance.generatedRoot, "runtime", file), "utf8");
       const response = await postQuery(instance, json);
       if (response.ok) throw new Error(`${instance.label} ${file} unexpectedly succeeded after index DROP`);

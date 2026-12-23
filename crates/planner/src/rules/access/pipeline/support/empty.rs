@@ -36,6 +36,7 @@ pub(super) fn empty_pipeline_result(
             | logical::StreamPipelineOp::Order { .. }
             | logical::StreamPipelineOp::VectorSearch { .. }
             | logical::StreamPipelineOp::TextSearch { .. }
+            | logical::StreamPipelineOp::HybridSearch { .. }
             | logical::StreamPipelineOp::Distinct => {}
             logical::StreamPipelineOp::Expand { plan } => {
                 element = match plan.output {

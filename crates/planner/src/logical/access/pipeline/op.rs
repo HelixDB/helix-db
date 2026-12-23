@@ -65,6 +65,12 @@ pub enum StreamPipelineOp {
         /// Node- or edge-bound search plan.
         plan: Box<ir::RestrictedTextSearchPlan>,
     },
+    /// Reciprocal rank fusion of one vector and one BM25 ranking, both
+    /// restricted to the exact current stream.
+    HybridSearch {
+        /// Node- or edge-bound hybrid search plan.
+        plan: Box<ir::RestrictedHybridSearchPlan>,
+    },
     /// Row-preserving exact-text or regex filter that annotates kept rows
     /// with `$match_count` and `$matches`.
     Grep {
@@ -109,6 +115,8 @@ pub enum StreamPipelineOpKind {
     VectorSearch,
     /// `StreamPipelineOp::TextSearch`.
     TextSearch,
+    /// `StreamPipelineOp::HybridSearch`.
+    HybridSearch,
     /// `StreamPipelineOp::Grep`.
     Grep,
     /// `StreamPipelineOp::Variable`.
@@ -121,7 +129,7 @@ pub enum StreamPipelineOpKind {
 
 impl StreamPipelineOpKind {
     /// All stream-pipeline operator families.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Filter,
         Self::IndexMembership,
         Self::Window,
@@ -132,6 +140,7 @@ impl StreamPipelineOpKind {
         Self::Expand,
         Self::VectorSearch,
         Self::TextSearch,
+        Self::HybridSearch,
         Self::Grep,
         Self::Variable,
         Self::VariableWrite,
@@ -153,6 +162,7 @@ impl StreamPipelineOp {
             Self::Expand { .. } => StreamPipelineOpKind::Expand,
             Self::VectorSearch { .. } => StreamPipelineOpKind::VectorSearch,
             Self::TextSearch { .. } => StreamPipelineOpKind::TextSearch,
+            Self::HybridSearch { .. } => StreamPipelineOpKind::HybridSearch,
             Self::Grep { .. } => StreamPipelineOpKind::Grep,
             Self::Variable { .. } => StreamPipelineOpKind::Variable,
             Self::VariableWrite { .. } => StreamPipelineOpKind::VariableWrite,
@@ -165,9 +175,10 @@ impl StreamPipelineOp {
         match self {
             // Grep adds row annotations a later filter may read, so filters
             // must not commute across it.
-            Self::VectorSearch { .. } | Self::TextSearch { .. } | Self::Grep { .. } => {
-                properties::EffectKind::OrderSensitive
-            }
+            Self::VectorSearch { .. }
+            | Self::TextSearch { .. }
+            | Self::HybridSearch { .. }
+            | Self::Grep { .. } => properties::EffectKind::OrderSensitive,
             Self::VariableWrite { .. } => properties::EffectKind::Barrier,
             Self::Filter { .. }
             | Self::IndexMembership { .. }
@@ -223,6 +234,7 @@ impl StreamPipelineOp {
             | Self::Expand { .. }
             | Self::VectorSearch { .. }
             | Self::TextSearch { .. }
+            | Self::HybridSearch { .. }
             | Self::Grep { .. }
             | Self::VariableWrite { .. } => StreamRowEffect::Opaque,
         }
@@ -349,6 +361,7 @@ mod tests {
                 }),
             },
             variants_text_search(),
+            variants_hybrid_search(),
             StreamPipelineOp::Grep {
                 plan: Box::new(
                     ir::GrepPlan::new(
@@ -383,6 +396,7 @@ mod tests {
                 StreamRowEffect::Opaque,
                 StreamRowEffect::Opaque,
                 StreamRowEffect::Reorders,
+                StreamRowEffect::Opaque,
                 StreamRowEffect::Opaque,
                 StreamRowEffect::Opaque,
                 StreamRowEffect::Opaque,
@@ -446,6 +460,10 @@ mod tests {
             properties::EffectKind::OrderSensitive
         );
         assert_eq!(
+            variants_hybrid_search().effect(),
+            properties::EffectKind::OrderSensitive
+        );
+        assert_eq!(
             StreamPipelineOp::VariableWrite {
                 op: StreamVariableWriteOp::As(variable("rows")),
             }
@@ -485,6 +503,15 @@ mod tests {
                 .unwrap(),
                 k: ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN),
             }),
+        }
+    }
+
+    fn variants_hybrid_search() -> StreamPipelineOp {
+        let limit = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+        StreamPipelineOp::HybridSearch {
+            plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
+                ir::HybridSearchPlan::doc_for_tests(limit(), limit(), limit()),
+            )),
         }
     }
 }

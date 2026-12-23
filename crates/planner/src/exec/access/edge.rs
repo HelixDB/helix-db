@@ -90,6 +90,12 @@ pub enum ExecEdgeAccessPlan {
         /// Result count.
         k: ir::SearchLimitPlan,
     },
+    /// Edge reciprocal rank fusion of one vector and one text search,
+    /// ordered `$rrf_score` descending, `$id` ascending.
+    HybridSearch {
+        /// Validated hybrid search plan.
+        plan: Box<ir::HybridSearchPlan>,
+    },
     /// The rows of `scope` that `residual` accepts, in ascending ID order,
     /// as `ScanThenFilter` over the scope returns them. The database reads
     /// substring-index candidates for `query` when that costs less than
@@ -287,6 +293,21 @@ pub struct ExecEdgeSecondaryRangePlan {
     pub iteration: ir::RangeScanIteration,
 }
 
+impl ExecEdgeSecondaryRangePlan {
+    /// How an ordered intersection driven by `driver` reads this range as
+    /// one of its filters; see [`super::ExecNodeSecondaryRangePlan::read_as_filter`].
+    pub fn read_as_filter(&self, driver: &Self, limited: bool) -> super::RangeFilterRead {
+        if self.key.label != driver.key.label {
+            return super::RangeFilterRead::Set;
+        }
+        match (limited, self.range.width() >= driver.range.width()) {
+            (false, _) => super::RangeFilterRead::Raced,
+            (true, true) => super::RangeFilterRead::PerDriverRow,
+            (true, false) => super::RangeFilterRead::Set,
+        }
+    }
+}
+
 /// V2-aware edge secondary-ID set.
 ///
 /// The database resolves physical index ownership and generation from the
@@ -352,6 +373,9 @@ pub enum ExecEdgeSecondarySetPlan {
         rest: ir::AtLeast<ExecEdgeSecondarySetPlan, 1>,
     },
     /// Range-ordered intersection with post-filter limit semantics.
+    ///
+    /// Each range filter is read as [`ExecEdgeSecondaryRangePlan::read_as_filter`]
+    /// says; the other filters are resolved before the scan.
     OrderedIntersect {
         /// Range scan that defines result order.
         driver: ExecEdgeSecondaryRangePlan,

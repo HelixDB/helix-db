@@ -75,14 +75,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - architecture: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          - architecture: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+        # PRs build amd64 only: Rust CI compiles everything on arm64, and
+        # this keeps an x86_64 compile on crates PRs. Pushes to main and
+        # release dispatches build and test both architectures.
+        architecture: ${{ fromJSON(github.event_name == 'pull_request' && '["amd64"]' || '["amd64", "arm64"]') }}
+    runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       HELIX_IMAGE_REF: ghcr.io/helixdb/helixdb:ci-${{ matrix.architecture }}
@@ -94,18 +91,20 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          platforms: ${{ matrix.platform }}
+          platforms: linux/${{ matrix.architecture }}
           tags: ${{ env.HELIX_IMAGE_REF }}
           build-args: HELIX_BUILD_COMMIT=${{ github.sha }}
           load: true
           push: false
           provenance: false
           cache-from: type=gha,scope=helixdb-image-${{ matrix.architecture }}
-          cache-to: type=gha,mode=max,scope=helixdb-image-${{ matrix.architecture }}
+          # PR runs read main's layers but write none: their entries cannot be
+          # shared and only push useful entries out of the full repo cache.
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=helixdb-image-{0}', matrix.architecture) || '' }}
       - name: Packaging and runtime suite
         run: >-
           docker-image/test.sh
-          --platform ${{ matrix.platform }}
+          --platform linux/${{ matrix.architecture }}
           --image ${{ env.HELIX_IMAGE_REF }}
 
       - name: Save tested release image
@@ -134,7 +133,7 @@ jobs:
       IMAGE_REPOSITORY: ghcr.io/helixdb/helixdb
     steps:
       - uses: actions/checkout@v6
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Validate release source and version
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}

@@ -164,6 +164,68 @@ func TestGrepStepsAndMatchesPredicateJSON(t *testing.T) {
 	}
 }
 
+func TestHybridSearchStepsJSON(t *testing.T) {
+	vector := VectorArm("embedding", []float64{1, 0.5}, 50)
+	text := TextArm("body", "graph", 40)
+	cases := []struct {
+		name  string
+		value *Traversal
+		want  string
+	}{
+		{
+			"source nodes with defaults",
+			G().HybridSearchNodes("Doc", vector, text, 10),
+			`{"root":{"hybrid_search_nodes":{"label":"Doc","limit":{"literal":10},"rrf_k":60,"text":{"k":{"literal":40},"property":"body","query_text":{"value":{"string":"graph"}}},"vector":{"k":{"literal":50},"property":"embedding","query_vector":{"value":{"f32_array":[1,0.5]}}}}}}`,
+		},
+		{
+			"source edges with options",
+			G().HybridSearchEdges(
+				"MENTIONS",
+				VectorArm("embedding", ParamInput("vector"), ExprParam("k")),
+				TextArm("body", ExprParam("query"), BoundLiteral(3)),
+				ExprParam("limit"),
+				HybridRRFK(10),
+				HybridTenant(ParamInput("tenant")),
+			),
+			`{"root":{"hybrid_search_edges":{"label":"MENTIONS","limit":{"expr":{"param":"limit"}},"rrf_k":10,"tenant_value":{"expr":{"param":"tenant"}},"text":{"k":{"literal":3},"property":"body","query_text":{"expr":{"param":"query"}}},"vector":{"k":{"expr":{"param":"k"}},"property":"embedding","query_vector":{"expr":{"param":"vector"}}}}}}`,
+		},
+		{
+			"within nodes with literal tenant",
+			G().NWithLabel("Doc").HybridSearchNodesWithin("Doc", VectorArm("embedding", []float32{1}, 1), TextArm("body", "x", 1), 1, HybridTenant("acme")),
+			`{"root":{"hybrid_search_nodes_within":{"input":{"nodes_where":{"predicate":{"eq":{"left":{"property":"$label"},"right":{"constant":{"string":"Doc"}}}}}},"label":"Doc","limit":{"literal":1},"rrf_k":60,"tenant_value":{"value":{"string":"acme"}},"text":{"k":{"literal":1},"property":"body","query_text":{"value":{"string":"x"}}},"vector":{"k":{"literal":1},"property":"embedding","query_vector":{"value":{"f32_array":[1]}}}}}}`,
+		},
+		{
+			"within edges with nil tenant",
+			G().E(EdgeIDs(7)).HybridSearchEdgesWithin("CITES", VectorArm("embedding", []float32{0, 1}, 2), TextArm("note", "x", 2), 3, HybridTenant(nil), HybridRRFK(1)),
+			`{"root":{"hybrid_search_edges_within":{"input":{"edges":{"reference":{"ids":[7]}}},"label":"CITES","limit":{"literal":3},"rrf_k":1,"text":{"k":{"literal":2},"property":"note","query_text":{"value":{"string":"x"}}},"vector":{"k":{"literal":2},"property":"embedding","query_vector":{"value":{"f32_array":[0,1]}}}}}}`,
+		},
+	}
+	for _, tc := range cases {
+		body, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if string(body) != tc.want {
+			t.Fatalf("%s JSON:\nwant %s\n got %s", tc.name, tc.want, body)
+		}
+	}
+
+	arm, err := json.Marshal(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"property":"embedding","query_vector":{"value":{"f32_array":[1,0.5]}},"k":{"literal":50}}`; string(arm) != want {
+		t.Fatalf("vector arm JSON:\nwant %s\n got %s", want, arm)
+	}
+	arm, err = json.Marshal(TextArm("body", ParamInput("query"), ExprParam("k")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"property":"body","query_text":{"expr":{"param":"query"}},"k":{"expr":{"param":"k"}}}`; string(arm) != want {
+		t.Fatalf("text arm JSON:\nwant %s\n got %s", want, arm)
+	}
+}
+
 func TestVectorIndexSpecRequiresDimensionAndMetric(t *testing.T) {
 	spec := NodeVectorIndex("Doc", "embedding", 3, VectorDistanceCosine, "tenant_id")
 	body, err := json.Marshal(spec)
@@ -2028,6 +2090,10 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 		{"text edges within typed", G().E(AllEdges()).TextSearchEdgesWithinWith("MENTIONS", "body", ParamInput("query"), BoundExpr(ExprParam("k")), &tenant)},
 		{"grep nodes within", G().NWithLabel("Doc").GrepNodesWithin("Doc", "body", GrepRegex("a+"))},
 		{"grep edges within", G().E(AllEdges()).GrepEdgesWithin("MENTIONS", "body", GrepLiteralParam("needle").CaseInsensitive())},
+		{"hybrid nodes", G().HybridSearchNodes("Doc", VectorArm("embedding", []float32{1, 2, 3}, 5), TextArm("body", "query", 5), 5)},
+		{"hybrid edges", G().HybridSearchEdges("MENTIONS", VectorArm("embedding", ExprParam("vector"), 5), TextArm("body", "query", 5), 5, HybridTenant("acme"))},
+		{"hybrid nodes within", G().NWithLabel("Doc").HybridSearchNodesWithin("Doc", VectorArm("embedding", []float64{1, 2, 3}, 5), TextArm("body", ParamInput("query"), 5), ExprParam("limit"))},
+		{"hybrid edges within", G().E(AllEdges()).HybridSearchEdgesWithin("MENTIONS", VectorArm("embedding", []float32{1, 2, 3}, 5), TextArm("body", "query", 5), 5, HybridRRFK(5))},
 		{"in", G().N(NodeID(1)).In("FOLLOWS")},
 		{"both", G().N(NodeID(1)).Both()},
 		{"out edges", G().N(NodeID(1)).OutE("FOLLOWS")},

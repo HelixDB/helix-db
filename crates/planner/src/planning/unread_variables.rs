@@ -165,6 +165,8 @@ macro_rules! step_parts {
             | AstNode::TextSearchNodes { .. }
             | AstNode::VectorSearchEdges { .. }
             | AstNode::TextSearchEdges { .. }
+            | AstNode::HybridSearchNodes { .. }
+            | AstNode::HybridSearchEdges { .. }
             | AstNode::CreateIndex { .. }
             | AstNode::DropIndex { .. }
             | AstNode::GetIndexBuild { .. }
@@ -205,6 +207,8 @@ macro_rules! step_parts {
             | AstNode::GrepEdgesWithin { input, .. }
             | AstNode::VectorSearchNodesWithin { input, .. }
             | AstNode::VectorSearchEdgesWithin { input, .. }
+            | AstNode::HybridSearchNodesWithin { input, .. }
+            | AstNode::HybridSearchEdgesWithin { input, .. }
             | AstNode::Out { input, .. }
             | AstNode::In { input, .. }
             | AstNode::Both { input, .. }
@@ -496,7 +500,7 @@ const MAX_COPIED_BYTES: usize = 1 << 20;
 /// and orderings.
 ///
 /// Such a stream carries no row annotations (`$distance`, `$score`,
-/// bindings, sacks) and reads no variable, so `n(var)` over its result
+/// `$rrf_score`, bindings, sacks) and reads no variable, so `n(var)` over its result
 /// yields exactly its rows: the same elements, in the same order, with the
 /// same repeats. Only the row path differs: `n(var)` starts each row's path
 /// afresh while the inlined traversal keeps its history, which only a

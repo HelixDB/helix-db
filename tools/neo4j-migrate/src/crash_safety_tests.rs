@@ -1907,6 +1907,24 @@ async fn an_older_target_can_resume_without_creating_a_removed_index() {
         .unwrap();
     assert_eq!(plan, [indexes::mirror_spec(&doc_vector_index()).unwrap()]);
 
+    // A Helix Cloud gateway wraps the same rejection in its own code.
+    let cloud = Proxy::with_reply(
+        "",
+        "neo4j_migrate_index_build",
+        (
+            400,
+            br#"{"error":"invalid_request","msg":"Invalid request: invalid query JSON: unknown variant `get_index_build`, expected one of `n`"}"#,
+        ),
+    )
+    .await;
+    cloud.hold.store(true, Ordering::SeqCst);
+    let mut on_cloud = indexes::Builds::new(&disabled);
+    on_cloud
+        .reattach(&sink_at(&cloud.url), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(on_cloud.disabled_checkpoint(), disabled);
+
     // A different decoding error must not silently discard receipts.
     let invalid = Proxy::with_reply(
         "",
@@ -2158,6 +2176,205 @@ async fn finalize_retries_a_blocked_unique_build_after_data_repair() {
     .is_none());
 }
 
+/// The unique build is in no checkpoint. If finalize gave up on it without
+/// an abort, it would outlive a constraint the operator then removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unique_build_finalize_gives_up_on_stops_rejecting_writes() {
+    let helix = Helix::start("unique-abandoned").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let fence = lease.fence();
+    let write = |id: &str| {
+        let steps = [keyed_doc(id, 1)];
+        let (sink, request) = (sink.clone(), requests::replay(&fence, &steps, None));
+        async move { sink.send(&request, true).await }
+    };
+    write("a").await.unwrap();
+    write("b").await.unwrap();
+    let schema = [SourceIndex::Unique {
+        label: "Doc".into(),
+        property: "key".into(),
+    }];
+    let builds = indexes::Builds::new(&IndexMirror::Started { builds: vec![] });
+    let err = indexes::finalize(&sink, &builds, &schema, index_deadline())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.downcast_ref(), Some(indexes::BuildError::Incomplete(detail))
+            if detail.contains("aborted") && detail.contains("uniqueness_violation")),
+        "{err:#}"
+    );
+    let unique = IndexSpec::node_unique_equality("Doc", "key");
+    let gone = sink
+        .send(&requests::index_build(unique), false)
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code(), Some("index_not_found"));
+
+    // The operator drops the constraint in Neo4j instead of the duplicates.
+    indexes::finalize(&sink, &builds, &[], index_deadline())
+        .await
+        .unwrap();
+    write("c").await.unwrap();
+}
+
+/// Drop `work` once its abort of `index` is applied but not yet durable, as
+/// a killed migrator would. Helix then never starts the cleanup by itself.
+async fn stop_during_abort(sink: &Sink, index: IndexSpec, work: impl Future<Output = ()>) {
+    let aborting = async {
+        loop {
+            let build = sink
+                .send(&requests::index_build(index.clone()), false)
+                .await;
+            if build.is_ok_and(|build| {
+                indexes::find_str(&build, "stage").is_some_and(|s| s.starts_with("aborting"))
+            }) {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = aborting => {}
+        () = work => panic!("{index:?} was never seen aborting"),
+    }
+}
+
+/// `finalize` must finish what an interrupted one left behind: its index is
+/// busy until the abort is cleaned up, and no other command need follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finalize_recovers_from_a_stop_while_aborting_its_unique_build() {
+    let helix = Helix::start("unique-interrupted").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    let fence = lease.fence();
+    let duplicates = requests::replay(&fence, &[keyed_doc("a", 1), keyed_doc("b", 1)], None);
+    sink.send(&duplicates, true).await.unwrap();
+    let schema = [SourceIndex::Unique {
+        label: "Doc".into(),
+        property: "key".into(),
+    }];
+    let builds = indexes::Builds::new(&IndexMirror::Started { builds: vec![] });
+    let unique = IndexSpec::node_unique_equality("Doc", "key");
+    stop_during_abort(&sink, unique.clone(), async {
+        let _ = indexes::finalize(&sink, &builds, &schema, index_deadline()).await;
+    })
+    .await;
+
+    let repair = requests::replay(&fence, &[keyed_doc("b", 2)], None);
+    sink.send(&repair, true).await.unwrap();
+    indexes::finalize(&sink, &builds, &schema, index_deadline())
+        .await
+        .unwrap();
+    assert!(indexes::create(&sink, unique).await.unwrap().is_none());
+}
+
+/// The same stop while aborting a mirrored build: the next wait must see it
+/// aborted instead of running out of budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_recovers_from_a_stop_while_aborting_a_mirrored_build() {
+    let helix = Helix::start("mirror-interrupted").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    write_docs(&sink, &lease, &[4, 3]).await;
+    let vector = indexes::mirror_spec(&doc_vector_index()).unwrap();
+    let mirror = IndexMirror::Started {
+        builds: indexes::start_builds(&sink, [vector.clone()], index_deadline())
+            .await
+            .unwrap(),
+    };
+    let (budget, every) = (Duration::from_secs(60), Duration::from_millis(50));
+    stop_during_abort(&sink, vector, async {
+        let _ = indexes::Builds::new(&mirror)
+            .wait(&sink, budget, every)
+            .await;
+    })
+    .await;
+
+    let mut resumed = indexes::Builds::new(&mirror);
+    resumed.wait(&sink, budget, every).await.unwrap();
+    let err = resumed.ensure_complete(&[doc_vector_index()]).unwrap_err();
+    assert!(err.to_string().contains("aborted"), "{err}");
+}
+
+/// Index changes are not in CDC. Finalize must notice a definition no run
+/// has mirrored, without creating it, and wait for one that still builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finalize_requires_every_current_neo4j_index() {
+    let helix = Helix::start("unmirrored").await;
+    let (sink, lease) = leased(&helix, &["Doc"], &[]).await;
+    write_docs(&sink, &lease, &[4, 3]).await;
+    let range = SourceIndex::Range {
+        label: "Doc".into(),
+        property: "key".into(),
+    };
+    let mut builds = indexes::Builds::new(&IndexMirror::Started {
+        builds: indexes::start_builds(&sink, indexes::mirror_spec(&range), index_deadline())
+            .await
+            .unwrap(),
+    });
+    builds
+        .wait(&sink, Duration::from_secs(60), Duration::from_millis(50))
+        .await
+        .unwrap();
+    let finalize = |sink: Sink, indexes: Vec<SourceIndex>| {
+        let builds = &builds;
+        async move { indexes::finalize(&sink, builds, &indexes, index_deadline()).await }
+    };
+    let incomplete = |result: anyhow::Result<()>, expected: &str| {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err.downcast_ref(), Some(indexes::BuildError::Incomplete(detail))
+                if detail.contains("embedding") && detail.contains(expected)),
+            "{err:#}"
+        );
+    };
+    finalize(sink.clone(), vec![range.clone()]).await.unwrap();
+
+    let current = vec![range.clone(), doc_vector_index()];
+    incomplete(
+        finalize(sink.clone(), current.clone()).await,
+        "retry-indexes",
+    );
+    let vector = indexes::mirror_spec(&doc_vector_index()).unwrap();
+    let missing = sink
+        .send(&requests::index_build(vector.clone()), false)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Some("index_not_found"));
+
+    // A build outside the checkpoint counts only once it succeeds.
+    let blocked = indexes::create(&sink, vector.clone()).await.unwrap();
+    await_status(&sink, &blocked.unwrap(), "blocked").await;
+    incomplete(finalize(sink.clone(), current.clone()).await, "aborted");
+    write_docs(&sink, &lease, &[4, 4]).await;
+    indexes::create(&sink, vector.clone()).await.unwrap();
+    finalize(sink.clone(), current).await.unwrap();
+    assert!(indexes::create(&sink, vector).await.unwrap().is_none());
+
+    // The old definition is still active, but Neo4j now has another one.
+    let redefined = SourceIndex::Vector {
+        label: "Doc".into(),
+        property: "embedding".into(),
+        dimensions: 4,
+        similarity: "euclidean".into(),
+    };
+    incomplete(
+        finalize(sink.clone(), vec![range.clone(), redefined.clone()]).await,
+        "Euclidean",
+    );
+    // A server without the lookup cannot tell, and must not block cutover.
+    let older = Proxy::with_reply(
+        &helix.url,
+        "neo4j_migrate_index_build",
+        (
+            400,
+            br#"{"error":"invalid_query_json","msg":"unknown variant `get_index_build`"}"#,
+        ),
+    )
+    .await;
+    older.hold.store(true, Ordering::SeqCst);
+    finalize(sink_at(&older.url), vec![range, redefined])
+        .await
+        .unwrap();
+}
+
 /// A missing status must not count as success. Report both checkpoint IDs,
 /// even if a transport retry prevents the second request from starting.
 #[tokio::test]
@@ -2179,9 +2396,15 @@ async fn mirrored_wait_covers_missing_status_and_in_flight_retries() {
         .collect(),
     };
     let marker = "neo4j_migrate_index_status";
-    for proxy in [
-        Proxy::with_reply("", marker, (200, br#"{"op":{}}"#)).await,
-        Proxy::start("", marker).await,
+    // Each poll asks about both builds. A missing status is asked for again,
+    // though the create that wakes the index worker keeps failing. A refused
+    // request is retried within its poll.
+    for (proxy, requests) in [
+        (
+            Proxy::with_reply("", marker, (200, br#"{"op":{}}"#)).await,
+            3,
+        ),
+        (Proxy::start("", marker).await, 1),
     ] {
         proxy.hold.store(true, Ordering::SeqCst);
         let sink = sink_at(&proxy.url);
@@ -2198,7 +2421,7 @@ async fn mirrored_wait_covers_missing_status_and_in_flight_retries() {
         .await
         .expect("the watch must bound HTTP retries")
         .unwrap_err();
-        assert!(proxy.refused.load(Ordering::SeqCst) > 0);
+        assert!(proxy.refused.load(Ordering::SeqCst) >= requests);
         let indexes::BuildError::Timeout(pending) = err else {
             panic!("{err}")
         };

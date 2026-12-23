@@ -260,6 +260,55 @@ fn ast_children<'a>(node: &'a AstNode, push: &mut impl FnMut(Node<'a>)) {
             push(Node::Input(query));
             bound(push, k);
         }
+        AstNode::HybridSearchNodes {
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        }
+        | AstNode::HybridSearchEdges {
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        } => {
+            tenant_value
+                .iter()
+                .for_each(|value| push(Node::Input(value)));
+            push(Node::Input(&vector.query_vector));
+            bound(push, &vector.k);
+            push(Node::Input(&text.query_text));
+            bound(push, &text.k);
+            bound(push, limit);
+        }
+        AstNode::HybridSearchNodesWithin {
+            input,
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        }
+        | AstNode::HybridSearchEdgesWithin {
+            input,
+            tenant_value,
+            vector,
+            text,
+            limit,
+            ..
+        } => {
+            push(Node::Ast(input));
+            tenant_value
+                .iter()
+                .for_each(|value| push(Node::Input(value)));
+            push(Node::Input(&vector.query_vector));
+            bound(push, &vector.k);
+            push(Node::Input(&text.query_text));
+            bound(push, &text.k);
+            bound(push, limit);
+        }
         AstNode::Out { input, .. }
         | AstNode::In { input, .. }
         | AstNode::Both { input, .. }
