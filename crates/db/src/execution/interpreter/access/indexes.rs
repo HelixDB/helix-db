@@ -205,8 +205,9 @@ impl<'db> ExecutionContext<'db> {
     /// it accepts.
     ///
     /// The label and the lane are read concurrently only when the request's
-    /// [`super::SharedIndexReads`] have a read free, which this read holds
-    /// until it ends; otherwise they are read one after the other.
+    /// [`crate::query_resources::shared_reads::SharedIndexReads`] have a read
+    /// free, which this read holds until it ends; otherwise they are read one
+    /// after the other.
     pub(in crate::execution::interpreter) async fn unindexed_label_rows(
         &self,
         element_kind: crate::index_lifecycle::IndexElementKind,

@@ -15,10 +15,10 @@
 //! range driver still runs only after all of its filters are resolved.
 //!
 //! Every child read beyond the first of a composite also takes one of the
-//! request's [`SharedIndexReads`], which every step context of the request
-//! shares, parallel steps included. A composite that finds none free reads
-//! its children one at a time, as it did before reads were concurrent. So one
-//! request keeps at most
+//! request's [`shared_reads::SharedIndexReads`], which every step context of
+//! the request shares, parallel steps included. A composite that finds none
+//! free reads its children one at a time, as it did before reads were
+//! concurrent. So one request keeps at most
 //!
 //! ```text
 //! concurrent resolves + PARALLEL_INDEX_READS - 1
@@ -29,7 +29,6 @@
 //! set and its label bitmap). A lone set still reaches the full per-set bound.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use futures::{future, stream, FutureExt, Stream, StreamExt, TryStreamExt};
@@ -39,56 +38,11 @@ use roaring::RoaringTreemap;
 use super::super::ExecutionContext;
 use crate::encoding::v2::values::property::{equality_index_value, property_value::PropertyValue};
 use crate::error::Result;
-use crate::query_resources::{self, bitmap};
+use crate::query_resources::{self, bitmap, shared_reads};
 
 /// Concurrent child reads one secondary-index set keeps in flight.
-///
-/// This is [`helix_planner::cost::MAX_PARALLEL_KV_READS`], the default of the
-/// planner's `max_parallel_kv_reads`, so pricing and execution share one bound.
 pub(in crate::execution::interpreter) const PARALLEL_INDEX_READS: NonZeroUsize =
-    helix_planner::cost::MAX_PARALLEL_KV_READS;
-
-/// Concurrent child reads one request may add beyond one read per set it is
-/// resolving, shared by every step context of the request.
-///
-/// A composite takes what is free when it starts reading and returns it when
-/// its read ends; taking never waits, so no set can block on another.
-#[derive(Debug)]
-pub(in crate::execution::interpreter) struct SharedIndexReads(AtomicUsize);
-
-impl Default for SharedIndexReads {
-    fn default() -> Self {
-        Self(AtomicUsize::new(PARALLEL_INDEX_READS.get() - 1))
-    }
-}
-
-impl SharedIndexReads {
-    /// Take up to `wanted` extra reads, as many as are free now.
-    pub(super) fn take(&self, wanted: usize) -> ExtraIndexReads<'_> {
-        let (Ok(free) | Err(free)) =
-            self.0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
-                    Some(free - free.min(wanted))
-                });
-        ExtraIndexReads {
-            pool: self,
-            taken: free.min(wanted),
-        }
-    }
-}
-
-/// Extra reads one composite holds until its read ends.
-pub(super) struct ExtraIndexReads<'a> {
-    pool: &'a SharedIndexReads,
-    /// Reads taken, at most the number wanted.
-    pub(super) taken: usize,
-}
-
-impl Drop for ExtraIndexReads<'_> {
-    fn drop(&mut self) {
-        self.pool.0.fetch_add(self.taken, Ordering::SeqCst);
-    }
-}
+    shared_reads::PARALLEL_INDEX_READS;
 
 /// The filters of an ordered intersection, resolved for its range driver.
 #[derive(Default)]
@@ -224,10 +178,10 @@ impl<'db> ExecutionContext<'db> {
     /// each child gets `reads / width` (at least 1) of the budget for its own
     /// children. A nested set therefore never keeps more than `reads` leaf
     /// reads in flight at any depth. Every child beyond the first also needs
-    /// one of the request's [`SharedIndexReads`], taken once when the stream
-    /// is created, so a busy request narrows `width`, down to one child at a
-    /// time. Results, and so the first error, arrive in plan order. Later
-    /// children may already be in flight, and they are dropped when an
+    /// one of the request's [`shared_reads::SharedIndexReads`], taken once when
+    /// the stream is created, so a busy request narrows `width`, down to one
+    /// child at a time. Results, and so the first error, arrive in plan order.
+    /// Later children may already be in flight, and they are dropped when an
     /// earlier child fails.
     pub(in crate::execution::interpreter) fn read_children<'a, C: ?Sized + 'a, T: 'a, F>(
         &'a self,
