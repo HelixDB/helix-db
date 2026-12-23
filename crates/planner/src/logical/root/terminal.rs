@@ -40,8 +40,10 @@ impl StreamCardinality {
     /// each element, whose path a later `other_n()` reads. The query's plan
     /// reads a set of indexes in an order its costs choose, such as labels one
     /// after another, while a count over the indexes reads them in ID order.
-    /// The projection leaves out an `orderBy` among the operators that end the
-    /// pipeline, which would sort rows whose count it does not change.
+    /// The projection keeps an `orderBy` among the operators that end the
+    /// pipeline, though it does not change the count: its cost is part of what
+    /// chooses the query's plan, so without it the count could read the rows
+    /// in another order.
     ///
     /// Any other counted access pipeline that saves its stream (`.as()`,
     /// `.store()`) splits at the first variable write: the operators before
@@ -83,20 +85,8 @@ impl StreamCardinality {
                     | StreamPipelineOp::VariableWrite { .. } => false,
                 });
                 if reads_order {
-                    let counted = ops
-                        .iter()
-                        .enumerate()
-                        .filter(|(position, op)| {
-                            !matches!(op, StreamPipelineOp::Order { .. })
-                                || last_step.is_some_and(|last_step| *position < last_step)
-                        })
-                        .map(|(_, op)| op.clone())
-                        .collect::<Vec<_>>();
-                    let counted = ir::AtLeast::try_from_vec(counted)
-                        .and_then(|ops| AccessPipeline::new(pipeline.access().clone(), ops))
-                        .expect("an order-reading pipeline keeps the step that reads the order");
                     RootStream::Project(Box::new(StreamProject::new(
-                        RootStream::Access(AccessStream::Pipeline(counted)),
+                        RootStream::Access(AccessStream::Pipeline(pipeline)),
                         ir::ProjectionPlan::Id,
                     )))
                 } else if pipeline.effect() == properties::EffectKind::Barrier {
@@ -316,11 +306,17 @@ mod tests {
         }
     }
 
-    /// A count counts the IDs of its query's plan where a step reads the
-    /// rows a window or a dedup kept by their order, leaving out a sort that
-    /// ends the pipeline. Windows and sorts that end it, and a dedup no
-    /// `other_n()` follows, leave the count to read its own source, and a
-    /// stream saved before any window still splits at the write.
+    fn window(start: usize, end: Option<usize>) -> StreamPipelineOp {
+        StreamPipelineOp::Window {
+            window: logical::AccessWindowRange::new(start, end).unwrap(),
+        }
+    }
+
+    /// A count counts the IDs of its query's own pipeline where a step reads
+    /// the rows a window or a dedup kept by their order, with every sort and
+    /// window that ends it. Windows and sorts that end any other pipeline, and
+    /// a dedup no `other_n()` follows, leave the count to read its own source,
+    /// and a stream saved before any window still splits at the write.
     #[test]
     fn counts_project_ids_only_where_a_later_step_reads_the_rows_order_kept() {
         let limit = StreamPipelineOp::Limit {
@@ -343,27 +339,22 @@ mod tests {
                 ir::HybridSearchPlan::doc_for_tests(bound(), bound(), bound()),
             )),
         };
-        for (ops, projected) in [
-            (
-                vec![limit.clone(), late.clone()],
-                &[limit.clone(), late.clone()][..],
-            ),
-            (
-                vec![limit.clone(), late.clone(), order.clone()],
-                &[limit.clone(), late.clone()],
-            ),
-            (
-                vec![order.clone(), limit.clone(), late.clone()],
-                &[order.clone(), limit.clone(), late.clone()],
-            ),
-            (
-                vec![both_e.clone(), StreamPipelineOp::Distinct, other_n.clone()],
-                &[both_e.clone(), StreamPipelineOp::Distinct, other_n.clone()],
-            ),
-            (
-                vec![both_e.clone(), hybrid.clone(), other_n.clone()],
-                &[both_e.clone(), hybrid.clone(), other_n.clone()],
-            ),
+        for ops in [
+            vec![limit.clone(), late.clone()],
+            vec![limit.clone(), late.clone(), order.clone()],
+            vec![order.clone(), limit.clone(), late.clone()],
+            // Without the sorts, the windows around them would be adjacent.
+            vec![
+                window(0, Some(5)),
+                late.clone(),
+                window(0, Some(3)),
+                order.clone(),
+                window(1, None),
+                order.clone(),
+                limit.clone(),
+            ],
+            vec![both_e.clone(), StreamPipelineOp::Distinct, other_n.clone()],
+            vec![both_e.clone(), hybrid.clone(), other_n.clone()],
         ] {
             let RootStream::Project(project) = count_input(&ops) else {
                 panic!("{ops:?} counts its query's IDs");
@@ -373,7 +364,7 @@ mod tests {
                 matches!(
                     project.input(),
                     RootStream::Access(AccessStream::Pipeline(pipeline))
-                        if pipeline.ops() == projected
+                        if pipeline.ops() == ops
                 ),
                 "{ops:?}: {:?}",
                 project.input()

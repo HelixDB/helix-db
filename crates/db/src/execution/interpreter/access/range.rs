@@ -93,21 +93,24 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
+    /// The next row of `cursor`, whose consumer takes at most `demand` more,
+    /// this one included, or an unknown number.
     pub(in crate::execution::interpreter) async fn next_range_cursor(
         &self,
         cursor: &mut crate::index_lifecycle::secondary::OrderedRangeCursor,
+        demand: Option<core::num::NonZeroUsize>,
     ) -> Result<Option<u64>> {
         if let Some(active) = self.active_write_tx() {
-            return cursor.next(&active.txn, self).await;
+            return cursor.next(&active.txn, demand, self).await;
         }
         if let Some(view) = self.request_read_view() {
-            return cursor.next(view, self).await;
+            return cursor.next(view, demand, self).await;
         }
         outside_request_view!(
             relaxed: {
                 match self.db.storage() {
-                    HelixStorage::Reader(reader) => cursor.next(reader.as_ref(), self).await,
-                    HelixStorage::Writer(writer) => cursor.next(writer.db(), self).await,
+                    HelixStorage::Reader(reader) => cursor.next(reader.as_ref(), demand, self).await,
+                    HelixStorage::Writer(writer) => cursor.next(writer.db(), demand, self).await,
                 }
             },
             closed: Err(HelixDbError::InvariantViolation(
@@ -549,8 +552,11 @@ impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionCont
     fn budget(&self) -> Option<&crate::query_resources::Budget> {
         self.row_memory.as_ref()
     }
-    // A Cypher request reports each index entry as a scanned row and each
-    // authoritative verification as a point read.
+    fn shared_reads(&self) -> Option<&crate::query_resources::shared_reads::SharedIndexReads> {
+        Some(&self.shared_index_reads)
+    }
+    // A Cypher request reports each index entry as a scanned row, and the
+    // records read to verify entries as a point read or one multi-get.
     fn entry_visited(&self) {
         #[cfg(test)]
         self.range_reads.entry_visited();
@@ -562,15 +568,22 @@ impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionCont
             ..Default::default()
         });
     }
-    fn authoritative_read(&self) {
+    fn authoritative_reads(&self, records: usize) {
         #[cfg(test)]
-        self.range_reads.authoritative_read();
+        self.range_reads.authoritative_reads(records);
         let Some(budget) = &self.row_memory else {
             return;
         };
-        budget.record_reads(crate::cypher::StorageReadUsage {
-            point_gets: 1,
-            ..Default::default()
+        budget.record_reads(match records {
+            1 => crate::cypher::StorageReadUsage {
+                point_gets: 1,
+                ..Default::default()
+            },
+            _ => crate::cypher::StorageReadUsage {
+                multi_get_batches: 1,
+                multi_get_keys: records,
+                ..Default::default()
+            },
         });
     }
     #[cfg(test)]

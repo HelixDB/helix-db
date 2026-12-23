@@ -15,10 +15,10 @@
 //! range driver still runs only after all of its filters are resolved.
 //!
 //! Every child read beyond the first of a composite also takes one of the
-//! request's [`SharedIndexReads`], which every step context of the request
-//! shares, parallel steps included. A composite that finds none free reads
-//! its children one at a time, as it did before reads were concurrent. So one
-//! request keeps at most
+//! request's [`shared_reads::SharedIndexReads`], which every step context of
+//! the request shares, parallel steps included. A composite that finds none
+//! free reads its children one at a time, as it did before reads were
+//! concurrent. So one request keeps at most
 //!
 //! ```text
 //! concurrent resolves + PARALLEL_INDEX_READS - 1
@@ -29,7 +29,6 @@
 //! set and its label bitmap). A lone set still reaches the full per-set bound.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use futures::{future, stream, FutureExt, Stream, StreamExt, TryStreamExt};
@@ -39,56 +38,11 @@ use roaring::RoaringTreemap;
 use super::super::ExecutionContext;
 use crate::encoding::v2::values::property::{equality_index_value, property_value::PropertyValue};
 use crate::error::Result;
-use crate::query_resources::{self, bitmap};
+use crate::query_resources::{self, bitmap, shared_reads};
 
 /// Concurrent child reads one secondary-index set keeps in flight.
-///
-/// This is [`helix_planner::cost::MAX_PARALLEL_KV_READS`], the default of the
-/// planner's `max_parallel_kv_reads`, so pricing and execution share one bound.
 pub(in crate::execution::interpreter) const PARALLEL_INDEX_READS: NonZeroUsize =
-    helix_planner::cost::MAX_PARALLEL_KV_READS;
-
-/// Concurrent child reads one request may add beyond one read per set it is
-/// resolving, shared by every step context of the request.
-///
-/// A composite takes what is free when it starts reading and returns it when
-/// its read ends; taking never waits, so no set can block on another.
-#[derive(Debug)]
-pub(in crate::execution::interpreter) struct SharedIndexReads(AtomicUsize);
-
-impl Default for SharedIndexReads {
-    fn default() -> Self {
-        Self(AtomicUsize::new(PARALLEL_INDEX_READS.get() - 1))
-    }
-}
-
-impl SharedIndexReads {
-    /// Take up to `wanted` extra reads, as many as are free now.
-    pub(super) fn take(&self, wanted: usize) -> ExtraIndexReads<'_> {
-        let (Ok(free) | Err(free)) =
-            self.0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
-                    Some(free - free.min(wanted))
-                });
-        ExtraIndexReads {
-            pool: self,
-            taken: free.min(wanted),
-        }
-    }
-}
-
-/// Extra reads one composite holds until its read ends.
-pub(super) struct ExtraIndexReads<'a> {
-    pool: &'a SharedIndexReads,
-    /// Reads taken, at most the number wanted.
-    pub(super) taken: usize,
-}
-
-impl Drop for ExtraIndexReads<'_> {
-    fn drop(&mut self) {
-        self.pool.0.fetch_add(self.taken, Ordering::SeqCst);
-    }
-}
+    shared_reads::PARALLEL_INDEX_READS;
 
 /// The filters of an ordered intersection, resolved for its range driver.
 #[derive(Default)]
@@ -224,10 +178,10 @@ impl<'db> ExecutionContext<'db> {
     /// each child gets `reads / width` (at least 1) of the budget for its own
     /// children. A nested set therefore never keeps more than `reads` leaf
     /// reads in flight at any depth. Every child beyond the first also needs
-    /// one of the request's [`SharedIndexReads`], taken once when the stream
-    /// is created, so a busy request narrows `width`, down to one child at a
-    /// time. Results, and so the first error, arrive in plan order. Later
-    /// children may already be in flight, and they are dropped when an
+    /// one of the request's [`shared_reads::SharedIndexReads`], taken once when
+    /// the stream is created, so a busy request narrows `width`, down to one
+    /// child at a time. Results, and so the first error, arrive in plan order.
+    /// Later children may already be in flight, and they are dropped when an
     /// earlier child fails.
     pub(in crate::execution::interpreter) fn read_children<'a, C: ?Sized + 'a, T: 'a, F>(
         &'a self,
@@ -405,8 +359,9 @@ impl<'db> ExecutionContext<'db> {
     /// A runtime equality whose value no index holds, such as a null, becomes
     /// a residual check too, never raced: read as a set, it would read every
     /// row of the label outside the index, however few rows the driver keeps.
-    /// Checked on each driver row's record instead, it reads the records of
-    /// every driver row the other filters keep, until a limit stops the scan.
+    /// Checked on the driver's records instead, it reads those of the matching
+    /// rows and of a few others, whose rejection pays for reading which rows
+    /// the property's index holds; the scan skips those from then on.
     /// A value the index cannot encode matches no row while the index is
     /// Active, so it makes the intersection empty without reading it.
     ///
@@ -586,32 +541,31 @@ impl<'db> ExecutionContext<'db> {
                 }))
             })
             .collect::<Result<Option<Vec<_>>>>()?;
-        let equality = equality.collect::<Vec<_>>();
         // A residual range no row satisfies already empties the intersection.
-        let mut rejected = residual.is_none();
-        for (key, equality) in &equality {
-            // A loop, as each check may await its index record; once the
-            // intersection is empty, the rest are not checked.
-            rejected = rejected
-                || (equality.rejected_by_index()
-                    && self.equality_index_is_active(element_kind, key).await?);
-        }
-        let Some(residual) = residual.filter(|_| !rejected) else {
-            return Ok(OrderedFilters {
-                membership: vec![bitmap::Bitmap::empty(self.row_memory.as_ref())?],
-                residual: Vec::new(),
-            });
+        let Some(mut residual) = residual else {
+            return self.no_ordered_rows();
         };
+        for (key, equality) in equality {
+            // A loop, as each lane may await its index record; once the
+            // intersection is empty, the rest are not resolved.
+            let equality = match self.active_equality_lane(element_kind, key).await? {
+                Some(_) if equality.rejected_by_index() => return self.no_ordered_rows(),
+                Some(lane) => equality.skipping_rows_of(lane)?,
+                None => equality,
+            };
+            residual.push(OrderedResidual::Equality(equality));
+        }
         Ok(OrderedFilters {
             membership,
-            residual: residual
-                .into_iter()
-                .chain(
-                    equality
-                        .into_iter()
-                        .map(|(_, equality)| OrderedResidual::Equality(equality)),
-                )
-                .collect(),
+            residual,
+        })
+    }
+
+    /// Filters that keep no driver row.
+    fn no_ordered_rows(&self) -> Result<OrderedFilters> {
+        Ok(OrderedFilters {
+            membership: vec![bitmap::Bitmap::empty(self.row_memory.as_ref())?],
+            residual: Vec::new(),
         })
     }
 

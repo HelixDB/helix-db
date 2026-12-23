@@ -46,6 +46,7 @@ mod merge_operator;
 #[cfg(any(test, feature = "index-lifecycle-testing"))]
 pub mod migration_parity;
 pub mod migrations;
+pub mod object_store_check;
 mod query_resources;
 pub mod query_service;
 mod runtime_dependencies;
@@ -724,49 +725,68 @@ impl HelixDbSource {
                     Arc::new(LocalFileSystem::new_with_prefix(root)?.with_fsync(true));
                 (database, object_store)
             }
-            Self::ObjectStorage { database, bucket } => {
-                let object_store: Arc<dyn ObjectStore> = match bucket {
-                    ObjectStorageBucket::S3 {
-                        name,
-                        region,
-                        endpoint,
-                        allow_http,
-                    } => {
-                        let builder = AmazonS3Builder::from_env()
-                            .with_bucket_name(name)
-                            .with_region(region)
-                            .with_allow_http(allow_http);
-                        let builder = match endpoint {
-                            Some(endpoint) => builder.with_endpoint(endpoint),
-                            None => builder,
-                        };
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                    ObjectStorageBucket::Gcs { name } => {
-                        let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(name);
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                    ObjectStorageBucket::Azure { account, container } => {
-                        let builder = MicrosoftAzureBuilder::from_env()
-                            .with_account(account)
-                            .with_container_name(container);
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                };
-                (database, object_store)
-            }
+            Self::ObjectStorage { database, bucket } => (database, bucket.object_store()?),
             Self::ObjectStore { database, store } => (database, store),
         };
         Ok((path, object_store, gc_boundary_files))
+    }
+}
+
+impl ObjectStorageBucket {
+    /// A client for this bucket, the same one [`HelixDB`] opens it with, with
+    /// credentials from the environment as each variant documents. Building
+    /// it makes no request.
+    ///
+    /// ```
+    /// use db::ObjectStorageBucket;
+    ///
+    /// let bucket = ObjectStorageBucket::S3 {
+    ///     name: "acme-data".to_string(),
+    ///     region: "us-east-2".to_string(),
+    ///     endpoint: Some("http://minio:9000".to_string()),
+    ///     allow_http: true,
+    /// };
+    /// assert!(bucket.object_store().is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The service's builder error, such as malformed credentials.
+    pub fn object_store(self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(match self {
+            Self::S3 {
+                name,
+                region,
+                endpoint,
+                allow_http,
+            } => {
+                let builder = AmazonS3Builder::from_env()
+                    .with_bucket_name(name)
+                    .with_region(region)
+                    .with_allow_http(allow_http);
+                let builder = match endpoint {
+                    Some(endpoint) => builder.with_endpoint(endpoint),
+                    None => builder,
+                };
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+            Self::Gcs { name } => {
+                let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(name);
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+            Self::Azure { account, container } => {
+                let builder = MicrosoftAzureBuilder::from_env()
+                    .with_account(account)
+                    .with_container_name(container);
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+        })
     }
 }
 

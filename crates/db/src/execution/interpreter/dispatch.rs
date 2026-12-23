@@ -41,8 +41,7 @@ impl<'db> ExecutionContext<'db> {
                 Some(super::scheduler::fusion::Role::Search(search)) => {
                     self.release_dependency_references(&step.dependencies);
                     let started = std::time::Instant::now();
-                    let control = self.execution_control.clone();
-                    let value = control.run(self.id_set_vector_search(search)).await?;
+                    let value = self.fused_search(search).await?;
                     self.enforce_row_mode_cap(row_mode::op_name(&step.op), &value)?;
                     trace_step(&step.op, &value, started);
                     self.check_execution_deadline()?;
@@ -61,6 +60,22 @@ impl<'db> ExecutionContext<'db> {
             trace_step(&step.op, &value, started);
             self.check_execution_deadline()?;
             Ok(value)
+        })
+    }
+
+    /// Run a vector search fused with its candidates' source. Never inlined
+    /// into [`Self::execute_step`], which nested plans recurse through, for
+    /// the reason [`Self::operation`] is not.
+    #[inline(never)]
+    fn fused_search<'a>(
+        &'a mut self,
+        search: super::access::IdSetVectorSearch<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<ExecutionValue>> {
+        let execution_control = self.execution_control.clone();
+        Box::pin(async move {
+            execution_control
+                .run(self.id_set_vector_search(search))
+                .await
         })
     }
 

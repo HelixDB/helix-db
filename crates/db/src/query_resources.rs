@@ -8,6 +8,7 @@ pub(crate) mod bitmap;
 pub(crate) mod future;
 pub(crate) mod membership;
 pub(crate) mod properties;
+pub(crate) mod shared_reads;
 
 /// Logical storage calls made through a request. Object-store reads are separate:
 /// storage caches and transactions can satisfy these calls without external I/O.

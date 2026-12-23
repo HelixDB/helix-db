@@ -12,6 +12,10 @@ mod dynamic;
 pub(super) use dynamic::lookup_active_equality_generation_admitted;
 pub(crate) use dynamic::lookup_active_equality_generations_admitted;
 
+mod equality_lane;
+pub(super) use equality_lane::equality_lane_rows;
+pub(crate) use equality_lane::EqualityLane;
+
 mod ordered;
 pub(crate) use ordered::{
     scan_active_range_generation_ordered, ExactRangeScanProgress, OrderedRangeCursor,
@@ -623,19 +627,25 @@ async fn consume_active_range_rows<A: ExactRangeAccumulator>(
         {
             continue;
         }
-        if !authoritative_range_matches(
-            reader,
-            handle.scope(),
+        let record = reader
+            .get(authoritative_property_key(
+                handle.scope(),
+                IndexEntity {
+                    kind: definition.element_kind(),
+                    id: value_owner,
+                },
+            ))
+            .await?;
+        let check = authoritative_range_matches(
             definition,
-            value_owner,
+            record.as_ref(),
             direction,
             key_value,
             query,
             &[],
             &UnobservedRangeScan,
-        )
-        .await?
-        {
+        )?;
+        if check != RecordCheck::Admitted {
             continue;
         }
         accumulator.accept(value_owner.get());
@@ -890,7 +900,7 @@ mod tests {
         db.close().await.unwrap();
     }
 
-    async fn put_v3_equality_entry(
+    pub(super) async fn put_v3_equality_entry(
         db: &slatedb::Db,
         handle: &ActiveIndexHandle,
         value: &str,

@@ -91,7 +91,17 @@ async fn run_bound<S: helix_ast::traversal::TraversalState>(
     let batch = helix_ast::batch::read_batch()
         .var_as("result", traversal)
         .returning(["result"]);
-    let plan = helix_planner::planning::plan_read_batch(&batch, planned).unwrap();
+    run_batch(db, planned, bindings, &batch).await
+}
+
+/// [`run_bound`] for a whole `batch`.
+async fn run_batch(
+    db: &HelixDB,
+    planned: &context::PlannerContext,
+    bindings: context::ParamBindings,
+    batch: &helix_ast::batch::ReadBatch,
+) -> (ExecutionValue, Reads, usize) {
+    let plan = helix_planner::planning::plan_read_batch(batch, planned).unwrap();
     let observer = crate::index_lifecycle::secondary::EqualityReadObserver::default();
     let mut ctx = ExecutionContext::new(db, bindings);
     let value = observer
@@ -1139,24 +1149,27 @@ async fn equalities_no_index_holds_beside_a_range_read_only_the_range() {
         let unbound = db.planner_context(context::ParamBindings::default());
         let runtime = || Predicate::eq_param("tenant", "t");
         let narrow = || Predicate::gte("age", from);
-        // The records each query reads: all 20 the range keeps, or, under a
-        // limit, those up to the first null (the range's first row) or the
-        // second (ten rows on). The index rejects a mixed array on write, so
-        // no row holds one and nothing is read.
+        // The records each query reads: the first null (the range's first
+        // row), then two rows with a tenant, read together. Those pay for the
+        // whole of the two-value tenant index, which rules out every other row
+        // with a tenant, and the second null is read last. Under a limit of
+        // two, rows are read one at a time, so one row with a tenant is read.
+        // The index rejects a mixed array on write, so no row holds one and
+        // nothing is read.
         for (name, predicates, value, expected, [counted, first_counted, rows, first_rows]) in [
             (
                 "null",
                 vec![runtime(), narrow()],
                 PropertyValue::Null,
                 &missing,
-                [20, 1, 20, 11],
+                [4, 1, 4, 3],
             ),
             (
                 "null beside a wide range",
                 vec![runtime(), narrow(), Predicate::gte("score", 0_i64)],
                 PropertyValue::Null,
                 &missing,
-                [20, 1, 20, 11],
+                [4, 1, 4, 3],
             ),
             (
                 "mixed",
@@ -1214,6 +1227,507 @@ async fn equalities_no_index_holds_beside_a_range_read_only_the_range() {
     }
 }
 
+/// Beside a null, a range over every user reads the records of the users
+/// without a tenant and of as many others as it takes to read the tenant
+/// index at sixteen of its rows per record, however wide the range is. A limit
+/// with too few matching rows costs no more, in either direction, and one its
+/// first row meets reads nothing else.
+#[tokio::test]
+async fn a_null_beside_a_wide_range_reads_a_bounded_number_of_other_rows() {
+    let param = ir::NonEmptyString::new("t").unwrap();
+    let bindings = context::ParamBindings::default().with_value(param, PropertyValue::Null);
+    for (count, tenants) in [(200_i64, 3_i64), (400, 3), (400, 150)] {
+        let db = test_support::open_db_with_config(
+            test_support::in_memory_config(&format!("unindexed-wide-range-{count}-{tenants}"))
+                .with_equality_index("User", "tenant")
+                .with_range_index("User", "age"),
+        )
+        .await;
+        let mut ids = Vec::new();
+        for age in 0..count {
+            let tenant = (age % 100 != 0)
+                .then(|| ("tenant", PropertyValue::from(format!("t{}", age % tenants))));
+            ids.push(
+                test_support::add_node_with_properties(
+                    &db,
+                    "User",
+                    std::iter::once(("age", PropertyValue::I64(age)))
+                        .chain(tenant)
+                        .collect(),
+                )
+                .await,
+            );
+        }
+        let missing = ids.iter().copied().step_by(100).collect::<Vec<_>>();
+        let latest = missing.iter().rev().copied().collect::<Vec<_>>();
+        let unbound = db.planner_context(context::ParamBindings::default());
+        let users = || {
+            g().n_with_label_where(
+                "User",
+                Predicate::and(vec![
+                    Predicate::eq_param("tenant", "t"),
+                    Predicate::gte("age", 0_i64),
+                ]),
+            )
+        };
+        // Sixteen rows of the index are read for each rejected record, and the
+        // last payment finds its end. Up to fifteen more records are read
+        // together with the one that pays last.
+        let one_at_a_time = usize::try_from(tenants).unwrap() / 16 + 1;
+        let expected = missing.len() + one_at_a_time;
+        let (counted, reads, label_rows) =
+            run_bound(&db, &unbound, bindings.clone(), users().count()).await;
+        assert_eq!(counted, ExecutionValue::Count(missing.len()));
+        assert_eq!(label_rows, 0);
+        assert!(
+            (expected..expected + 16).contains(&reads.records),
+            "{count} users, {tenants} tenants: {reads:?}"
+        );
+        assert!(
+            reads.entries <= usize::try_from(count + tenants).unwrap(),
+            "{reads:?}"
+        );
+        let descending = || users().order_by("age", helix_ast::traversal::Order::Desc);
+        for (traversal, rows) in [
+            (users().id(), &missing),
+            (users().limit(100).id(), &missing),
+            (descending().id(), &latest),
+            (descending().limit(100).id(), &latest),
+        ] {
+            let (found, reads, _) = run_bound(&db, &unbound, bindings.clone(), traversal).await;
+            assert_eq!(&node_ids(found), rows);
+            assert!(
+                (expected..expected + 16).contains(&reads.records),
+                "{count} users, {tenants} tenants: {reads:?}"
+            );
+        }
+        // The first user matches, so a limit of one never opens the index.
+        let (first, reads, _) =
+            run_bound(&db, &unbound, bindings.clone(), users().limit(1).id()).await;
+        assert_eq!(node_ids(first), missing[..1]);
+        assert_eq!((reads.records, reads.entries), (1, 1));
+        db.close().await.unwrap();
+    }
+}
+
+/// A query that needs one row stops soon after it, though it may read a few
+/// rows ahead: with the first null early and the others at the far end of the
+/// range, `exists` and a filter with a limit read neither the entries nor the
+/// records between them.
+#[tokio::test]
+async fn a_query_for_one_row_beside_a_null_does_not_read_the_whole_range() {
+    let bindings = context::ParamBindings::default()
+        .with_value(ir::NonEmptyString::new("t").unwrap(), PropertyValue::Null);
+    let db = test_support::open_db_with_config(
+        test_support::in_memory_config("unindexed-one-row")
+            .with_equality_index("User", "tenant")
+            .with_range_index("User", "age"),
+    )
+    .await;
+    let mut first = None;
+    for age in 0..600_i64 {
+        let tenant = (age != 20 && age < 597).then(|| ("tenant", PropertyValue::from("a")));
+        let id = test_support::add_node_with_properties(
+            &db,
+            "User",
+            [
+                ("age", PropertyValue::I64(age)),
+                ("name", PropertyValue::from(format!("user {age}"))),
+            ]
+            .into_iter()
+            .chain(tenant)
+            .collect(),
+        )
+        .await;
+        first = first.or((age == 20).then_some(id));
+    }
+    let first = first.expect("a user aged 20");
+    let unbound = db.planner_context(context::ParamBindings::default());
+    let users = || {
+        g().n_with_label_where(
+            "User",
+            Predicate::and(vec![
+                Predicate::eq_param("tenant", "t"),
+                Predicate::gte("age", 0_i64),
+            ]),
+        )
+    };
+    let named = || Predicate::eq("name", "user 20");
+    let ordered = || users().order_by("age", helix_ast::traversal::Order::Asc);
+    let mut runs = vec![run_bound(&db, &unbound, bindings.clone(), users().exists()).await];
+    assert_eq!(runs[0].0, ExecutionValue::Bool(true));
+    for traversal in [
+        users().where_(named()).limit(1).id(),
+        ordered().where_(named()).limit(1).id(),
+        users().limit(1).id(),
+    ] {
+        let run = run_bound(&db, &unbound, bindings.clone(), traversal).await;
+        assert_eq!(node_ids(run.0.clone()), [first]);
+        runs.push(run);
+    }
+    for (at, (_, reads, label_rows)) in runs.into_iter().enumerate() {
+        // The first user's record pays for the one-value tenant index. Then
+        // 20 entries are skipped, and at most as many read ahead as before.
+        assert_eq!((reads.records, label_rows), (2, 0), "query {at}");
+        assert!(reads.entries <= 43, "query {at}: {reads:?}");
+    }
+    db.close().await.unwrap();
+}
+
+/// Elements of one kind and the properties each holds, kept beside the
+/// database to filter row by row.
+struct Rows {
+    nodes: bool,
+    rows: Vec<(u64, std::collections::BTreeMap<&'static str, PropertyValue>)>,
+}
+
+impl Rows {
+    /// The query for `predicates` over the label of these rows.
+    fn count_and_ids(
+        &self,
+        predicates: &[Predicate],
+        order: helix_ast::traversal::Order,
+        limit: Option<usize>,
+    ) -> [helix_ast::batch::ReadBatch; 2] {
+        let batch = helix_ast::batch::read_batch;
+        let predicate = Predicate::and(predicates.to_vec());
+        if self.nodes {
+            let rows = || g().n_with_label_where("Row", predicate.clone());
+            let ordered = rows().order_by("age", order);
+            return match limit {
+                Some(limit) => [
+                    batch().var_as("result", rows().limit(limit).count()),
+                    batch().var_as("result", ordered.limit(limit).id()),
+                ],
+                None => [
+                    batch().var_as("result", rows().count()),
+                    batch().var_as("result", ordered.id()),
+                ],
+            }
+            .map(|batch| batch.returning(["result"]));
+        }
+        let rows = || g().e_with_label_where("Row", predicate.clone());
+        let ordered = rows().order_by("age", order);
+        match limit {
+            Some(limit) => [
+                batch().var_as("result", rows().limit(limit).count()),
+                batch().var_as("result", ordered.limit(limit).id()),
+            ],
+            None => [
+                batch().var_as("result", rows().count()),
+                batch().var_as("result", ordered.id()),
+            ],
+        }
+        .map(|batch| batch.returning(["result"]))
+    }
+
+    /// The IDs of the rows `keep` admits, by `age` and then ascending ID.
+    fn filtered(
+        &self,
+        keep: impl Fn(&std::collections::BTreeMap<&'static str, PropertyValue>) -> bool,
+        order: helix_ast::traversal::Order,
+    ) -> Vec<u64> {
+        let mut kept = self
+            .rows
+            .iter()
+            .filter(|(_, properties)| keep(properties))
+            .map(|(id, properties)| (integer(properties, "age"), *id))
+            .collect::<Vec<_>>();
+        kept.sort_unstable_by_key(|(age, id)| match order {
+            helix_ast::traversal::Order::Asc => (*age, *id),
+            helix_ast::traversal::Order::Desc => (-age, *id),
+        });
+        kept.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+fn integer(
+    properties: &std::collections::BTreeMap<&'static str, PropertyValue>,
+    name: &str,
+) -> i64 {
+    let Some(PropertyValue::I64(value)) = properties.get(name) else {
+        panic!("every row has an integer {name}");
+    };
+    *value
+}
+
+fn element_ids(value: ExecutionValue) -> Vec<u64> {
+    let ExecutionValue::Scalars(scalars) = value else {
+        panic!("expected id scalars, got {value:?}");
+    };
+    scalars
+        .into_iter()
+        .map(|scalar| match scalar {
+            ExecutionScalar::NodeId(id) | ExecutionScalar::EdgeId(id) => id,
+            other @ (ExecutionScalar::String(_)
+            | ExecutionScalar::Value(_)
+            | ExecutionScalar::Object(_)) => panic!("expected an id, got {other:?}"),
+        })
+        .collect()
+}
+
+/// SplitMix64, so a failing case is reproduced by its seed.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: i64) -> i64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        i64::try_from((value ^ (value >> 31)) % u64::try_from(bound).unwrap()).unwrap()
+    }
+}
+
+/// 160 rows of one kind: `age` and `score` 0..30 with ties, and each of
+/// `tenant` (a few values), `team` (many) and `code` (unique) on some rows
+/// only, all indexed.
+async fn random_rows(name: &str, nodes: bool, random: &mut Random) -> (HelixDB, Rows) {
+    let config = test_support::in_memory_config(name);
+    let db = test_support::open_db_with_config(if nodes {
+        config
+            .with_equality_index("Row", "tenant")
+            .with_equality_index("Row", "team")
+            .with_unique_equality_index("Row", "code")
+            .with_range_index("Row", "age")
+            .with_range_index("Row", "score")
+    } else {
+        config
+            .with_edge_equality_index("Row", "tenant")
+            .with_edge_equality_index("Row", "team")
+            .with_edge_unique_equality_index("Row", "code")
+            .with_edge_range_index("Row", "age")
+            .with_edge_range_index("Row", "score")
+    })
+    .await;
+    let ends = [
+        test_support::add_node_with_properties(&db, "End", Vec::new()).await,
+        test_support::add_node_with_properties(&db, "End", Vec::new()).await,
+    ];
+    let mut rows = Vec::new();
+    for at in 0..160_i64 {
+        let mut properties = std::collections::BTreeMap::from([
+            ("age", PropertyValue::I64(random.below(30))),
+            ("score", PropertyValue::I64(random.below(30))),
+        ]);
+        if random.below(8) != 0 {
+            properties.insert("tenant", format!("t{}", random.below(4)).into());
+        }
+        if random.below(4) != 0 {
+            properties.insert("team", format!("m{}", random.below(60)).into());
+        }
+        if random.below(2) != 0 {
+            properties.insert("code", format!("c{at}").into());
+        }
+        let stored = properties.clone().into_iter().collect::<Vec<_>>();
+        let id = if nodes {
+            test_support::add_node_with_properties(&db, "Row", stored).await
+        } else {
+            test_support::add_edge_with_properties(&db, ends[0], ends[1], "Row", stored).await
+        };
+        rows.push((id, properties));
+    }
+    (db, Rows { nodes, rows })
+}
+
+/// Random conjunctions of null equalities, over a few-valued, a many-valued
+/// and a unique index, with one or two ranges return the rows a filter over
+/// every row keeps: nodes and edges, counted and by `age` in both directions
+/// with ties, with and without a limit. Wide ranges read far fewer records
+/// than they keep.
+#[tokio::test]
+async fn random_nulls_beside_ranges_return_the_rows_a_per_row_filter_keeps() {
+    let param = ir::NonEmptyString::new("t").unwrap();
+    let bindings = context::ParamBindings::default().with_value(param, PropertyValue::Null);
+    for nodes in [true, false] {
+        let mut random = Random(u64::from(nodes) + 1);
+        let (db, rows) = random_rows(&format!("random-nulls-{nodes}"), nodes, &mut random).await;
+        let unbound = db.planner_context(context::ParamBindings::default());
+        let mut read = 0;
+        let mut in_range = 0;
+        for case in 0..60 {
+            let from = random.below(20);
+            let to = from + 1 + random.below(30);
+            let score = (random.below(3) == 0).then(|| random.below(30));
+            let nulls = [
+                &["tenant"][..],
+                &["team"],
+                &["code"],
+                &["tenant", "team"],
+                &["code", "tenant"],
+                &["tenant", "team", "code"],
+            ][usize::try_from(random.below(6)).unwrap()];
+            let order = [
+                helix_ast::traversal::Order::Asc,
+                helix_ast::traversal::Order::Desc,
+            ][usize::try_from(random.below(2)).unwrap()];
+            let limit =
+                (random.below(2) == 0).then(|| usize::try_from(random.below(20)).unwrap() + 1);
+            let predicates = nulls
+                .iter()
+                .map(|name| Predicate::eq_param(*name, "t"))
+                .chain([Predicate::gte("age", from), Predicate::lt("age", to)])
+                .chain(score.map(|score| Predicate::gte("score", score)))
+                .collect::<Vec<_>>();
+            let case = format!("case {case}: {predicates:?} {order:?} {limit:?}");
+            let ranges = |properties: &std::collections::BTreeMap<&'static str, _>| {
+                (from..to).contains(&integer(properties, "age"))
+                    && score.is_none_or(|score| integer(properties, "score") >= score)
+            };
+            let mut expected = rows.filtered(
+                |properties| {
+                    ranges(properties) && nulls.iter().all(|name| !properties.contains_key(name))
+                },
+                order,
+            );
+            expected.truncate(limit.unwrap_or(usize::MAX));
+            let [count, ids] = rows.count_and_ids(&predicates, order, limit);
+            let (counted, _, counted_label_rows) =
+                run_batch(&db, &unbound, bindings.clone(), &count).await;
+            assert_eq!(counted, ExecutionValue::Count(expected.len()), "{case}");
+            let (found, reads, label_rows) = run_batch(&db, &unbound, bindings.clone(), &ids).await;
+            assert_eq!(element_ids(found), expected, "{case}");
+            // A plan looks a unique value up and checks the range on its rows,
+            // so a null looked up there does read the label.
+            if nulls.contains(&"code") {
+                continue;
+            }
+            assert_eq!((counted_label_rows, label_rows), (0, 0), "{case}");
+            if limit.is_none() {
+                read += reads.records;
+                in_range += rows.filtered(ranges, order).len();
+            }
+        }
+        assert!(2 * read < in_range, "{read} records for {in_range} rows");
+        db.close().await.unwrap();
+    }
+}
+
+/// A write request's own count sees the properties it set and removed before
+/// it, for nodes and edges: rows it gave a tenant are ruled out by the index
+/// or their record, and rows it took one from are counted.
+#[tokio::test]
+async fn nulls_beside_a_range_see_the_writes_of_their_own_request() {
+    let param = ir::NonEmptyString::new("t").unwrap();
+    let bindings = context::ParamBindings::default().with_value(param, PropertyValue::Null);
+    for nodes in [true, false] {
+        let (db, rows) = random_rows(&format!("own-writes-{nodes}"), nodes, &mut Random(7)).await;
+        let unbound = db.planner_context(context::ParamBindings::default());
+        // Rows aged 3 lose their tenant and rows aged 5 gain one.
+        let batch = helix_ast::batch::write_batch();
+        let predicate = Predicate::and(vec![
+            Predicate::eq_param("tenant", "t"),
+            Predicate::gte("age", 0_i64),
+        ]);
+        let batch = if nodes {
+            let aged = |age: i64| g().n_with_label_where("Row", Predicate::eq("age", age));
+            batch
+                .var_as("removed", aged(3).remove_property("tenant"))
+                .var_as("set", aged(5).set_property("tenant", "new"))
+                .var_as("result", g().n_with_label_where("Row", predicate).id())
+        } else {
+            let aged = |age: i64| g().e_with_label_where("Row", Predicate::eq("age", age));
+            batch
+                .var_as("removed", aged(3).remove_property("tenant"))
+                .var_as("set", aged(5).set_property("tenant", "new"))
+                .var_as("result", g().e_with_label_where("Row", predicate).id())
+        }
+        .returning(["result"]);
+        let plan = helix_planner::planning::plan_write_batch(&batch, &unbound).unwrap();
+        let mut found = element_ids(
+            db.execute(&plan, bindings.clone())
+                .await
+                .unwrap()
+                .last
+                .expect("root result"),
+        );
+        found.sort_unstable();
+        let mut expected = rows
+            .rows
+            .iter()
+            .filter(|(_, properties)| match integer(properties, "age") {
+                3 => true,
+                5 => false,
+                _ => !properties.contains_key("tenant"),
+            })
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "nodes: {nodes}");
+        assert_ne!(
+            expected,
+            rows.filtered(
+                |properties| !properties.contains_key("tenant"),
+                helix_ast::traversal::Order::Asc
+            ),
+            "the writes change the rows"
+        );
+        db.close().await.unwrap();
+    }
+}
+
+/// A plan made where both equality indexes are Active runs where one of them
+/// is dropped. The rows that one would rule out are checked on their records,
+/// and those records still pay for reading the other index, so the rows it
+/// holds are not read.
+#[tokio::test]
+async fn a_dropped_index_does_not_keep_another_from_ruling_rows_out() {
+    let config = |name| {
+        test_support::in_memory_config(name)
+            .with_equality_index("User", "team")
+            .with_range_index("User", "age")
+    };
+    let planned = test_support::open_db_with_config(
+        config("dropped-equality-planned").with_equality_index("User", "tenant"),
+    )
+    .await;
+    let db = test_support::open_db_with_config(config("dropped-equality-run")).await;
+    // Every user has a tenant, and all but the last ten a team.
+    for age in 0..100_i64 {
+        test_support::add_node_with_properties(
+            &db,
+            "User",
+            [
+                ("age", PropertyValue::I64(age)),
+                ("tenant", PropertyValue::from("a")),
+            ]
+            .into_iter()
+            .chain((age < 90).then(|| ("team", PropertyValue::from("m"))))
+            .collect(),
+        )
+        .await;
+    }
+    let bindings = context::ParamBindings::default()
+        .with_value(ir::NonEmptyString::new("t").unwrap(), PropertyValue::Null);
+    let users = |properties: &[&str]| {
+        g().n_with_label_where(
+            "User",
+            Predicate::and(
+                properties
+                    .iter()
+                    .map(|name| Predicate::eq_param(*name, "t"))
+                    .chain([Predicate::gte("age", 0_i64)])
+                    .collect(),
+            ),
+        )
+    };
+    let unbound = planned.planner_context(context::ParamBindings::default());
+    for (properties, records) in [
+        // No index: every user's record is read.
+        (&["tenant"][..], 100),
+        // The first user pays for the team index, which leaves the last ten.
+        (&["tenant", "team"], 11),
+        (&["team", "tenant"], 11),
+    ] {
+        let (counted, reads, label_rows) =
+            run_bound(&db, &unbound, bindings.clone(), users(properties).count()).await;
+        assert_eq!(counted, ExecutionValue::Count(0), "{properties:?}");
+        assert_eq!((reads.records, label_rows), (records, 0), "{properties:?}");
+    }
+    planned.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 /// A count whose equality value an index holds keeps reading the range in
 /// order beside it, testing the value before it reads a record: beside a
 /// range over every user it reads the records of only the users it counts,
@@ -1256,7 +1770,8 @@ async fn indexed_equalities_beside_a_wide_range_read_only_the_rows_they_count() 
 /// A reverse scan beside a null runtime equality returns the rows a per-row
 /// filter keeps, `age` descending and ties by ascending ID, at limits below,
 /// at and across tie groups. Checked on records, the equality rejects tied
-/// rows a reverse scan kept, so tie groups are recovered.
+/// rows, so a whole tie group is held rather than the last few a limit needs,
+/// and none is scanned again.
 #[tokio::test]
 async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order() {
     let db = test_support::open_db_with_config(
@@ -1295,7 +1810,6 @@ async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order(
         )
         .order_by("age", helix_ast::traversal::Order::Desc)
     };
-    let mut rescans = 0;
     for limit in [1, 2, 3, 4, 5, 8, 20] {
         assert_eq!(
             drivers(&db, users().limit(limit).id()),
@@ -1311,7 +1825,7 @@ async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order(
                 expected.iter().copied().take(limit).collect::<Vec<_>>(),
                 "{case}"
             );
-            rescans += reads.fallbacks;
+            assert_eq!(reads.fallbacks, 0, "{case}");
             let (counted, ..) =
                 run_bound(&db, planned, bindings.clone(), users().limit(limit).count()).await;
             assert_eq!(
@@ -1321,15 +1835,15 @@ async fn reverse_limits_beside_an_unindexed_equality_keep_tied_rows_in_id_order(
             );
         }
     }
-    assert!(rescans > 0, "some limit recovers a tie group");
     db.close().await.unwrap();
 }
 
 /// The edge counterpart of
 /// [`equalities_no_index_holds_beside_a_range_read_only_the_range`]: a null
-/// edge equality beside an edge range is checked on the records of the 20
-/// edges the range keeps, and reads no other edge of the label. A value the
-/// edge index cannot encode reads nothing.
+/// edge equality beside an edge range is checked on the records of the two edges
+/// without a kind and of the two whose rejection pays for reading the edge
+/// index, and reads no other edge of the label. A value the edge index cannot
+/// encode reads nothing.
 #[tokio::test]
 async fn edge_equalities_no_index_holds_beside_a_range_read_only_the_range() {
     let param = ir::NonEmptyString::new("k").unwrap();
@@ -1375,7 +1889,7 @@ async fn edge_equalities_no_index_holds_beside_a_range_read_only_the_range() {
             )
         };
         for (value, expected, records) in [
-            (PropertyValue::Null, &missing, 20),
+            (PropertyValue::Null, &missing, 4),
             (
                 PropertyValue::Array(vec!["a".into(), 1_i64.into()]),
                 &Vec::new(),
