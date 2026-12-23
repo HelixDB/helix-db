@@ -123,6 +123,13 @@ impl Lane<'_> {
 
 /// The bytes of driver entries a [race](DriverRows::race) buffers before it
 /// stops, so a buffer is larger by at most one entry.
+///
+/// That is some 17,000 integer entries, so smaller ranges are read once. Two
+/// in-memory ranges of 200,000 integers, whose entries would take 12 MB, count
+/// in 1.1 times the time an unbounded buffer takes, and in 1.4 times when the
+/// raced range ends first and only 1,000 records are read. A buffer of 4 MiB
+/// lowers the latter to 1.3 times, and one of 64 KiB raises it to 1.5 and
+/// reads ranges of 20,000 again.
 const RACE_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// An open scan of a driver range, with what opened it, so that a
