@@ -395,12 +395,15 @@ async fn serial_build_keeps_recall_under_a_narrow_beam() {
 }
 
 proptest! {
-    /// The ordinal selection keeps exactly the nodes the serial selection keeps.
+    /// The ordinal selection keeps exactly the nodes the serial selection
+    /// keeps, among them `copies` copies of the reference.
     #[test]
     fn diverse_selection_matches_the_serial_selection(
-        points in prop::collection::vec((-8_i8..8, -8_i8..8), 1..40),
+        mut points in prop::collection::vec((-8_i8..8, -8_i8..8), 1..40),
+        copies in 0_usize..12,
         degree in 1_usize..12,
     ) {
+        points.extend(vec![points[0]; copies]);
         let items = points
             .iter()
             .map(|(x, y)| {
@@ -435,6 +438,7 @@ proptest! {
 
         let mut selected = vec![u32::MAX];
         select_diverse(
+            0,
             &scored,
             degree,
             |left, right| {
