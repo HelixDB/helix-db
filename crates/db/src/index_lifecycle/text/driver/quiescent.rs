@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
@@ -550,8 +550,7 @@ pub(super) struct QuiescentTextBuild {
     last_committed_seq: u64,
     expected_revision: IndexOperationRevision,
     source_bytes_read_pending: u64,
-    not_indexed_entities: u64,
-    not_indexed_input_bytes: u64,
+    not_indexed: VecDeque<(u64, u64)>,
     runs: QuiescentRunStore,
     phase: QuiescentPhase,
 }
@@ -626,7 +625,7 @@ async fn generation_is_clean_and_quiescent(
     Ok(true)
 }
 
-fn spill_sorted_run(
+async fn spill_sorted_run(
     tempdir: &mut Option<TempDir>,
     run_paths: &mut Vec<PathBuf>,
     total_temp_bytes: &mut u64,
@@ -636,39 +635,58 @@ fn spill_sorted_run(
     if buffer.is_empty() {
         return Ok(true);
     }
-    buffer.sort_unstable_by_key(StagedDocument::sort_key);
     let dir = match tempdir {
         Some(dir) => dir,
         None => {
-            let created = tempfile::Builder::new()
-                .prefix("helix-text-quiescent-")
-                .tempdir()
-                .map_err(|error| {
-                    HelixDbError::Config(format!("failed to create quiescent tempdir: {error}"))
-                })?;
+            let created = tokio::task::spawn_blocking(|| {
+                tempfile::Builder::new()
+                    .prefix("helix-text-quiescent-")
+                    .tempdir()
+            })
+            .await
+            .map_err(|error| {
+                HelixDbError::Config(format!("quiescent tempdir task failed: {error}"))
+            })?
+            .map_err(|error| {
+                HelixDbError::Config(format!("failed to create quiescent tempdir: {error}"))
+            })?;
             tempdir.insert(created)
         }
     };
     let path = dir.path().join(format!("run-{:05}.bin", run_paths.len()));
-    let file = File::create(&path).map_err(|error| {
-        HelixDbError::Config(format!("failed to create quiescent run file: {error}"))
-    })?;
-    let mut writer = BufWriter::with_capacity(QUIESCENT_RUN_WRITER_BUFFER, file);
-    let mut encoded = Vec::with_capacity(4096);
-    for doc in buffer.drain(..) {
-        doc.encode_record(&mut encoded)?;
-        let next_total = total_temp_bytes.saturating_add(encoded.len() as u64);
-        if next_total > max_temp_bytes {
-            return Ok(false);
-        }
-        writer.write_all(&encoded).map_err(|error| {
-            HelixDbError::Config(format!("failed to write quiescent run file: {error}"))
+    let mut batch = std::mem::take(buffer);
+    let starting_bytes = *total_temp_bytes;
+    let spill_path = path.clone();
+    let spilled_bytes = tokio::task::spawn_blocking(move || -> Result<Option<u64>> {
+        batch.sort_unstable_by_key(StagedDocument::sort_key);
+        let file = File::create(&spill_path).map_err(|error| {
+            HelixDbError::Config(format!("failed to create quiescent run file: {error}"))
         })?;
-        *total_temp_bytes = next_total;
-    }
-    writer.flush().map_err(|error| {
-        HelixDbError::Config(format!("failed to flush quiescent run file: {error}"))
-    })?;
+        let mut writer = BufWriter::with_capacity(QUIESCENT_RUN_WRITER_BUFFER, file);
+        let mut encoded = Vec::with_capacity(4096);
+        let mut next_total = starting_bytes;
+        for doc in batch.drain(..) {
+            doc.encode_record(&mut encoded)?;
+            next_total = next_total.saturating_add(encoded.len() as u64);
+            if next_total > max_temp_bytes {
+                return Ok(None);
+            }
+            writer.write_all(&encoded).map_err(|error| {
+                HelixDbError::Config(format!("failed to write quiescent run file: {error}"))
+            })?;
+        }
+        writer.flush().map_err(|error| {
+            HelixDbError::Config(format!("failed to flush quiescent run file: {error}"))
+        })?;
+        Ok(Some(next_total))
+    })
+    .await
+    .map_err(|error| HelixDbError::Config(format!("quiescent spill task failed: {error}")))??;
+
+    let Some(next_total) = spilled_bytes else {
+        return Ok(false);
+    };
+    *total_temp_bytes = next_total;
     run_paths.push(path);
     Ok(true)
 }
@@ -716,8 +734,7 @@ async fn stage_quiescent_source(
     let mut run_paths = Vec::<PathBuf>::new();
     let mut total_temp_bytes = 0_u64;
     let mut indexed_entities = 0_u64;
-    let mut not_indexed_entities = 0_u64;
-    let mut not_indexed_input_bytes = 0_u64;
+    let mut not_indexed = VecDeque::<(u64, u64)>::new();
     let mut total_source_bytes_read = 0_u64;
     let mut scratch = property::view::Scratch::new();
     let mut member_offset = 0_usize;
@@ -769,9 +786,7 @@ async fn stage_quiescent_source(
             };
             let (partition, text) = match projection {
                 super::super::projection::TextSourceProjection::NotIndexed => {
-                    not_indexed_entities = not_indexed_entities.saturating_add(1);
-                    not_indexed_input_bytes =
-                        not_indexed_input_bytes.saturating_add(graph_input_bytes);
+                    not_indexed.push_back((row.entity_id.get(), graph_input_bytes));
                     continue;
                 }
                 super::super::projection::TextSourceProjection::Indexed { partition, text } => {
@@ -813,7 +828,9 @@ async fn stage_quiescent_source(
                     &mut total_temp_bytes,
                     max_temp_bytes,
                     &mut buffer,
-                )? {
+                )
+                .await?
+                {
                     return Ok(None);
                 }
                 buffer_bytes = 0;
@@ -846,7 +863,9 @@ async fn stage_quiescent_source(
                 &mut total_temp_bytes,
                 max_temp_bytes,
                 &mut buffer,
-            )? {
+            )
+            .await?
+            {
                 return Ok(None);
             }
             QuiescentRunStore::Spilled {
@@ -860,7 +879,12 @@ async fn stage_quiescent_source(
             }
         }
     } else {
-        buffer.sort_unstable_by_key(StagedDocument::sort_key);
+        let buffer = tokio::task::spawn_blocking(move || {
+            buffer.sort_unstable_by_key(StagedDocument::sort_key);
+            buffer
+        })
+        .await
+        .map_err(|error| HelixDbError::Config(format!("quiescent sort task failed: {error}")))?;
         QuiescentRunStore::InMemory(Arc::new(buffer))
     };
 
@@ -869,8 +893,7 @@ async fn stage_quiescent_source(
         last_committed_seq: boundary_seq,
         expected_revision: operation.operation_revision(),
         source_bytes_read_pending: total_source_bytes_read,
-        not_indexed_entities,
-        not_indexed_input_bytes,
+        not_indexed,
         runs,
         phase: QuiescentPhase::SourceWrite {
             reader,
@@ -1032,6 +1055,7 @@ pub(super) async fn prepare_quiescent_source_step(
         return Ok(None);
     }
 
+    let unpartitioned = definition.tenant_property().is_none();
     let mut batch_entities = 0_usize;
     let mut batch_input_bytes = 0_u64;
     let mut batch_output_operations = 0_u64;
@@ -1039,12 +1063,34 @@ pub(super) async fn prepare_quiescent_source_step(
     let mut writes = Vec::new();
     let mut touched_terms = BTreeSet::<Bytes>::new();
     let mut open_partition_touched_in_step = false;
-    let mut last_entity = None;
+    let mut last_cursor_id = None::<u64>;
+    let mut last_not_indexed_id = None::<u64>;
 
-    while batch_entities < limits.max_entities().get() {
+    'admit: while batch_entities < limits.max_entities().get() {
         let Some(peeked) = reader.peek()? else {
             break;
         };
+        if unpartitioned {
+            let next_indexed_id = peeked.entity.id.get();
+            while let Some(&(id, graph_input_bytes)) = build.not_indexed.front() {
+                if id >= next_indexed_id {
+                    break;
+                }
+                if batch_entities >= limits.max_entities().get()
+                    || batch_input_bytes.saturating_add(graph_input_bytes)
+                        > limits.max_input_bytes().get()
+                {
+                    break 'admit;
+                }
+                build.not_indexed.pop_front();
+                batch_entities = batch_entities
+                    .checked_add(1)
+                    .ok_or_else(|| corruption("quiescent source batch entity count overflowed"))?;
+                batch_input_bytes = batch_input_bytes.saturating_add(graph_input_bytes);
+                last_cursor_id = Some(id);
+                last_not_indexed_id = Some(id);
+            }
+        }
         let switching_partition = open_partition
             .as_ref()
             .is_some_and(|open| open.fingerprint != peeked.partition_fingerprint);
@@ -1212,7 +1258,7 @@ pub(super) async fn prepare_quiescent_source_step(
             value: Some(mval),
         });
 
-        last_entity = Some(doc.entity);
+        last_cursor_id = Some(doc.entity.id.get());
         batch_entities = batch_entities
             .checked_add(1)
             .ok_or_else(|| corruption("quiescent source batch entity count overflowed"))?;
@@ -1226,40 +1272,38 @@ pub(super) async fn prepare_quiescent_source_step(
         flush_partition_stats_writes(scope, operation, active, &mut touched_terms, &mut writes)?;
     }
 
-    let mut admitted_not_indexed = 0_u64;
-    let mut admitted_not_indexed_bytes = 0_u64;
-    if reader_exhausted && build.not_indexed_entities > 0 {
-        let remaining_entities =
-            u64::try_from(limits.max_entities().get().saturating_sub(batch_entities))
-                .unwrap_or(u64::MAX);
-        if remaining_entities > 0 {
-            admitted_not_indexed = build.not_indexed_entities.min(remaining_entities);
-            if admitted_not_indexed == build.not_indexed_entities {
-                admitted_not_indexed_bytes = build.not_indexed_input_bytes;
-                build.not_indexed_input_bytes = 0;
+    if reader_exhausted {
+        while batch_entities < limits.max_entities().get()
+            && let Some(&(id, graph_input_bytes)) = build.not_indexed.front()
+        {
+            if batch_input_bytes.saturating_add(graph_input_bytes) > limits.max_input_bytes().get()
+            {
+                break;
             }
-            build.not_indexed_entities = build
-                .not_indexed_entities
-                .saturating_sub(admitted_not_indexed);
+            build.not_indexed.pop_front();
+            batch_entities = batch_entities
+                .checked_add(1)
+                .ok_or_else(|| corruption("quiescent source batch entity count overflowed"))?;
+            batch_input_bytes = batch_input_bytes.saturating_add(graph_input_bytes);
+            last_cursor_id = Some(id);
+            last_not_indexed_id = Some(id);
         }
     }
 
-    if batch_entities == 0 && admitted_not_indexed == 0 {
+    if batch_entities == 0 {
         return Ok(None);
     }
 
-    let exhausted = reader_exhausted && build.not_indexed_entities == 0;
+    let exhausted = reader_exhausted && build.not_indexed.is_empty();
 
     let total_entities = checked_add(
         progress.counters.entities,
-        u64::try_from(batch_entities)
-            .unwrap_or(u64::MAX)
-            .saturating_add(admitted_not_indexed),
+        u64::try_from(batch_entities).unwrap_or(u64::MAX),
         "quiescent cumulative scanned entities",
     )?;
     let total_input_bytes = checked_add(
         progress.counters.input_bytes,
-        batch_input_bytes.saturating_add(admitted_not_indexed_bytes),
+        batch_input_bytes,
         "quiescent cumulative input bytes",
     )?;
     let counters = OperationCounters {
@@ -1291,13 +1335,20 @@ pub(super) async fn prepare_quiescent_source_step(
         };
         (progressed_build(next_stage), Some(build))
     } else {
-        let next_cursor = if definition.tenant_property().is_none()
-            && let Some(entity) = last_entity
-        {
+        let advanced_id = if unpartitioned {
+            last_cursor_id
+        } else if reader_exhausted {
+            last_not_indexed_id
+        } else {
+            None
+        };
+        let next_cursor = if let Some(id) = advanced_id {
             Some(
-                IndexCursor::try_new(source_key(scope, entity.kind, entity.id.get()))
+                IndexCursor::try_new(source_key(scope, definition.element_kind(), id))
                     .map_err(operation_error)?,
             )
+        } else if unpartitioned || reader_exhausted {
+            progress.cursor.clone()
         } else {
             None
         };

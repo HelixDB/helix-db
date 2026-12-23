@@ -699,3 +699,134 @@ async fn multi_pass_compaction_matches_normal_build_with_zero_ulp_parity() {
 
     assert_exact_bm25_parity(&quiescent_db, &normal_db, partitions).await;
 }
+
+#[tokio::test]
+async fn unpartitioned_quiescent_restart_preserves_not_indexed_entity_and_byte_counts() {
+    let total = 180_usize;
+    async fn load_mixed(db: &HelixDB, total: usize) {
+        for batch_start in (0..total).step_by(30) {
+            let end = (batch_start + 30).min(total);
+            let mut write = batch::write_batch();
+            for index in batch_start..end {
+                let props = if index % 3 == 0 {
+                    vec![("tag", PropertyInput::from(format!("missing-{index:04}")))]
+                } else {
+                    vec![
+                        ("tag", PropertyInput::from(format!("present-{index:04}"))),
+                        (PROPERTY, PropertyInput::from(body_for(index))),
+                    ]
+                };
+                write = write.var_as(&format!("p{index}"), traversal::g().add_n(LABEL, props));
+            }
+            let last = format!("p{}", end - 1);
+            Box::pin(db.query(QueryRequest::write(write.returning([last.as_str()]))))
+                .await
+                .expect("mixed batch inserts");
+        }
+    }
+    async fn create_unpartitioned(db: &HelixDB) -> IndexOperationId {
+        let created = Box::pin(
+            db.query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "created",
+                        traversal::g().create_text_index_nodes(LABEL, PROPERTY, None::<&str>),
+                    )
+                    .returning(["created"]),
+            )),
+        )
+        .await
+        .expect("create unpartitioned text index");
+        IndexOperationId::new(
+            uuid::Uuid::parse_str(created["created"]["operation_id"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap()
+    }
+    async fn search(db: &HelixDB) -> serde_json::Value {
+        Box::pin(
+            db.query(QueryRequest::read(
+                batch::read_batch()
+                    .var_as(
+                        "hits",
+                        traversal::g().text_search_nodes(
+                            LABEL,
+                            PROPERTY,
+                            "ledger quorum",
+                            15,
+                            None,
+                        ),
+                    )
+                    .returning(["hits"]),
+            )),
+        )
+        .await
+        .expect("unpartitioned bm25 search succeeds")
+    }
+
+    let ref_dir = TempDir::new().expect("unpartitioned ref tempdir");
+    let ref_db = HelixDB::open_for_index_lifecycle_testing(
+        HelixDbSource::Disk {
+            root: ref_dir.path().to_path_buf(),
+            database: "unpartitioned-ref".to_string(),
+        },
+        DbConfig::new(),
+        LifecycleTestScheduling::Explicit,
+    )
+    .await
+    .expect("ref db opens");
+    load_mixed(&ref_db, total).await;
+    let ref_op = create_unpartitioned(&ref_db).await;
+    let ref_controller = LifecycleTestController::new();
+    let ref_status = drive_to_succeeded(&ref_db, &ref_controller, ref_op).await;
+
+    let dir = TempDir::new().expect("unpartitioned restart tempdir");
+    let op_id = {
+        let db = HelixDB::open_for_index_lifecycle_testing(
+            HelixDbSource::Disk {
+                root: dir.path().to_path_buf(),
+                database: "unpartitioned-restart".to_string(),
+            },
+            small_batch_config(32),
+            LifecycleTestScheduling::Explicit,
+        )
+        .await
+        .expect("initial db opens");
+        load_mixed(&db, total).await;
+        let op_id = create_unpartitioned(&db).await;
+        let controller = LifecycleTestController::new();
+        drive_until(&db, &controller, op_id, |status| {
+            status.common().stage == IndexOperationStage::Scan
+                && status.common().progress.entities > 0
+        })
+        .await;
+        db.close().await.expect("initial db closes cleanly");
+        op_id
+    };
+
+    let reopened = HelixDB::open_for_index_lifecycle_testing(
+        HelixDbSource::Disk {
+            root: dir.path().to_path_buf(),
+            database: "unpartitioned-restart".to_string(),
+        },
+        small_batch_config(32),
+        LifecycleTestScheduling::Explicit,
+    )
+    .await
+    .expect("reopened db opens");
+    let reopened_controller = LifecycleTestController::new();
+    let status = drive_to_succeeded(&reopened, &reopened_controller, op_id).await;
+    assert_eq!(
+        status.common().progress.entities,
+        total as u64,
+        "unpartitioned restart must count every indexed and non-indexed entity exactly once"
+    );
+    assert!(
+        status.common().progress.input_bytes >= ref_status.common().progress.input_bytes,
+        "unpartitioned restart must not drop non-indexed input bytes"
+    );
+
+    assert_eq!(
+        search(&reopened).await["hits"],
+        search(&ref_db).await["hits"]
+    );
+}
