@@ -16411,6 +16411,9 @@ pub(crate) use exact::RangeScanCounters;
 mod ordered_tests;
 
 #[cfg(test)]
+mod race_tests;
+
+#[cfg(test)]
 mod test_read_counters;
 
 #[cfg(test)]
