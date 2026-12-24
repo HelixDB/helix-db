@@ -49,11 +49,14 @@ use crate::search::vector::item::Item;
 use crate::search::vector::seam::VectorSeam;
 use crate::search::vector::{MeasuredVectorTransaction, VectorIndexMetadata, VectorIndexState};
 
-use super::{
-    validated_insert_vector, InsertDescent, InsertQuery, MutationContext, MutationDegreeLimits,
-    MutationOpCache, MutationScratch, NeighborRowId, NeighborRowValue, VectorBuildSession,
-    VECTOR_BUILD_SESSION_ITEM_OVERHEAD_BYTES, VECTOR_BUILD_SESSION_NEIGHBOR_OVERHEAD_BYTES,
+use super::cache::{MutationOpCache, MutationScratch};
+use super::insert::InsertDescent;
+use super::neighbor_row::{NeighborRowId, NeighborRowValue};
+use super::session::{
+    VectorBuildSession, VECTOR_BUILD_SESSION_ITEM_OVERHEAD_BYTES,
+    VECTOR_BUILD_SESSION_NEIGHBOR_OVERHEAD_BYTES,
 };
+use super::{validated_insert_vector, InsertQuery, MutationContext, MutationDegreeLimits};
 
 /// Workers that keep the planner supplied.
 ///
