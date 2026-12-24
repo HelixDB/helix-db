@@ -754,13 +754,13 @@ async fn run_row_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         index
-            .resolve_canonical_vector_key_counted(&txn, 2, "checking layer-zero residue",)
+            .resolve_canonical_vector_key_counted(&txn, 2, "checking layer-zero residue")
             .await,
         Err(HelixDbError::InvariantViolation(_))
     ));
     assert!(matches!(
         index
-            .resolve_required_canonical_vector_key_counted(&txn, 2, "requiring canonical identity",)
+            .resolve_required_canonical_vector_key_counted(&txn, 2, "requiring canonical identity")
             .await,
         Err(HelixDbError::InvariantViolation(_))
     ));
@@ -784,7 +784,7 @@ async fn run_row_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let mut local = HashMap::new();
     assert!(index
-        .fill_simhash_cache_for_nodes_counted(&txn, &[77], &mut local, "reading corrupt row",)
+        .fill_simhash_cache_for_nodes_counted(&txn, &[77], &mut local, "reading corrupt row")
         .await
         .is_err());
     txn.rollback();

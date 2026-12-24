@@ -3,16 +3,16 @@
 //! Reading and scoring a vector costs far more than looking at its SimHash.
 //! Before reading a neighbor the search already knows the neighbor's hash,
 //! and the score and hash of the expanded node that named it. The cut
-//! predicts the neighbor's score from those three by least squares over the
-//! vectors the same query has read so far, and skips the neighbor when even a
-//! prediction lowered by [`SPREADS`] residual deviations is worse than
-//! everything the beam holds.
+//! predicts the neighbor's score as a linear function of those three, fitted
+//! by least squares to the vectors the same query has read so far. It skips
+//! the neighbor when even that prediction, lowered by [`SPREADS`] residual
+//! deviations, is worse than everything the beam holds.
 //!
-//! The line is fitted inside each query, so nothing depends on the data set
-//! and nothing is stored or configured. Data whose hashes say little gives a
+//! The fit is made inside each query, so nothing depends on the data set and
+//! nothing is stored or configured. Data whose hashes say little gives a
 //! large residual deviation, and the cut then skips little.
 //!
-//! The line and its deviation describe the vectors read so far and nothing
+//! The fit and its deviation describe the vectors read so far and nothing
 //! else. A search that has only seen one tight group knows neither the slope
 //! nor the error outside it, and the only link to a better group looks like
 //! nothing in the samples. So a neighbor whose terms lie more than
@@ -32,12 +32,16 @@ use crate::search::vector::simhash::{SimHash, SimHasher};
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::VectorDistanceMetric;
 
-/// Vectors read before predictions are trusted.
+/// Vectors read before predictions are trusted: eight for each fitted term.
 const MIN_SAMPLES: f64 = 32.0;
 /// Residual deviations a prediction is lowered by before it is compared.
+///
+/// A trade between speed and recall, set on real embeddings: a larger
+/// allowance reads more vectors and finds slightly more true neighbors.
 const SPREADS: f64 = 1.75;
 /// Deviations of the samples a neighbor's terms may lie from their mean and
-/// still be judged by them.
+/// still be judged by them. Few neighbors of real embeddings lie further, so
+/// reading those costs little.
 const FAMILIAR: f64 = 5.0;
 /// Added to the diagonal per sample. It keeps the system solvable when terms
 /// repeat, as when every neighbor so far was named by one node.
