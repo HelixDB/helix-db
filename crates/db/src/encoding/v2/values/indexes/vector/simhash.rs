@@ -5,12 +5,17 @@
 //! The algorithm seed/version belongs in the additive generation descriptor,
 //! not in this deployed value, so this codec deliberately preserves eight bytes.
 
+use std::num::NonZeroUsize;
+
 use crate::encoding::error::EncodingError;
 
 const SIMHASH_LEN: usize = core::mem::size_of::<u64>();
 
 /// Number of bits in a SimHash code
 pub(crate) const SIMHASH_BITS: usize = 64;
+/// [`SIMHASH_BITS`] as the non-zero width a collision threshold is checked
+/// against.
+pub(crate) const SIMHASH_BIT_WIDTH: NonZeroUsize = NonZeroUsize::new(SIMHASH_BITS).unwrap();
 /// Seed used by every currently supported persisted SimHash row.
 pub(crate) const CURRENT_SIMHASH_SEED: u64 = 42;
 /// Algorithm identity used by every currently supported persisted SimHash row.
