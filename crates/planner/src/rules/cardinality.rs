@@ -189,12 +189,14 @@ fn root_pipeline_count(
     pipeline: &logical::RootPipeline,
     rule: &optimizer::RuleInput<'_>,
 ) -> Result<exec::ExecCountPlan, RuleRejection> {
-    let (prefix, window) = trailing_count_window(pipeline.ops())?;
     let cursor = match pipeline.input() {
         logical::RootStream::Access(access) => access_stream_cursor(access, rule)?,
         logical::RootStream::VariableSource(source) => exec::ExecCountCursorPlan::RuntimeInput(
             exec::ExecRuntimeInputPlan::Variable(source.variable().clone()),
         ),
+        // Only a cursor with no input rows reads its own source. Any other
+        // count reads the rows of the whole pipeline, which has already run
+        // every step, so it counts them as they are.
         logical::RootStream::Mutation(_)
         | logical::RootStream::Branch(_)
         | logical::RootStream::Repeat(_)
@@ -203,8 +205,13 @@ fn root_pipeline_count(
         | logical::RootStream::Project(_)
         | logical::RootStream::Cardinality(_)
         | logical::RootStream::Aggregate(_)
-        | logical::RootStream::VariableWrite(_) => exec::ExecCountCursorPlan::InputRows,
+        | logical::RootStream::VariableWrite(_) => {
+            return Ok(exec::ExecCountPlan::InputRows {
+                window: exec::ExecCountWindowPlan::identity(),
+            });
+        }
     };
+    let (prefix, window) = trailing_count_window(pipeline.ops())?;
     let cursor = fold_cursor(cursor, prefix)?;
     Ok(exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
         cursor,

@@ -29,8 +29,10 @@ pub(crate) trait ExactRangeScanProgress: Sync {
     }
 }
 
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
 pub(crate) struct UnobservedRangeScan;
 
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
 impl ExactRangeScanProgress for UnobservedRangeScan {
     fn checkpoint(&self) -> Result<()> {
         Ok(())
@@ -137,24 +139,128 @@ const ENTRIES_BEFORE_READ_AHEAD: usize = 256;
 /// Bytes of a wide range one storage read fetches.
 const RANGE_READ_AHEAD_BYTES: usize = 64 * 1024;
 
-/// The range a scan reads, until it has read enough entries of it one block
-/// at a time to read the rest many blocks at a time.
-struct ReadAhead {
+/// The bytes of driver entries a [race](DriverRows::race) buffers before it
+/// stops, so a buffer is larger by at most one entry.
+///
+/// That is some 17,000 integer entries, or 4,000 of 200-byte strings; a race
+/// that stops within them reads the driver once. Reading the rest again made
+/// counts over larger in-memory ranges take up to 1.4 times as long as an
+/// unbounded buffer did; a buffer of 4 MiB saved 6% of that.
+const RACE_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// How much of its range one storage read of a [`DriverScan`] fetches.
+enum Fetch {
+    /// One block, to the end of the range.
+    Block,
+    /// One block, for this many more entries; the rest is then to be opened
+    /// again as [`Self::Ahead`].
+    BlockUntilWide(usize),
+    /// [`RANGE_READ_AHEAD_BYTES`], to the end of the range.
+    Ahead,
+}
+
+/// An open scan of a driver range, with what opened it, so that the rest of
+/// the range can be [opened again](Self::reopen_after).
+struct DriverScan {
     bounds: (Bound<Bytes>, Bound<Bytes>),
     iteration: RangeScanIteration,
-    /// The first scan's entries still to read, the last of which ends it.
-    after: usize,
+    fetch: Fetch,
+    rows: slatedb::DbIterator,
+}
+
+impl DriverScan {
+    async fn open(
+        reader: &(impl DbReadOps + Sync),
+        lane: Lane<'_>,
+        bounds: (Bound<Bytes>, Bound<Bytes>),
+        iteration: RangeScanIteration,
+        fetch: Fetch,
+    ) -> Result<Self> {
+        let options = slatedb::config::ScanOptions::default().with_order(match iteration {
+            RangeScanIteration::Forward => slatedb::IterationOrder::Ascending,
+            RangeScanIteration::Reverse => slatedb::IterationOrder::Descending,
+        });
+        let options = match fetch {
+            Fetch::Block | Fetch::BlockUntilWide(_) => options,
+            Fetch::Ahead => options.with_read_ahead_bytes(RANGE_READ_AHEAD_BYTES),
+        };
+        Ok(Self {
+            rows: lane.scan(reader, bounds.clone(), &options).await?,
+            bounds,
+            iteration,
+            fetch,
+        })
+    }
+
+    async fn next(
+        &mut self,
+        lane: Lane<'_>,
+        progress: &dyn ExactRangeScanProgress,
+    ) -> Result<Option<CheckedEntry>> {
+        let Some(row) = self.rows.next().await? else {
+            return Ok(None);
+        };
+        if let Fetch::BlockUntilWide(entries) = &mut self.fetch {
+            *entries = entries.saturating_sub(1);
+        }
+        lane.checked_entry(row, progress).map(Some)
+    }
+
+    /// Open the range after `last`, an entry of this scan, or answer `None`
+    /// when no key is left there. A scan to be read ahead once it is wide is
+    /// read ahead from here on.
+    ///
+    /// This is the only way to open a scan again. It consumes the scan and
+    /// the new one holds only the rest of its range, so opening that one again
+    /// neither repeats nor skips an entry.
+    async fn reopen_after(
+        self,
+        reader: &(impl DbReadOps + Sync),
+        lane: Lane<'_>,
+        last: &CheckedEntry,
+        progress: &dyn ExactRangeScanProgress,
+    ) -> Result<Option<Self>> {
+        let after = Bound::Excluded(last.value.entity_key_suffix(last.owner.get()));
+        let (start, end) = self.bounds;
+        let rest = match self.iteration {
+            RangeScanIteration::Forward => (after, end),
+            RangeScanIteration::Reverse => (start, after),
+        };
+        // Storage panics on a range that holds no key, such as the rest of one
+        // whose first key was just read in reverse.
+        if let (
+            Bound::Included(start) | Bound::Excluded(start),
+            Bound::Included(end) | Bound::Excluded(end),
+        ) = &rest
+            && start >= end
+        {
+            return Ok(None);
+        }
+        progress.checkpoint()?;
+        if let Some(budget) = progress.budget() {
+            budget.record_reads(query_resources::StorageReadUsage {
+                scans: 1,
+                ..Default::default()
+            });
+        }
+        let fetch = match self.fetch {
+            Fetch::Block => Fetch::Block,
+            Fetch::BlockUntilWide(_) | Fetch::Ahead => Fetch::Ahead,
+        };
+        Self::open(reader, lane, rest, self.iteration, fetch)
+            .await
+            .map(Some)
+    }
 }
 
 /// A driver range's index entries: those a [race](Self::race) buffered,
 /// then the rest of its scan.
+#[derive(Default)]
 struct DriverRows {
     buffered: VecDeque<CheckedEntry>,
     /// Admits `buffered` until it drains.
     memory: Option<query_resources::Reservation>,
-    live: Option<slatedb::DbIterator>,
-    /// `None` for a scan that reads one block at a time to its end.
-    read_ahead: Option<ReadAhead>,
+    live: Option<DriverScan>,
 }
 
 impl DriverRows {
@@ -166,39 +272,22 @@ impl DriverRows {
         iteration: RangeScanIteration,
         residual: &[ResidualCheck],
     ) -> Result<Self> {
-        let live = lane
-            .scan(
-                reader,
-                bounds.clone(),
-                &slatedb::config::ScanOptions::default().with_order(storage_order(iteration)),
-            )
-            .await?;
+        let beside_equality = residual
+            .iter()
+            .any(|residual| matches!(residual, ResidualCheck::Equality(_)));
+        let fetch = if beside_equality {
+            Fetch::BlockUntilWide(ENTRIES_BEFORE_READ_AHEAD)
+        } else {
+            Fetch::Block
+        };
         Ok(Self {
-            live: Some(live),
-            read_ahead: residual
-                .iter()
-                .any(|residual| matches!(residual, ResidualCheck::Equality(_)))
-                .then_some(ReadAhead {
-                    bounds,
-                    iteration,
-                    after: ENTRIES_BEFORE_READ_AHEAD,
-                }),
-            ..Self::empty()
+            live: Some(DriverScan::open(reader, lane, bounds, iteration, fetch).await?),
+            ..Self::default()
         })
     }
 
-    fn empty() -> Self {
-        Self {
-            buffered: VecDeque::new(),
-            memory: None,
-            live: None,
-            read_ahead: None,
-        }
-    }
-
-    /// The next entry. A scan with a [`ReadAhead`] is opened again once, right
-    /// after the entry that makes it wide, in the same view: nothing writes
-    /// between two reads of one scan.
+    /// The next entry. The one that makes a scan beside an equality wide opens
+    /// the rest of it again, to be read ahead.
     async fn next(
         &mut self,
         reader: &(impl DbReadOps + Sync),
@@ -206,61 +295,19 @@ impl DriverRows {
         progress: &dyn ExactRangeScanProgress,
     ) -> Result<Option<CheckedEntry>> {
         let Some(entry) = self.buffered.pop_front() else {
-            let Some(rows) = &mut self.live else {
+            let Some(scan) = &mut self.live else {
                 return Ok(None);
             };
-            let Some(row) = rows.next().await? else {
+            let Some(entry) = scan.next(lane, progress).await? else {
                 self.live = None;
                 return Ok(None);
             };
-            let entry = lane.checked_entry(row, progress)?;
-            if let Some(ReadAhead { after, .. }) = &mut self.read_ahead
-                && *after > 1
+            if let Some(wide) = self
+                .live
+                .take_if(|scan| matches!(scan.fetch, Fetch::BlockUntilWide(0)))
             {
-                *after -= 1;
-                return Ok(Some(entry));
+                self.live = wide.reopen_after(reader, lane, &entry, progress).await?;
             }
-            let Some(ReadAhead {
-                bounds: (start, end),
-                iteration,
-                ..
-            }) = self.read_ahead.take()
-            else {
-                return Ok(Some(entry));
-            };
-            let read = Bound::Excluded(entry.value.entity_key_suffix(entry.owner.get()));
-            let rest = match iteration {
-                RangeScanIteration::Forward => (read, end),
-                RangeScanIteration::Reverse => (start, read),
-            };
-            // Storage panics on a range that holds no key, such as the rest
-            // of one whose first key was just read in reverse.
-            if let (
-                Bound::Included(start) | Bound::Excluded(start),
-                Bound::Included(end) | Bound::Excluded(end),
-            ) = &rest
-                && start >= end
-            {
-                self.live = None;
-                return Ok(Some(entry));
-            }
-            progress.checkpoint()?;
-            if let Some(budget) = progress.budget() {
-                budget.record_reads(query_resources::StorageReadUsage {
-                    scans: 1,
-                    ..Default::default()
-                });
-            }
-            self.live = Some(
-                lane.scan(
-                    reader,
-                    rest,
-                    &slatedb::config::ScanOptions::default()
-                        .with_order(storage_order(iteration))
-                        .with_read_ahead_bytes(RANGE_READ_AHEAD_BYTES),
-                )
-                .await?,
-            );
             return Ok(Some(entry));
         };
         if self.buffered.is_empty() {
@@ -271,14 +318,31 @@ impl DriverRows {
 
     /// Read the driver's entries in step with the entries of every raced
     /// `residual` range's own index, one entry of each per round, until one
-    /// of them ends; the driver's entries read are buffered, in order, for
-    /// [`Self::next`].
+    /// of them ends; the first of the driver's entries read are buffered, in
+    /// order, for [`Self::next`].
+    ///
+    /// Once [`RACE_BUFFER_BYTES`] are buffered, the race only counts further
+    /// driver entries, and the scan after the last one buffered is then opened
+    /// again, read ahead beside an equality. So however many entries it reads,
+    /// a race reads none more than twice, and holds that buffer and one bitmap
+    /// of owners per raced range.
+    ///
+    /// The driver entries read here count toward those that make its scan
+    /// wide. If they do and the buffer holds them all, the first entry
+    /// [`Self::next`] reads after them opens the rest again.
+    ///
+    /// `reader` must still show what it did when the driver's scan was opened.
+    /// Without an equality, it may change once this returns: no scan is opened
+    /// later, not even when the buffer drains.
+    ///
+    /// A race that fails ends the driver, which then yields nothing rather
+    /// than skip the entries that were read but not buffered.
     ///
     /// Returns the owners of the raced index that ended first, or `None`
     /// when the driver ended first or no range is raced. Either way every
     /// index read at most one entry more than the smaller of the driver and
     /// the raced index that ended, and the scan then verifies at most that
-    /// many records: the driver's buffered entries, or the driver entries
+    /// many records: those of the driver's entries, or of the driver entries
     /// whose owners the returned set holds. The set's owners are unverified,
     /// so the caller keeps checking the residual on each record. Without
     /// statistics, this bounds an unlimited intersection's record reads by
@@ -290,9 +354,9 @@ impl DriverRows {
         residual: &[ResidualCheck],
         progress: &dyn ExactRangeScanProgress,
     ) -> Result<Option<bitmap::Bitmap>> {
-        if self.live.is_none() {
+        let Some(mut scan) = self.live.take() else {
             return Ok(None);
-        }
+        };
         let budget = progress.budget();
         let mut raced = Vec::new();
         for residual in residual {
@@ -326,47 +390,52 @@ impl DriverRows {
             ));
         }
         if raced.is_empty() {
+            self.live = Some(scan);
             return Ok(None);
         }
+        let mut buffered = VecDeque::new();
         let mut memory = budget.map(|budget| budget.reserve(0)).transpose()?;
-        loop {
+        let mut bytes = 0;
+        // Whether the driver was read past its last buffered entry.
+        let mut read_past = false;
+        let first_to_end = 'race: loop {
             progress.checkpoint()?;
-            let Some(rows) = &mut self.live else {
-                break;
+            let Some(entry) = scan.next(driver, progress).await? else {
+                break None;
             };
-            let Some(row) = rows.next().await? else {
-                self.live = None;
-                break;
-            };
-            let entry = driver.checked_entry(row, progress)?;
-            memory
-                .as_mut()
-                .map(|memory| {
-                    memory.resize(
-                        memory.bytes() + size_of::<CheckedEntry>() + entry.value.encoded().len(),
-                    )
-                })
-                .transpose()?;
-            self.buffered.push_back(entry);
+            if bytes < RACE_BUFFER_BYTES {
+                bytes += size_of::<CheckedEntry>() + entry.value.encoded().len();
+                memory
+                    .as_mut()
+                    .map(|memory| memory.resize(bytes))
+                    .transpose()?;
+                buffered.push_back(entry);
+            } else {
+                read_past = true;
+            }
             for position in 0..raced.len() {
                 progress.checkpoint()?;
                 let (lane, rows, owners) = &mut raced[position];
                 let Some(row) = rows.next().await? else {
-                    self.memory = memory;
-                    return Ok(Some(raced.swap_remove(position).2.finish()));
+                    break 'race Some(raced.swap_remove(position).2.finish());
                 };
                 owners.insert(lane.checked_entry(row, progress)?.owner.get())?;
             }
-        }
-        self.memory = memory;
-        Ok(None)
-    }
-}
-
-const fn storage_order(iteration: RangeScanIteration) -> slatedb::IterationOrder {
-    match iteration {
-        RangeScanIteration::Forward => slatedb::IterationOrder::Ascending,
-        RangeScanIteration::Reverse => slatedb::IterationOrder::Descending,
+        };
+        let live = if read_past {
+            let last: &CheckedEntry = buffered
+                .back()
+                .expect("the buffer takes the first entry read");
+            scan.reopen_after(reader, driver, last, progress).await?
+        } else {
+            first_to_end.is_some().then_some(scan)
+        };
+        *self = Self {
+            buffered,
+            memory,
+            live,
+        };
+        Ok(first_to_end)
     }
 }
 
@@ -408,7 +477,7 @@ impl OrderedEntries {
 
     /// Yield no further entry.
     fn end(&mut self) {
-        *self = Self::new(DriverRows::empty(), self.iteration);
+        *self = Self::new(DriverRows::default(), self.iteration);
     }
 
     /// Deadlines are checked before each storage read, long runs of rows the
@@ -1038,6 +1107,14 @@ impl OrderedRangeCursor {
     /// [raced](ResidualRange::raced) ranges, as
     /// [`scan_active_range_generation_ordered`] does, and equalities with a
     /// lane skip the rows it holds as they do there.
+    ///
+    /// `reader` must be the one given to every [`Self::next`], and show the
+    /// same data at the first of them: that one may still open scans, and rows
+    /// written in between could then be served in part. Rows written after it
+    /// are not served, except beside an equality no index holds: any `next`
+    /// may then open a scan, so `reader` must show the same data at all of
+    /// them. Once `next` has failed, the rest of the range is lost, so the
+    /// cursor must not be asked for more.
     pub(crate) async fn open(
         reader: &(impl DbReadOps + Sync),
         handle: ActiveIndexHandle,
@@ -1070,7 +1147,7 @@ impl OrderedRangeCursor {
             lane: definition_lane(definition),
         };
         let rows = match bounds {
-            None => DriverRows::empty(),
+            None => DriverRows::default(),
             Some(bounds) => DriverRows::open(reader, lane, bounds, iteration, &residual).await?,
         };
         Ok(Self {

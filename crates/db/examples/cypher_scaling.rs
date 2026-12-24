@@ -787,12 +787,19 @@ async fn measure_cases(
                 )
                 .into());
             }
+            // The star's count finds its hub by key in four point gets, then
+            // reads the hub's `size - 2` spokes in chunks of up to 1024: one
+            // scan per chunk, or one point get for a last chunk of one. It
+            // hydrates no endpoint. A count that reports fewer scans or
+            // scanned spokes has lost reads.
             if case == "star"
-                && (response.resources.reads.point_gets > 4
-                    || response.resources.reads.multi_get_batches > 6 * size.div_ceil(512) + 4)
+                && (response.resources.reads.point_gets > 5
+                    || response.resources.reads.multi_get_batches != 0
+                    || !(1..=(size - 2).div_ceil(1024)).contains(&response.resources.reads.scans)
+                    || !(size - 3..=size - 2).contains(&response.resources.reads.scan_rows))
             {
                 return Err(format!(
-                    "{case} exceeded its edge read guard at size {size}: {:?}",
+                    "{case} did not read just its hub and spokes at size {size}: {:?}",
                     response.resources.reads,
                 )
                 .into());

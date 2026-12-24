@@ -4,7 +4,6 @@ mod access_filter;
 mod access_pipeline;
 mod access_sets;
 mod pipeline;
-mod root_control;
 mod smoke;
 
 pub(super) fn optimize(

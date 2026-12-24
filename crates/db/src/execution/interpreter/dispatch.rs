@@ -556,17 +556,15 @@ mod tests {
     async fn get_operation_does_not_commit_an_open_graph_write() {
         let db = test_support::open_db("dispatch-get-op-does-not-commit").await;
         let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+        let spec = ir::IndexDdlCreateSpec::NodeEquality {
+            key: helix_planner::catalog::ScopedPropertyKey::try_new("User", "email").unwrap(),
+            uniqueness: helix_planner::catalog::IndexUniqueness::NonUnique,
+        };
         let create = context
             .execute_op(
                 &exec::ExecOp::IndexDdl {
                     plan: ir::IndexDdlPlan::Create {
-                        spec: ir::IndexDdlCreateSpec::NodeEquality {
-                            key: helix_planner::catalog::ScopedPropertyKey::try_new(
-                                "User", "email",
-                            )
-                            .unwrap(),
-                            uniqueness: helix_planner::catalog::IndexUniqueness::NonUnique,
-                        },
+                        spec: spec.clone(),
                         mode: ir::IndexCreateMode::ErrorIfExists,
                     },
                 },
@@ -621,6 +619,32 @@ mod tests {
             db.inner_db().get(&node_key).await.unwrap().is_none(),
             "uncommitted graph write must not be visible on a snapshot"
         );
+
+        // A receipt can be recovered only in the scope that created it.
+        use crate::encoding::keys::scope::{DataScope, TenantId};
+        let other = DataScope::Tenant(TenantId::from_u128(1));
+        assert!(matches!(
+            db.get_index_build(other, &spec).await,
+            Err(HelixDbError::IndexNotFound(_))
+        ));
+        let recovered = context
+            .execute_op(
+                &exec::ExecOp::IndexDdl {
+                    plan: ir::IndexDdlPlan::GetBuild { spec },
+                },
+                ExecutionValue::Stream(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let ExecutionValue::IndexOperationStatus(build) = recovered else {
+            panic!("expected the accepted build");
+        };
+        assert_eq!(
+            build.common().operation_id.as_uuid().to_string(),
+            operation_id.as_str()
+        );
+        assert!(context.has_request_write_scope());
+        assert!(db.inner_db().get(&node_key).await.unwrap().is_none());
 
         let status = context
             .execute_op(
