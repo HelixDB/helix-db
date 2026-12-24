@@ -1144,7 +1144,8 @@ function jsonOnlyFixtures(): Fixture[] {
               ),
             )
             .varAs("index_operation", g().getIndexOperation("018f0c58-6bc7-7c56-8d3d-9c5f18a0f001"))
-            .returning(["raw_nodes", "raw_edges", "index_operation"]),
+            .varAs("index_build", g().getIndexBuild(IndexSpec.nodeEquality("ParityUser", "externalId")))
+            .returning(["raw_nodes", "raw_edges", "index_operation", "index_build"]),
         ),
         [
           ["node_ids", [1, 2]],
