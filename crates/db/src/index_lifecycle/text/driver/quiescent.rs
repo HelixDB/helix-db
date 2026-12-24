@@ -1077,8 +1077,9 @@ pub(super) async fn prepare_quiescent_source_step(
                     break;
                 }
                 if batch_entities >= limits.max_entities().get()
-                    || batch_input_bytes.saturating_add(graph_input_bytes)
-                        > limits.max_input_bytes().get()
+                    || (batch_entities > 0
+                        && batch_input_bytes.saturating_add(graph_input_bytes)
+                            > limits.max_input_bytes().get())
                 {
                     break 'admit;
                 }
@@ -1276,7 +1277,9 @@ pub(super) async fn prepare_quiescent_source_step(
         while batch_entities < limits.max_entities().get()
             && let Some(&(id, graph_input_bytes)) = build.not_indexed.front()
         {
-            if batch_input_bytes.saturating_add(graph_input_bytes) > limits.max_input_bytes().get()
+            if batch_entities > 0
+                && batch_input_bytes.saturating_add(graph_input_bytes)
+                    > limits.max_input_bytes().get()
             {
                 break;
             }
