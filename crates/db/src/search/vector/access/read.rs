@@ -129,7 +129,9 @@ mod tests {
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::{Cosine, Euclidean};
     use crate::search::vector::VectorCacheRole;
-    use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStore};
+    use crate::search::vector::{
+        VectorDimension, VectorGenerationIdentity, VectorMemoryStoreBuilder,
+    };
 
     /// Builds one complete validated generation for factory boundary tests.
     fn handle() -> ValidatedVectorGenerationHandle {
@@ -158,11 +160,12 @@ mod tests {
             registry
                 .publish_hydrated(
                     &handle,
-                    Arc::new(VectorMemoryStore::new(
+                    VectorMemoryStoreBuilder::new(
                         DataScope::LegacyUnscoped,
                         handle.physical_index_id(),
                         9,
-                    ))
+                    )
+                    .build()
                 )
                 .await
         );
@@ -215,11 +218,12 @@ mod tests {
             registry
                 .publish_hydrated(
                     &handle,
-                    Arc::new(VectorMemoryStore::new(
+                    VectorMemoryStoreBuilder::new(
                         DataScope::LegacyUnscoped,
                         handle.physical_index_id(),
                         9,
-                    ))
+                    )
+                    .build()
                 )
                 .await
         );

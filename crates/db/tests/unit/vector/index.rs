@@ -20,6 +20,7 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorIndexMetadataKey, VectorKey, VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey,
 };
 use crate::index_lifecycle::ValidatedVectorIndexDefinition;
+use crate::search::vector::cache::store::VectorMemoryStoreBuilder;
 use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support;
@@ -476,18 +477,16 @@ async fn run_row_contracts(db: &Db) {
         .await
         .is_err());
 
-    let managed_store = Arc::new(VectorMemoryStore::new(
-        index.row_keyspace().scope(),
-        index.id(),
-        1,
-    ));
     assert!(matches!(
         test_support::index::<Cosine>(index.name(), 3).with_managed_read_cache(
-            Arc::new(VectorMemoryStore::new(
-                index.row_keyspace().scope(),
-                index.id().saturating_add(1),
-                1,
-            )),
+            Arc::new(
+                VectorMemoryStoreBuilder::new(
+                    index.row_keyspace().scope(),
+                    index.id().saturating_add(1),
+                    1,
+                )
+                .build()
+            ),
             Arc::new(VectorMemoryPendingDirtyRows::default()),
         ),
         Err(crate::search::vector::VectorGenerationValidationError::CacheIdentityMismatch)
@@ -499,10 +498,12 @@ async fn run_row_contracts(db: &Db) {
         .await
         .unwrap()
         .unwrap();
+    let mut managed_store =
+        VectorMemoryStoreBuilder::new(index.row_keyspace().scope(), index.id(), 1);
     managed_store.insert_simhash(1, simhash);
     let managed_read = test_support::index::<Cosine>(index.name(), 3)
         .with_managed_read_cache(
-            managed_store,
+            Arc::new(managed_store.build()),
             Arc::new(VectorMemoryPendingDirtyRows::default()),
         )
         .unwrap();
@@ -644,12 +645,10 @@ async fn run_row_contracts(db: &Db) {
         .is_err());
     txn.rollback();
 
-    let managed_store = Arc::new(VectorMemoryStore::new(
-        index.row_keyspace().scope(),
-        index.id(),
-        1,
-    ));
+    let mut managed_store =
+        VectorMemoryStoreBuilder::new(index.row_keyspace().scope(), index.id(), 1);
     managed_store.insert_upper_vector(88, Bytes::from_static(b"stale"));
+    let managed_store = Arc::new(managed_store.build());
     let managed = test_support::index::<Cosine>(index.name(), 3)
         .with_managed_read_cache(
             Arc::clone(&managed_store),
