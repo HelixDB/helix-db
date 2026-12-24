@@ -205,6 +205,107 @@ async fn only_a_fully_read_lane_excludes_rows() {
     }
 }
 
+/// The rows `check`'s lane holds, paid for until every one is read.
+async fn pay_for_lane(
+    reader: &(impl DbReadOps + Sync),
+    check: &ResidualCheck,
+    progress: &Observed,
+) -> Result<HeldRows> {
+    let mut lane = HeldRows::of(check);
+    while lane.learning() {
+        lane.pay_for_rejected_record(reader, progress).await?;
+    }
+    Ok(lane)
+}
+
+/// A lane is opened again behind the last of its first rows, wherever it ends
+/// after them and whether those are bitmaps or a legacy reader's V3 entries.
+/// Each row is read once, from a database and from a transaction with writes.
+/// A shorter lane is not opened again. Opening it is reported, and behind a
+/// deadline.
+#[tokio::test]
+async fn a_long_lane_is_opened_again_behind_its_first_rows() {
+    const FIRST: u64 = LANE_ROWS_BEFORE_READ_AHEAD as u64;
+    const BYTES: usize = 1024 * 1024;
+    let budgeted = || Observed {
+        budget: Some(query_resources::Budget::new(BYTES)),
+        ..Observed::default()
+    };
+    for definition in definitions() {
+        let db = test_db("equality-lane-opened-again").await;
+        let handle = active_read_handle(&db, definition).await;
+        let bitmaps = definition_uses_equality_bitmap(handle.secondary_definition().unwrap());
+        // The deployed V3 entries of a non-unique lane.
+        let v3 = 10_000..if bitmaps { 10_040 } else { 10_000 };
+        for owner in v3.clone() {
+            super::super::tests::put_v3_equality_entry(&db, &handle, "deployed", owner).await;
+        }
+        let mut stored = 0;
+        for count in [FIRST - 6, FIRST - 1, FIRST, FIRST + 1, FIRST + 40] {
+            hold(&db, &handle, stored..count).await;
+            stored = count;
+            let transaction = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
+            transaction.put(b"unrelated", b"write").unwrap();
+            for compatibility in [
+                ReaderStorageCompatibility::Current,
+                ReaderStorageCompatibility::LegacyEqualityUnion,
+            ] {
+                let union =
+                    bitmaps && compatibility == ReaderStorageCompatibility::LegacyEqualityUnion;
+                let mut expected = (0..count).collect::<roaring::RoaringTreemap>();
+                if union {
+                    expected.extend(v3.clone());
+                }
+                let check = null_tenant(&handle, compatibility);
+                for in_transaction in [false, true] {
+                    let progress = budgeted();
+                    let held = if in_transaction {
+                        pay_for_lane(&transaction, &check, &progress).await
+                    } else {
+                        pay_for_lane(&db, &check, &progress).await
+                    };
+                    let HeldRows::Read(held) = held.unwrap() else {
+                        panic!("the whole lane is paid for");
+                    };
+                    assert_eq!(held.into_parts().0, expected);
+                    assert_eq!(
+                        progress.entries.load(Ordering::Relaxed) as u64,
+                        expected.len(),
+                        "each row is read once"
+                    );
+                    assert_eq!(
+                        progress.budget().unwrap().reads().scans,
+                        1 + usize::from(union) + usize::from(expected.len() >= FIRST),
+                        "{count} rows, {compatibility:?}"
+                    );
+                }
+            }
+        }
+        // Every row and opening the lane again have a checkpoint each. A row
+        // is told of once it is taken, the last before the lane is opened
+        // again only after that.
+        for (allowed, entries) in [
+            (FIRST - 1, FIRST - 1),
+            (FIRST, FIRST - 1),
+            (FIRST + 1, FIRST),
+            (FIRST + 2, FIRST + 1),
+        ] {
+            let progress = Observed {
+                checkpoints: Some(AtomicUsize::new(usize::try_from(allowed).unwrap())),
+                ..budgeted()
+            };
+            let check = null_tenant(&handle, ReaderStorageCompatibility::Current);
+            assert!(matches!(
+                pay_for_lane(&db, &check, &progress).await,
+                Err(HelixDbError::QueryDeadlineExceeded)
+            ));
+            assert_eq!(progress.entries.load(Ordering::Relaxed) as u64, entries);
+            assert_eq!(progress.budget().unwrap().available(), BYTES);
+        }
+        db.close().await.unwrap();
+    }
+}
+
 /// A check takes the equality lane of its own property only.
 #[tokio::test]
 async fn an_equality_check_rejects_another_lane() {
@@ -229,10 +330,11 @@ async fn an_equality_check_rejects_another_lane() {
 
 /// A legacy reader skips the rows its bitmaps and its V3 entries hold. A
 /// current one, for which the V3 entries do not exist, checks theirs on their
-/// records. Both return the rows without a tenant, forward and in reverse.
+/// records. Both return the rows without a tenant, forward and in reverse, and
+/// the legacy reader opens the longer lane again on the way.
 #[tokio::test]
 async fn scans_skip_the_rows_a_legacy_union_holds() {
-    const COUNT: u64 = 120;
+    const COUNT: u64 = 700;
     let missing = [0, 70, COUNT - 1];
     for definition in [
         SecondaryIndexDefinition::node_equality(LABEL, "tenant").unwrap(),
@@ -786,12 +888,13 @@ async fn reverse_ties_beside_an_equality_are_held_up_to_a_bound() {
     db.close().await.unwrap();
 }
 
-/// An in-memory store that counts the reads of SSTs made since `reads` was
-/// last reset.
+/// An in-memory store that counts the reads of SSTs, and their bytes, since
+/// the counts were last reset.
 #[derive(Debug, Default)]
 struct CountedStore {
     inner: InMemory,
     reads: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
 impl std::fmt::Display for CountedStore {
@@ -824,10 +927,13 @@ impl ObjectStore for CountedStore {
         location: &Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        let read = self.inner.get_opts(location, options).await?;
         if location.as_ref().contains("/compacted/") {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            let bytes = usize::try_from(read.range.end - read.range.start).unwrap();
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
         }
-        self.inner.get_opts(location, options).await
+        Ok(read)
     }
 
     fn delete_stream(
@@ -871,7 +977,9 @@ async fn cold_db(store: &Arc<CountedStore>) -> slatedb::Db {
 }
 
 /// With nothing cached, a lane with a value of its own for every row is read
-/// many blocks at a time.
+/// many blocks at a time: from its start by one pass, and by a range scan once
+/// it has read its first rows. What few rejected records pay for is not read
+/// ahead.
 #[tokio::test]
 async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
     const HELD: u64 = 2000;
@@ -892,7 +1000,7 @@ async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
         let db = cold_db(&store).await;
         store.reads.store(0, Ordering::Relaxed);
         let lane = EqualityLane {
-            handle,
+            handle: handle.clone(),
             compatibility: ReaderStorageCompatibility::Current,
         };
         assert_eq!(
@@ -903,6 +1011,24 @@ async fn a_lane_no_cache_holds_is_read_many_blocks_at_a_time() {
         // few reads more.
         let reads = store.reads.load(Ordering::Relaxed);
         assert!(reads <= 12, "{reads} reads");
+        db.close().await.unwrap();
+
+        let db = cold_db(&store).await;
+        store.bytes.store(0, Ordering::Relaxed);
+        store.reads.store(0, Ordering::Relaxed);
+        let progress = Observed::default();
+        let mut paid = HeldRows::of(&null_tenant(&handle, ReaderStorageCompatibility::Current));
+        while progress.entries.load(Ordering::Relaxed) < LANE_ROWS_BEFORE_READ_AHEAD / 2 {
+            paid.pay_for_rejected_record(&db, &progress).await.unwrap();
+        }
+        let bytes = store.bytes.load(Ordering::Relaxed);
+        assert!(bytes < 48 * 1024, "{bytes} bytes");
+        while paid.learning() {
+            paid.pay_for_rejected_record(&db, &progress).await.unwrap();
+        }
+        assert_eq!(progress.entries.load(Ordering::Relaxed) as u64, HELD);
+        let reads = store.reads.load(Ordering::Relaxed);
+        assert!(reads <= 20, "{reads} reads");
         db.close().await.unwrap();
     }
 }

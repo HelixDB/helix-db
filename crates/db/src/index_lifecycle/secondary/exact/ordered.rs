@@ -128,16 +128,18 @@ impl Lane<'_> {
 }
 
 /// Entries a scan beside an equality reads one block at a time before it reads
-/// the rest of its range [`RANGE_READ_AHEAD_BYTES`] at a time.
+/// the rest of its range [`READ_AHEAD_BYTES`] at a time.
 ///
-/// Read many blocks at a time from its start, a query for one row takes half
-/// as long again with cached blocks. One that ends within these entries pays
-/// nothing. With no block cached and 15 ms per object read, counting 4,000 of
-/// 20,000 rows takes 0.9 seconds less than reading one block at a time.
+/// Read many blocks at a time from its start, a query for one row takes up to
+/// three quarters longer with cached blocks. One that ends within these
+/// entries pays nothing, and one that ends soon after them takes up to 5%
+/// longer. With no block cached, and 15 ms and 100 MB/s per object read,
+/// counting 4,000 of 20,000 rows takes 0.9 seconds less than reading one block
+/// at a time.
 const ENTRIES_BEFORE_READ_AHEAD: usize = 256;
 
-/// Bytes of a wide range one storage read fetches.
-const RANGE_READ_AHEAD_BYTES: usize = 64 * 1024;
+/// Bytes one storage read fetches of a range or a lane that is read ahead.
+const READ_AHEAD_BYTES: usize = 64 * 1024;
 
 /// The bytes of driver entries a [race](DriverRows::race) buffers before it
 /// stops, so a buffer is larger by at most one entry.
@@ -148,15 +150,38 @@ const RANGE_READ_AHEAD_BYTES: usize = 64 * 1024;
 /// unbounded buffer did; a buffer of 4 MiB saved 6% of that.
 const RACE_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// How much of its range one storage read of a [`DriverScan`] fetches.
-enum Fetch {
-    /// One block, to the end of the range.
+/// How much one storage read of a scan fetches.
+pub(super) enum Fetch {
+    /// One block, to the scan's end.
     Block,
     /// One block, for this many more entries; the rest is then to be opened
     /// again as [`Self::Ahead`].
     BlockUntilWide(usize),
-    /// [`RANGE_READ_AHEAD_BYTES`], to the end of the range.
+    /// [`READ_AHEAD_BYTES`], to the scan's end.
     Ahead,
+}
+
+impl Fetch {
+    /// The options that open a scan read this way, in ascending order.
+    pub(super) fn options(&self) -> slatedb::config::ScanOptions {
+        let options = slatedb::config::ScanOptions::default();
+        match self {
+            Self::Block | Self::BlockUntilWide(_) => options,
+            Self::Ahead => options.with_read_ahead_bytes(READ_AHEAD_BYTES),
+        }
+    }
+
+    /// Count an entry read.
+    pub(super) fn entry_read(&mut self) {
+        if let Self::BlockUntilWide(entries) = self {
+            *entries = entries.saturating_sub(1);
+        }
+    }
+
+    /// Whether the rest of the scan is to be opened again as [`Self::Ahead`].
+    pub(super) fn wide(&self) -> bool {
+        matches!(self, Self::BlockUntilWide(0))
+    }
 }
 
 /// An open scan of a driver range, with what opened it, so that the rest of
@@ -176,14 +201,10 @@ impl DriverScan {
         iteration: RangeScanIteration,
         fetch: Fetch,
     ) -> Result<Self> {
-        let options = slatedb::config::ScanOptions::default().with_order(match iteration {
+        let options = fetch.options().with_order(match iteration {
             RangeScanIteration::Forward => slatedb::IterationOrder::Ascending,
             RangeScanIteration::Reverse => slatedb::IterationOrder::Descending,
         });
-        let options = match fetch {
-            Fetch::Block | Fetch::BlockUntilWide(_) => options,
-            Fetch::Ahead => options.with_read_ahead_bytes(RANGE_READ_AHEAD_BYTES),
-        };
         Ok(Self {
             rows: lane.scan(reader, bounds.clone(), &options).await?,
             bounds,
@@ -200,9 +221,7 @@ impl DriverScan {
         let Some(row) = self.rows.next().await? else {
             return Ok(None);
         };
-        if let Fetch::BlockUntilWide(entries) = &mut self.fetch {
-            *entries = entries.saturating_sub(1);
-        }
+        self.fetch.entry_read();
         lane.checked_entry(row, progress).map(Some)
     }
 
@@ -302,10 +321,7 @@ impl DriverRows {
                 self.live = None;
                 return Ok(None);
             };
-            if let Some(wide) = self
-                .live
-                .take_if(|scan| matches!(scan.fetch, Fetch::BlockUntilWide(0)))
-            {
+            if let Some(wide) = self.live.take_if(|scan| scan.fetch.wide()) {
                 self.live = wide.reopen_after(reader, lane, &entry, progress).await?;
             }
             return Ok(Some(entry));
@@ -568,11 +584,11 @@ impl OrderedEntries {
 /// row in its range, mostly from blocks far apart. Reading every row of the
 /// label the equality index does not hold, in ID order, reads more records but
 /// can read adjacent blocks at once. So where half of 20,000 rows or more
-/// match, with no block cached and 15 ms per object read, counting 2,000 to
-/// 4,000 of them takes up to 1.7 times as long as that. Groups of 1,024 or
-/// 4,096 records are barely faster, as few of their blocks are adjacent, and
-/// scanning every record between them takes up to six times as long once
-/// blocks are cached. Twice as many concurrent reads take about as long as
+/// match, with no block cached and 15 ms and 100 MB/s per object read, counting
+/// 2,000 to 4,000 of them takes up to 1.7 times as long as that. Groups of
+/// 1,024 or 4,096 records are barely faster, as few of their blocks are
+/// adjacent, and scanning every record between them takes up to six times as
+/// long once blocks are cached. Twice as many concurrent reads take about as long as
 /// reading every row, and 2 to 3% longer once blocks are cached. With cached
 /// blocks, or a disk cache of whole object parts, it takes no longer than
 /// reading every row, and where a tenth of the rows match it is several times

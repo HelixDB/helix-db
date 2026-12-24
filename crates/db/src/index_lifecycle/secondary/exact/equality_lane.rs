@@ -1,6 +1,7 @@
 //! One Active equality generation's lane, read entry by entry: in one pass for
 //! every row it holds, or a few entries at a time beside a range scan that
 //! checks the property on its records.
+use super::ordered::Fetch;
 use super::*;
 
 /// The lane of one Active equality generation, in the storage format of the
@@ -21,15 +22,28 @@ enum LaneLayout {
     Entries,
 }
 
-/// Bytes of a lane one storage read fetches, rather than one block at a time:
-/// a lane rules rows out only once it is read to its end.
-const LANE_READ_AHEAD_BYTES: usize = 64 * 1024;
+/// Rows of a lane a range scan reads one block at a time before it opens the
+/// rest again, to be [read ahead](Fetch::Ahead).
+///
+/// With cached blocks, reading ahead only costs time: from the first row, a
+/// query for one row that the equality rejects takes a third longer, and one
+/// over 20 rows takes 5% longer if the lane is opened again after 256. After
+/// 512, none takes more than about 2% longer.
+///
+/// With no block cached, and 15 ms and 100 MB/s per object read, counting
+/// 4,000 of 20,000 rows takes 3 to 6% longer than reading ahead from the first
+/// row. Where each row has a value of its own, it takes less than half as long
+/// as never reading ahead. A range that rejects fewer than 32 records gains
+/// nothing.
+const LANE_ROWS_BEFORE_READ_AHEAD: usize = 512;
 
-/// One pass over every entity an [`EqualityLane`] holds: one storage scan, or
-/// two for a reader that still unions deployed V3 entries.
+/// One pass over every entity an [`EqualityLane`] holds: one storage scan,
+/// opened once more when its [`Fetch`] says so, and one more for a reader that
+/// still unions deployed V3 entries.
 pub(super) struct LaneScan {
     lane: EqualityLane,
     layout: LaneLayout,
+    fetch: Fetch,
     rows: slatedb::DbIterator,
 }
 
@@ -37,6 +51,7 @@ impl LaneScan {
     async fn open(
         reader: &(impl DbReadOps + Sync),
         lane: EqualityLane,
+        fetch: Fetch,
         budget: Option<&query_resources::Budget>,
     ) -> Result<Self> {
         let Some(
@@ -53,15 +68,32 @@ impl LaneScan {
         } else {
             LaneLayout::Entries
         };
-        let rows = Self::rows(reader, &lane.handle, definition, layout, budget).await?;
-        Ok(Self { lane, layout, rows })
+        let rows = Self::rows(
+            reader,
+            &lane.handle,
+            definition,
+            layout,
+            None,
+            &fetch,
+            budget,
+        )
+        .await?;
+        Ok(Self {
+            lane,
+            layout,
+            fetch,
+            rows,
+        })
     }
 
+    /// The rows of one layout, or those behind the key `after` of one.
     async fn rows(
         reader: &(impl DbReadOps + Sync),
         handle: &ActiveIndexHandle,
         definition: &ValidatedSecondaryIndexDefinition,
         layout: LaneLayout,
+        after: Option<Bytes>,
+        fetch: &Fetch,
         budget: Option<&query_resources::Budget>,
     ) -> Result<slatedb::DbIterator> {
         #[cfg(any(test, feature = "bench-internals"))]
@@ -87,13 +119,11 @@ impl LaneScan {
                 ),
             },
         );
+        let start = after.map_or(Bound::Unbounded, |key| {
+            Bound::Excluded(key.slice(prefix.len()..))
+        });
         Ok(reader
-            .scan_prefix_with_options(
-                &prefix,
-                ..,
-                &slatedb::config::ScanOptions::default()
-                    .with_read_ahead_bytes(LANE_READ_AHEAD_BYTES),
-            )
+            .scan_prefix_with_options(&prefix, (start, Bound::Unbounded), &fetch.options())
             .await?)
     }
 
@@ -118,13 +148,37 @@ impl LaneScan {
             && self.lane.compatibility == ReaderStorageCompatibility::LegacyEqualityUnion
         {
             self.layout = LaneLayout::Entries;
-            self.rows = Self::rows(reader, handle, definition, self.layout, budget).await?;
+            self.rows = Self::rows(
+                reader,
+                handle,
+                definition,
+                self.layout,
+                None,
+                &self.fetch,
+                budget,
+            )
+            .await?;
             deadline()?;
             row = self.rows.next().await?;
         }
         let Some(row) = row else {
             return Ok(false);
         };
+        self.fetch.entry_read();
+        if self.fetch.wide() {
+            deadline()?;
+            self.fetch = Fetch::Ahead;
+            self.rows = Self::rows(
+                reader,
+                handle,
+                definition,
+                self.layout,
+                Some(row.key.clone()),
+                &self.fetch,
+                budget,
+            )
+            .await?;
+        }
         let IndexKey::Data { kind, .. } = IndexKey::parse_from_slice(handle.scope(), &row.key)?
         else {
             return Err(corruption("equality lane prefix yielded another key kind"));
@@ -172,7 +226,7 @@ pub(crate) async fn equality_lane_rows(
     deadline: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<roaring::RoaringTreemap> {
     let mut held = bitmap::Builder::new(None)?;
-    let mut scan = LaneScan::open(reader, lane, None).await?;
+    let mut scan = LaneScan::open(reader, lane, Fetch::Ahead, None).await?;
     while scan.advance(reader, &mut held, None, deadline).await? {}
     Ok(held.finish().into_unbudgeted())
 }
@@ -190,11 +244,11 @@ pub(crate) async fn equality_lane_rows(
 /// front. With cached blocks, 16 keeps every range within about 1.25 times of
 /// it, where 8 costs up to 1.4 times and 4 up to 1.7 times when every row has
 /// a value of its own. 32 gains a tenth there and doubles the cost of a range
-/// of 100 rows, which 16 answers in a tenth of the time. With no block cached
-/// and 15 ms per object read, 16 costs up to about 3 times when every row has
-/// a value of its own: each rejected record is a storage read, and one read
-/// ahead fetches hundreds of lane rows. A range of 100 rows still takes about
-/// half as long there. Reading many matching records costs more too; see
+/// of 100 rows, which 16 answers in a tenth of the time. With no block cached,
+/// and 15 ms and 100 MB/s per object read, 16 costs up to 3.3 times when every
+/// row has a value of its own: each rejected record is a storage read, and one
+/// read ahead fetches hundreds of lane rows. A range of 100 rows still takes a
+/// seventh less there. Reading many matching records costs more too; see
 /// [`RECORDS_TOGETHER`].
 ///
 /// [`RECORDS_TOGETHER`]: super::ordered::RECORDS_TOGETHER
@@ -267,7 +321,15 @@ impl HeldRows {
         let budget = progress.budget();
         if let Self::Unread(lane) = self {
             *self = Self::Reading {
-                scan: Box::new(LaneScan::open(reader, lane.clone(), budget).await?),
+                scan: Box::new(
+                    LaneScan::open(
+                        reader,
+                        lane.clone(),
+                        Fetch::BlockUntilWide(LANE_ROWS_BEFORE_READ_AHEAD),
+                        budget,
+                    )
+                    .await?,
+                ),
                 held: bitmap::Builder::new(budget)?,
             };
         }
