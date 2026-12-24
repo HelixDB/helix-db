@@ -79,7 +79,9 @@ impl VectorMemoryBenchmarkFixture {
         shape: VectorMemoryBenchmarkShape,
     ) -> Result<Self, HelixDbError> {
         let scope = DataScope::LegacyUnscoped;
-        let index_id = crate::search::vector::index_id_from_name("vector_memory_benchmark");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "vector_memory_benchmark",
+        );
         let db = Self::open(path).await?;
         let mut random = 0x5EED_u64;
         let level_scale = 1.0 / (shape.max_neighbors as f64).ln();

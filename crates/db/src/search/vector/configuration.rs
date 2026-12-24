@@ -13,7 +13,7 @@ use super::{
     LayerMultiplier, UnitInterval, VectorDimension, VectorDimensionError, VectorIndexConfig,
     VectorIndexMetadata, VectorParameterError,
 };
-use crate::search::vector::SIMHASH_BITS;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 
 impl VectorIndexConfig {
     /// Projects a validated V2 definition without legacy runtime clamping.

@@ -30,6 +30,7 @@ use slatedb::DbTransaction;
 use slatedb::IsolationLevel;
 
 use crate::encoding::keys::scope::DataScope;
+use crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits;
 #[cfg(test)]
 use crate::encoding::v2::keys::indexes::vector::VectorKey;
 #[cfg(test)]
@@ -62,13 +63,15 @@ use super::randomness::{LayerSelector, SearchRandomness};
 use super::search;
 use super::search::{SearchObserver, SearchSession};
 #[cfg(test)]
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
+#[cfg(test)]
 use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::cache::store::{
     SimHashReadStats, VectorMemoryAccess, VectorMemoryPendingDirtyRows, VectorMemoryStore,
 };
 use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
-use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
+use crate::search::vector::simhash::SimHashCache;
 use crate::search::vector::storage::{
     CanonicalVectorDirectoryBackfillOutcome, CanonicalVectorRowKey, LegacyVectorMigrationRead,
     LegacyVectorValidationOutcome, LegacyVectorValidationPass, SimHashDirectoryValidationMode,
@@ -80,7 +83,7 @@ use crate::search::vector::{
     VectorIndexMetadata, VectorWriteMeasurement,
 };
 #[cfg(test)]
-use crate::search::vector::{encode_item, index_id_from_name, SimHashMode};
+use crate::search::vector::{encode_item, SimHashMode};
 
 /// Read accounting for one canonical vector payload lookup.
 #[derive(Debug, Default, Clone, Copy)]

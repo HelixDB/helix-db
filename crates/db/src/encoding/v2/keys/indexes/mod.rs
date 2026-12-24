@@ -7,6 +7,7 @@ use crate::encoding::v2::values::property::equality_index_value::CanonicalEquali
 use crate::encoding::v2::values::property::range_index_value::CanonicalRangeValue;
 use crate::index_lifecycle::{IndexEntityId, IndexGenerationId, IndexId};
 
+pub(crate) mod component_hash;
 pub(crate) mod direction;
 pub(crate) mod equality;
 pub(crate) mod label;

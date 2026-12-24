@@ -1,7 +1,7 @@
 //! SimHash cache for LSM-Vec HNSW implementation
 //!
-//! SimHash values are persisted as dedicated vector-hot key rows:
-//! `[0xF0][index_id:8][kind=0x12][node_id:8]`.
+//! SimHash values are persisted as dedicated vector-hot key rows
+//! (`VectorSimHashKey` in `crate::encoding::v2::keys::indexes::vector`).
 //! This keeps lookup and refresh paths independent from layer-0 edge rows.
 use slatedb::DbTransaction;
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -9,10 +9,11 @@ use std::sync::Arc;
 
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
-use crate::encoding::v2::values::indexes::vector::simhash::{decode_simhash, encode_simhash};
+use crate::encoding::v2::values::indexes::vector::simhash::{
+    decode_simhash, encode_simhash, CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
+};
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED};
 use crate::search::vector::storage::transaction::MeasuredVectorTransaction;
 use crate::transaction::Mutation;
 
@@ -26,39 +27,12 @@ pub use super::unaligned_vector::{SimHash, SimHashError, SimHasher};
 
 pub(crate) mod registry;
 
-/// Number of bits in a SimHash code
-pub const SIMHASH_BITS: usize = 64;
-
 /// Frozen deployed default for the 64-bit SimHash collision threshold.
 ///
 /// New configuration uses the exact value previously produced by the retired
 /// heuristic for 64 bits and a 5% failure tolerance. Freezing it prevents a
 /// floating-point formula change from silently changing persisted defaults.
 pub const DEFAULT_SIMHASH_COLLISION_THRESHOLD: usize = 43;
-
-/// Derive a locality ordering code from a 64-bit SimHash.
-///
-/// The mapping uses 4 bands of 16 bits and interleaves bit-planes
-/// high-to-low: `b0[15], b1[15], b2[15], b3[15], b0[14], ...`.
-///
-/// The returned value is encoded with `to_be_bytes()` in ordered keys.
-#[inline]
-pub(crate) fn order_code_from_simhash_bits(bits: u64) -> u64 {
-    let b0 = ((bits >> 48) & 0xFFFF) as u16;
-    let b1 = ((bits >> 32) & 0xFFFF) as u16;
-    let b2 = ((bits >> 16) & 0xFFFF) as u16;
-    let b3 = (bits & 0xFFFF) as u16;
-
-    let mut code = 0u64;
-    for bit in (0..16).rev() {
-        code = (code << 1) | (((b0 >> bit) & 1) as u64);
-        code = (code << 1) | (((b1 >> bit) & 1) as u64);
-        code = (code << 1) | (((b2 >> bit) & 1) as u64);
-        code = (code << 1) | (((b3 >> bit) & 1) as u64);
-    }
-
-    code
-}
 
 /// Transactional cache for dedicated SimHash rows.
 ///
@@ -262,25 +236,6 @@ mod tests {
                 .await
                 .expect("test db should open"),
         )
-    }
-
-    #[test]
-    fn test_order_code_from_simhash_bits_basic_extremes() {
-        assert_eq!(order_code_from_simhash_bits(0), 0);
-        assert_eq!(order_code_from_simhash_bits(u64::MAX), u64::MAX);
-    }
-
-    #[test]
-    fn test_order_code_from_simhash_bits_interleaves_band_msb() {
-        let only_b0_msb = 1u64 << 63;
-        let only_b1_msb = 1u64 << 47;
-        let only_b2_msb = 1u64 << 31;
-        let only_b3_msb = 1u64 << 15;
-
-        assert_eq!(order_code_from_simhash_bits(only_b0_msb), 1u64 << 63);
-        assert_eq!(order_code_from_simhash_bits(only_b1_msb), 1u64 << 62);
-        assert_eq!(order_code_from_simhash_bits(only_b2_msb), 1u64 << 61);
-        assert_eq!(order_code_from_simhash_bits(only_b3_msb), 1u64 << 60);
     }
 
     #[test]

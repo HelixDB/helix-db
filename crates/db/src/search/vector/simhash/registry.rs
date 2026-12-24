@@ -161,7 +161,7 @@ impl SimHasherRegistry {
         identity: SimHashIdentity,
     ) -> Result<Arc<SimHasher>, SimHasherRegistryError> {
         if identity.algorithm_version.get()
-            != crate::search::vector::generation::CURRENT_SIMHASH_ALGORITHM_VERSION
+            != crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_ALGORITHM_VERSION
         {
             return Err(SimHasherRegistryError::UnsupportedAlgorithmVersion(
                 identity.algorithm_version.get(),
@@ -391,7 +391,8 @@ mod tests {
     fn unknown_algorithm_identity_fails_before_allocation() {
         let registry = SimHasherRegistry::default();
         let unknown_version =
-            crate::search::vector::generation::CURRENT_SIMHASH_ALGORITHM_VERSION + 1;
+            crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_ALGORITHM_VERSION
+                + 1;
         let unknown = SimHashIdentity::new(
             NonZeroUsize::MIN,
             42,

@@ -265,7 +265,7 @@ async fn session_contracts() {
                 expected_dimension,
                 entry,
                 &SearchParams::new(1).unwrap(),
-                crate::search::vector::SIMHASH_BITS + 1,
+                crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS + 1,
                 metadata.config.sampling_ratio,
                 metadata.config.adaptive_enabled,
                 metadata.config.adaptive_failure_prob,
@@ -559,7 +559,7 @@ async fn session_contracts() {
                 .with_simhash_mode(SimHashMode::Always)
                 .with_pre_simhash_sampling_ratio(1.0)
                 .unwrap(),
-            crate::search::vector::SIMHASH_BITS,
+            crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS,
             1.0,
             false,
             metadata.config.adaptive_failure_prob,

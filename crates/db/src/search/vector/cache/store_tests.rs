@@ -160,7 +160,7 @@ struct HydrationFixture {
 impl HydrationFixture {
     async fn build(name: &str, node_count: NodeId) -> Self {
         let scope = DataScope::Tenant(TenantId::from_u128(0xC0FFEE));
-        let index_id = crate::search::vector::index_id_from_name(name);
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(name);
         let db = Db::builder(name, Arc::new(InMemory::new()))
             .build()
             .await

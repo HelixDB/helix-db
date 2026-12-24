@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 
 use super::hnsw::{model, randomness};
 use super::*;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEntityKind};
 
 /// Exercises every typed vector-item decoder result.

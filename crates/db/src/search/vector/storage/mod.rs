@@ -21,10 +21,11 @@ use crate::batch_reads::BatchReads;
 
 use crate::encoding::error::EncodingError;
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::v2::keys::indexes::vector::{
-    VectorEntryCandidateKey, VectorEntryCandidateNodeKey, VectorEntryCandidatePrefixKey,
-    VectorIndexMetadataKey, VectorItemKey, VectorItemPrefixKey, VectorKey,
-    VectorLayer0NeighborsKey, VectorMemoryPrefixKey, VectorReverseEdgeKey,
+    order_code_from_simhash_bits, VectorEntryCandidateKey, VectorEntryCandidateNodeKey,
+    VectorEntryCandidatePrefixKey, VectorIndexMetadataKey, VectorItemKey, VectorItemPrefixKey,
+    VectorKey, VectorLayer0NeighborsKey, VectorMemoryPrefixKey, VectorReverseEdgeKey,
     VectorReverseEdgePrefixKey, VectorSimHashDirectoryKey, VectorSimHashDirectoryPrefixKey,
     VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey, VectorUpperVectorKey,
 };
@@ -48,8 +49,6 @@ use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
 // Legacy item validation delegates metric semantics to the central decoder.
-#[cfg(test)]
-use super::index_id_from_name;
 use super::{
     decode_item_borrowed, Distance, MeasuredVectorTransaction, SimHash, VectorDimension,
     VectorIndexConfig, VectorIndexMetadata, VectorWriteMeasurement,
@@ -187,7 +186,7 @@ impl VectorRowKeyspace {
 
     /// Binds the hash-derived namespace used by a persisted pre-V2 definition.
     pub(crate) fn from_legacy_name(physical_name: String, scope: DataScope) -> Self {
-        let index_id = super::index_id_from_name(&physical_name);
+        let index_id = index_id_from_name(&physical_name);
         Self {
             physical_name,
             index_id,
@@ -999,7 +998,7 @@ where
         let simhash_bits = decode_simhash(&simhash_value)?;
         let vector_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
             self.keyspace.index_id(),
-            super::simhash::order_code_from_simhash_bits(simhash_bits),
+            order_code_from_simhash_bits(simhash_bits),
             entity_id,
         )));
         let vector_value = self.read.get(&vector_key).await?;
@@ -1256,7 +1255,7 @@ where
                 };
                 let item_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
                     self.keyspace.index_id(),
-                    super::simhash::order_code_from_simhash_bits(bits),
+                    order_code_from_simhash_bits(bits),
                     entry_point,
                 )));
                 let Some(item_value) = self.read.get(item_key).await? else {
@@ -1571,7 +1570,7 @@ where
                     self.keyspace
                         .key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
                             self.keyspace.index_id(),
-                            super::simhash::order_code_from_simhash_bits(bits),
+                            order_code_from_simhash_bits(bits),
                             entry_point,
                         )));
                 let marker_value = self.read.get(&marker_key).await?;
@@ -2200,12 +2199,10 @@ where
         let prefix = self.keyspace.key(VectorKey::SimHashDirectoryPrefix(
             VectorSimHashDirectoryPrefixKey::new(self.keyspace.index_id()),
         ));
-        let mut lower = Vec::with_capacity(core::mem::size_of::<u64>() * 2);
-        lower.extend_from_slice(&min_order_code.to_be_bytes());
-        lower.extend_from_slice(&NodeId::MIN.to_be_bytes());
-        let mut upper = Vec::with_capacity(core::mem::size_of::<u64>() * 2);
-        upper.extend_from_slice(&max_order_code.to_be_bytes());
-        upper.extend_from_slice(&NodeId::MAX.to_be_bytes());
+        let [lower, upper] = VectorSimHashDirectoryPrefixKey::order_code_window_bounds(
+            min_order_code,
+            max_order_code,
+        );
         // Restricted search probes up to 64 of these windows per query. SlateDB
         // scans default to `cache_blocks: false`, which would refetch every
         // directory block from object storage on every query.
@@ -2218,8 +2215,8 @@ where
             .scan_prefix_with_options(
                 &prefix,
                 (
-                    Bound::Included(Bytes::from(lower)),
-                    Bound::Included(Bytes::from(upper)),
+                    Bound::Included(Bytes::copy_from_slice(&lower)),
+                    Bound::Included(Bytes::copy_from_slice(&upper)),
                 ),
                 &options,
             )
@@ -3576,7 +3573,9 @@ mod tests {
         db.put(
             keyspace.key(VectorKey::Vector(VectorItemKey::new(
                 keyspace.index_id(),
-                super::super::simhash::order_code_from_simhash_bits(simhash_bits),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                    simhash_bits,
+                ),
                 4,
             ))),
             crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vector.clone())),
@@ -3636,7 +3635,8 @@ mod tests {
         let rows = VectorRows::new(&db, &keyspace);
         let entity_id = 7;
         let simhash_bits = 17;
-        let order_code = super::super::simhash::order_code_from_simhash_bits(simhash_bits);
+        let order_code =
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash_bits);
         let marker_key = keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
             keyspace.index_id(),
             order_code,

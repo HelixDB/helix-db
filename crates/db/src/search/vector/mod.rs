@@ -12,43 +12,9 @@
 //!
 //! # Storage Layout
 //!
-//! Vector indexes use the following key-value layout:
-//!
-//! ## Index Metadata (default keyspace / persisted)
-//! Key: `[0x03][0x03][index_id:8][kind:meta]`
-//! Value: Serialized `VectorIndexMetadata`
-//!
-//! ## Layer 0 Neighbors (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:l0_vec_ks][node_id:8]`
-//! Value: Compact packed neighbor snapshot (`count + NodeId list`, outgoing only)
-//!
-//! ## Vector Storage (vector-l0 keyspace / persisted)
-//! Key: `[0xF1][index_id:8][kind:vec][order_code:8][node_id:8]`
-//! Value: Serialized vector payload
-//!
-//! ## SimHash Routing Directory (vector-l0 keyspace / persisted)
-//! Key: `[0xF1][index_id:8][kind:directory][order_code:8][node_id:8]`
-//! Value: Versioned presence marker. Directory-capable generations contain
-//! exactly one marker per canonical vector row.
-//!
-//! ## Entry Candidate Index (vector-l0 keyspace / persisted)
-//! Sorted key: `[0xF1][index_id:8][kind:cand_sorted][inv_layer:2][node_id:8]`
-//! Value: empty
-//!
-//! Node lookup key: `[0xF1][index_id:8][kind:cand_node][node_id:8]`
-//! Value: `[layer:2]`
-//!
-//! ## Upper Layers (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:upper][layer:2][node_id:8]`
-//! Value: Serialized upper-layer neighbor list
-//!
-//! ## Upper-Layer Vector Hot Cache (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:upper_vec][node_id:8]`
-//! Value: Serialized vector payload (`Item`)
-//!
-//! ## SimHash Cache (vector-hot keyspace / memory-hot)
-//! Key: `[0xF0][index_id:8][kind:simhash][node_id:8]`
-//! Value: 8-byte SimHash
+//! The key and value layout of every vector row is defined in
+//! `crate::encoding::v2::keys::indexes::vector` and
+//! `crate::encoding::v2::values::indexes::vector`.
 //!
 //! ## Metadata Consistency Notes
 //! - `entry_point` and `max_layer` in metadata are authoritative for online search behavior.
@@ -220,9 +186,7 @@ pub use result::{
     DistanceOutputUnit, DistanceOutputVersion, MaterializedVectorDistance, VectorEntityId,
 };
 pub(crate) use result::{SearchResult, TypedVectorSearchResult};
-pub use simhash::{
-    SimHash, SimHashCache, SimHasher, DEFAULT_SIMHASH_COLLISION_THRESHOLD, SIMHASH_BITS,
-};
+pub use simhash::{SimHash, SimHashCache, SimHasher, DEFAULT_SIMHASH_COLLISION_THRESHOLD};
 pub(crate) use simhash::{SimHashIdentity, SimHasherRegistry, SimHasherRegistryLimits};
 pub(crate) use storage::transaction::{
     MeasuredVectorTransaction, PlannedVectorMutation, VectorWriteMeasurement, VectorWriteRecorder,
@@ -657,12 +621,6 @@ const DEFAULT_HNSW_M: usize = 16;
 pub(crate) fn default_ml_for_m(m: usize) -> f32 {
     let effective_m = m.max(2) as f32;
     1.0 / effective_m.ln()
-}
-
-/// Compute a stable 64-bit index identifier from index name.
-#[inline]
-pub fn index_id_from_name(name: &str) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(name.as_bytes())
 }
 
 // =============================================================================
@@ -1146,16 +1104,6 @@ mod tests {
             decode_item::<distance::Cosine>(&wrong_header, dimension),
             Err(VectorItemDecodeError::HeaderMismatch)
         ));
-    }
-
-    #[test]
-    fn test_index_id_deterministic() {
-        let id_a = index_id_from_name("idx");
-        let id_b = index_id_from_name("idx");
-        let id_c = index_id_from_name("other_idx");
-
-        assert_eq!(id_a, id_b);
-        assert_ne!(id_a, id_c);
     }
 
     #[test]

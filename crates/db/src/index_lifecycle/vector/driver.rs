@@ -2960,8 +2960,9 @@ async fn step_build<D: Distance>(
                     definition,
                 )
                 .await?;
-                if crate::search::vector::index_id_from_name(source.physical_name())
-                    != physical_index_id.get()
+                if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                    source.physical_name(),
+                ) != physical_index_id.get()
                 {
                     return Err(corruption(
                         "legacy vector activation source differs from its reserved namespace",
@@ -3141,12 +3142,14 @@ async fn adopt_legacy<D: Distance>(
         ));
     }
     let runtime = definition.to_runtime();
-    let legacy_name = crate::search::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    if crate::search::vector::index_id_from_name(&legacy_name) != physical_index_id.get() {
+    if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name)
+        != physical_index_id.get()
+    {
         return Err(corruption(
             "legacy vector adoption physical ID differs from its deterministic name",
         ));
@@ -3369,12 +3372,14 @@ async fn validate_adopted_directory<D: Distance>(
         ));
     }
     let runtime = definition.to_runtime();
-    let legacy_name = crate::search::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    if crate::search::vector::index_id_from_name(&legacy_name) != physical_index_id.get() {
+    if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name)
+        != physical_index_id.get()
+    {
         return Err(corruption(
             "legacy directory validation physical ID differs from its deterministic name",
         ));
@@ -4346,7 +4351,9 @@ fn deterministic_layer(
     digest.update(index_id.get().to_be_bytes());
     digest.update(generation.get().to_be_bytes());
     digest.update(entity_id.get().to_be_bytes());
-    digest.update(document.partition().canonical_bytes());
+    crate::encoding::v2::values::partition_canonical_parts(document.partition(), |part| {
+        digest.update(part)
+    });
     let bytes: [u8; 32] = digest.finalize().into();
     let seed = u64::from_be_bytes(
         bytes[..core::mem::size_of::<u64>()]
@@ -6211,14 +6218,15 @@ mod tests {
             unreachable!("vector definition is vector")
         };
         let runtime = vector_definition.to_runtime();
-        let physical_name = crate::search::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
-        let physical_index_id =
-            VectorPhysicalIndexId::new(crate::search::vector::index_id_from_name(&physical_name))
-                .expect("legacy fixture physical ID is nonzero");
+        let physical_index_id = VectorPhysicalIndexId::new(
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name),
+        )
+        .expect("legacy fixture physical ID is nonzero");
         let limit = crate::search::vector::magnitude_oracle::inclusive_limit(
             VectorDistanceMetric::Euclidean,
             3,
@@ -6289,7 +6297,7 @@ mod tests {
                         crate::encoding::v2::keys::indexes::vector::VectorKey::Vector(
                             crate::encoding::v2::keys::indexes::vector::VectorItemKey::new(
                                 physical_index_id.get(),
-                                crate::search::vector::simhash::order_code_from_simhash_bits(
+                                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
                                     simhash_bits,
                                 ),
                                 1,
@@ -6384,14 +6392,15 @@ mod tests {
             unreachable!("vector definition is vector")
         };
         let runtime = vector_definition.to_runtime();
-        let physical_name = crate::search::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
-        let physical_index_id =
-            VectorPhysicalIndexId::new(crate::search::vector::index_id_from_name(&physical_name))
-                .expect("legacy fixture physical ID is nonzero");
+        let physical_index_id = VectorPhysicalIndexId::new(
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name),
+        )
+        .expect("legacy fixture physical ID is nonzero");
         let metadata = crate::search::vector::VectorIndexMetadata::new(
             VectorIndexConfig::from_v2_definition(vector_definition, &physical_name),
         );

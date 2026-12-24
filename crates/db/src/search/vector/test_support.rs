@@ -8,13 +8,14 @@
 use std::num::NonZeroU64;
 
 use crate::encoding::keys::scope::DataScope;
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
 use crate::search::vector::{
-    generation, index_id_from_name, MeasuredVectorTransaction, VectorBuildSession, VectorDimension,
+    generation, MeasuredVectorTransaction, VectorBuildSession, VectorDimension,
     VectorGenerationIdentity, VectorIndex,
 };
 
