@@ -1033,6 +1033,22 @@ impl Client {
         QueryBuilder::new(self).query(request)
     }
 
+    /// Plan an SDK-built query request without executing it, returning the
+    /// `POST /v2/query/explain` JSON diagnostics.
+    ///
+    /// Planning a write batch writes nothing. To set request options, use
+    /// [`Client::request_builder`], [`QueryBuilder::query`], and
+    /// [`QueryExecutionRequest::explain`].
+    pub async fn explain_query(
+        &self,
+        request: QueryRequest,
+    ) -> Result<serde_json::Value, HelixError> {
+        QueryBuilder::<serde_json::Value>::new(self)
+            .query(request)
+            .explain()
+            .await
+    }
+
     /// Execute a query while retaining the response as raw bytes.
     ///
     /// Graph loading uses this path so Rust validates and constructs the graph
@@ -1263,6 +1279,50 @@ impl<'hlx, 'a, R> QueryExecutionRequest<'hlx, 'a, R> {
     /// Send the request and return the successful response body unchanged.
     pub async fn send_bytes(self) -> Result<Vec<u8>, HelixError> {
         self.execute().await.map(|response| response.body)
+    }
+
+    /// Plan the query without executing it (`POST /v2/query/explain` in server
+    /// mode, or `HelixDB::explain_query_json` in embedded mode).
+    ///
+    /// Returns `serde_json::Value::Null` when a warm-only read answers
+    /// `204 No Content`.
+    pub async fn explain(self) -> Result<serde_json::Value, HelixError> {
+        let mut bytes = match &self.client.backend {
+            ClientBackend::Server(server) => {
+                let url = server
+                    .url
+                    .join("/v2/query/explain")
+                    .map_err(|e| HelixError::InvalidURL(e.to_string()))?;
+                let response = server
+                    .post(url, &self.headers)
+                    .body(serde_json::to_vec(&self.query)?)
+                    .send()
+                    .await?;
+                match response.status() {
+                    StatusCode::OK => response.bytes().await?.to_vec(),
+                    StatusCode::NO_CONTENT => return Ok(serde_json::Value::Null),
+                    code => {
+                        return Err(remote_error(
+                            code,
+                            response.text().await.unwrap_or_default(),
+                        ));
+                    }
+                }
+            }
+            #[cfg(feature = "embedded")]
+            ClientBackend::Embedded(db) => {
+                if self.headers.iter().skip(1).any(Option::is_some) {
+                    return Err(HelixError::InvalidRequest {
+                        details: "request options require server mode".to_string(),
+                    });
+                }
+                let request = serde_json::to_vec(&self.query)?;
+                db.explain_query_json(&request)
+                    .await
+                    .map_err(embedded_error)?
+            }
+        };
+        Ok(simd_json::from_slice(&mut bytes)?)
     }
 }
 
@@ -2552,6 +2612,39 @@ mod client_tests {
     }
 
     #[tokio::test]
+    async fn explain_query_posts_to_the_explain_route() {
+        let (base, handle) = spawn_capture_server(
+            200,
+            r#"{"accesses":[{"element":"edge","label":"REL","strategy":"equality_index","bounded":false,"indexes":[{"kind":"equality","property":"stableKey","unique":false}],"residual_predicates":["namespace = ?"]}],"insights":[],"statistics":{"node_scans":0,"edge_scans":0,"index_lookups":1,"vector_searches":0,"fulltext_searches":0,"max_traversal_depth":0}}"#,
+        )
+        .await;
+        let request = QueryRequest::read(
+            read_batch()
+                .var_as(
+                    "e",
+                    g().e_with_label("REL")
+                        .has("namespace", "ns")
+                        .has("stableKey", "k1"),
+                )
+                .returning(["e"]),
+        );
+        let plan = Client::new(Some(&base))
+            .unwrap()
+            .with_database_id(Some("db_123"))
+            .explain_query(request)
+            .await
+            .unwrap();
+        let (target, head) = handle.await.unwrap();
+        assert_eq!(target, "/v2/query/explain");
+        assert!(head.contains("x-helix-database-id: db_123"), "{head}");
+        assert_eq!(plan["accesses"][0]["strategy"], "equality_index");
+        assert_eq!(
+            plan["accesses"][0]["residual_predicates"],
+            serde_json::json!(["namespace = ?"])
+        );
+    }
+
+    #[tokio::test]
     async fn explain_cypher_posts_to_the_explain_route() {
         let (base, handle) =
             spawn_capture_server(200, r#"{"effect":"Write","operators":[]}"#).await;
@@ -3034,6 +3127,75 @@ mod client_tests {
             .writer_only()
             .cypher("RETURN 1", std::collections::BTreeMap::new(), None)
             .send()
+            .await
+            .expect_err("server options need a server");
+        assert!(matches!(error, HelixError::InvalidRequest { .. }));
+        client.close().await.unwrap();
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn embedded_query_explain_reports_accesses_and_does_not_write() {
+        let client = Client::open(HelixDbSource::InMemory {
+            database: "rust-sdk-embedded-query-explain".to_string(),
+        })
+        .await
+        .expect("embedded client should open");
+
+        let read_request = QueryRequest::read(
+            read_batch()
+                .var_as(
+                    "edges",
+                    g().e_with_label("REL")
+                        .has("namespace", "ns-a")
+                        .has("stableKey", "k-1"),
+                )
+                .returning(["edges"]),
+        );
+        let plan = client
+            .explain_query(read_request)
+            .await
+            .expect("embedded explain_query should plan");
+        assert_eq!(plan["accesses"][0]["strategy"], "label_scan");
+        assert_eq!(plan["accesses"][0]["element"], "edge");
+        assert_eq!(plan["accesses"][0]["label"], "REL");
+
+        let write_request = QueryRequest::write(
+            write_batch()
+                .var_as(
+                    "n",
+                    g().add_n(
+                        "PlannedNode",
+                        vec![("stableKey", PropertyInput::from("should-not-exist"))],
+                    ),
+                )
+                .returning(["n"]),
+        );
+        client
+            .explain_query(write_request)
+            .await
+            .expect("explaining a write batch should succeed");
+        let count_request = QueryRequest::read(
+            read_batch()
+                .var_as("count", g().n_with_label("PlannedNode").count())
+                .returning(["count"]),
+        );
+        let response: serde_json::Value = client
+            .query(count_request)
+            .send()
+            .await
+            .expect("count read should succeed");
+        assert_eq!(response["count"], serde_json::json!(0));
+
+        let error = client
+            .request_builder::<serde_json::Value>()
+            .writer_only()
+            .query(QueryRequest::read(
+                read_batch()
+                    .var_as("n", g().n_with_label("PlannedNode"))
+                    .returning(["n"]),
+            ))
+            .explain()
             .await
             .expect_err("server options need a server");
         assert!(matches!(error, HelixError::InvalidRequest { .. }));

@@ -203,6 +203,84 @@ impl HelixQueryService {
         )
         .await
     }
+
+    /// Plan an inline query without executing it, returning value-free planner diagnostics.
+    pub async fn explain_query(
+        &self,
+        request: QueryRequest,
+    ) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+        self.explain_query_scoped(request, DataScope::LegacyUnscoped)
+            .await
+    }
+
+    /// Plan an inline query in a request storage namespace without executing it.
+    pub async fn explain_query_scoped(
+        &self,
+        request: QueryRequest,
+        tenant_scope: DataScope,
+    ) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+        self.explain_query_scoped_controlled(request, tenant_scope, ExecutionControl::unlimited())
+            .await
+    }
+
+    /// Plan an inline query with request-scoped monotonic cancellation without executing it.
+    pub async fn explain_query_scoped_controlled(
+        &self,
+        request: QueryRequest,
+        tenant_scope: DataScope,
+        execution_control: ExecutionControl,
+    ) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+        explain_query_on_scoped_controlled(
+            self.db.as_ref(),
+            request,
+            tenant_scope,
+            execution_control,
+        )
+        .await
+    }
+}
+
+pub(crate) async fn explain_query_on_scoped_controlled(
+    db: &HelixDB,
+    request: QueryRequest,
+    tenant_scope: DataScope,
+    execution_control: ExecutionControl,
+) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+    request
+        .check_nesting()
+        .map_err(|error| QueryServiceError::InvalidRequest(error.to_string()))?;
+    execution_control.check()?;
+    let (batch, params) = match ValidatedQuery::from_request(request)? {
+        ValidatedQuery::Read {
+            batch, parameters, ..
+        } => (BatchQuery::Read(batch), parameters),
+        ValidatedQuery::Write { batch, parameters } => (BatchQuery::Write(batch), parameters),
+    };
+    let prepared = execution_control
+        .run(db.planner_context_scoped_prepared(params, tenant_scope))
+        .await?;
+    execution_control.check()?;
+    let entries = match &batch {
+        BatchQuery::Read(batch) => batch.entries().len(),
+        BatchQuery::Write(batch) => batch.entries.len(),
+    };
+    let planning = match entries > INLINE_PLANNING_ENTRIES {
+        false => {
+            let planning = plan_controlled(&batch, &prepared, || execution_control.check());
+            drop(batch);
+            planning
+        }
+        true => {
+            crate::execution_control::run_blocking(&execution_control, move |probe| {
+                let planning = plan_controlled(&batch, &prepared, || probe.check());
+                drop(batch);
+                Ok(planning)
+            })
+            .await?
+        }
+    }?;
+    execution_control.check()?;
+    Ok(planning.into_parts().1)
 }
 
 pub(crate) async fn execute_query_on_observed<B: ResponseBody>(

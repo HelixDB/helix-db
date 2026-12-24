@@ -213,6 +213,13 @@ impl HelixDB {
         Ok(runtime::run(async move { inner.query_json(&request).await }).await??)
     }
 
+    /// Plan an SDK-built query encoded as JSON bytes without executing it,
+    /// returning the same JSON as `POST /v2/query/explain`.
+    pub async fn explain_query_json(&self, request: Vec<u8>) -> Result<Vec<u8>, HelixError> {
+        let inner = Arc::clone(&self.inner);
+        Ok(runtime::run(async move { inner.explain_query_json(&request).await }).await??)
+    }
+
     /// Execute the Cypher JSON contract without a network transport.
     pub async fn cypher_json(&self, request: Vec<u8>) -> Result<Vec<u8>, HelixError> {
         let request = serde_json::from_slice::<db::cypher::Request>(&request)

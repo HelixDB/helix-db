@@ -13,11 +13,61 @@ import { GraphSelection, NativeGraph, loadGraph } from "./graph.js";
 
 const DEFAULT_URL = "http://localhost:6969";
 const QUERY_PATH = "/v2/query";
+const QUERY_EXPLAIN_PATH = "/v2/query/explain";
 
 /** A Cypher or SQL result. Graph IDs and large integers are lossless tagged values within each row. */
 export interface CypherResponse {
   columns: string[];
   rows: unknown[][];
+}
+
+/** One secondary index chosen for an access in {@link QueryExplanation}. */
+export type SelectedIndex =
+  | { kind: "equality"; property: string; unique: boolean }
+  | { kind: "range"; property: string }
+  | { kind: "substring"; property: string }
+  | { kind: "vector"; property: string }
+  | { kind: "text"; property: string };
+
+/** One graph access planned for a traversal DSL request. */
+export interface AccessDiagnostic {
+  element: "node" | "edge";
+  label?: string;
+  strategy:
+    | "all_scan"
+    | "label_scan"
+    | "point_lookup"
+    | "equality_index"
+    | "unique_equality_index"
+    | "range_index"
+    | "index_intersection"
+    | "index_union"
+    | "authoritative_scan"
+    | "substring_index"
+    | "vector_search"
+    | "text_search"
+    | "hybrid_search"
+    | "restricted_hybrid_search"
+    | "empty";
+  bounded: boolean;
+  indexes?: SelectedIndex[];
+  residual_predicates?: string[];
+  residual_properties?: string[];
+  [field: string]: unknown;
+}
+
+/**
+ * Planning diagnostics from `POST /v2/query/explain`; the query is not executed.
+ *
+ * `accesses` lists each planned graph or KV access with its chosen strategy,
+ * selected indexes, and value-free residual predicates. Additional diagnostic
+ * fields may grow between server versions.
+ */
+export interface QueryExplanation {
+  accesses?: AccessDiagnostic[];
+  insights: unknown[];
+  statistics: Record<string, unknown>;
+  [field: string]: unknown;
 }
 
 /**
@@ -299,6 +349,7 @@ export type EmbeddedCacheConfig = {
 
 type NativeHelixDB = {
   query_json(request: Uint8Array): Promise<Uint8Array>;
+  explain_query_json?(request: Uint8Array): Promise<Uint8Array>;
   cypher_json?(request: Uint8Array): Promise<Uint8Array>;
   explain_cypher_json?(request: Uint8Array): Promise<Uint8Array>;
   sql_json?(request: Uint8Array): Promise<Uint8Array>;
@@ -419,6 +470,13 @@ export class Client {
   /** Execute an SDK-built query. */
   query<R = unknown>(request: QueryRequest): QueryExecutionRequest<R> {
     return new QueryBuilder<R>(this.backend).query(request);
+  }
+
+  /** Plan an SDK-built query without executing it (`POST /v2/query/explain`). */
+  async explainQuery(request: QueryRequest): Promise<QueryExplanation> {
+    const explanation = await this.query(request).explain();
+    if (explanation === undefined) throw HelixError.remote(204, "", "No Content");
+    return explanation;
   }
 
   /** Execute Cypher, retaining tagged lossless values in the response. */
@@ -557,7 +615,7 @@ export class QueryBuilder<R = unknown> {
 export class QueryExecutionRequest<R = unknown> {
   constructor(private readonly parts: RequestParts) {}
 
-  private async execute(): Promise<QueryResponse> {
+  private async execute(path: string, nativeMethod: "query_json" | "explain_query_json"): Promise<QueryResponse> {
     const { backend, headers, query } = this.parts;
 
     if (backend.kind === "embedded") {
@@ -565,9 +623,13 @@ export class QueryExecutionRequest<R = unknown> {
       if (serverOptions.length > 0) {
         throw HelixError.invalidRequest(`embedded queries do not support server request options: ${serverOptions.join(", ")}`);
       }
+      const run = backend.native[nativeMethod];
+      if (run === undefined) {
+        throw HelixError.embeddedUnavailable("rebuild native bindings with query explain support");
+      }
       let response: Uint8Array;
       try {
-        response = await backend.native.query_json(query.toJsonBytes());
+        response = await run.call(backend.native, query.toJsonBytes());
       } catch (error) {
         throw embeddedError(error);
       }
@@ -576,7 +638,7 @@ export class QueryExecutionRequest<R = unknown> {
 
     let url: string;
     try {
-      url = new URL(QUERY_PATH, backend.url).toString();
+      url = new URL(path, backend.url).toString();
     } catch (error) {
       throw HelixError.invalidUrl(error instanceof Error ? error.message : String(error));
     }
@@ -610,14 +672,28 @@ export class QueryExecutionRequest<R = unknown> {
   }
 
   async sendBytes(): Promise<Uint8Array> {
-    return (await this.execute()).body;
+    return (await this.execute(QUERY_PATH, "query_json")).body;
   }
 
   async send(): Promise<R> {
-    const response = await this.execute();
+    const response = await this.execute(QUERY_PATH, "query_json");
     if (response.status === 204) return undefined as R;
     try {
       return parseJson(new TextDecoder().decode(response.body)) as R;
+    } catch (error) {
+      throw HelixError.serialization(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * Plan the query without executing it (`POST /v2/query/explain`).
+   * Resolves to `undefined` only when a Helix Cloud warm-only request answers `204 No Content`.
+   */
+  async explain(): Promise<QueryExplanation | undefined> {
+    const response = await this.execute(QUERY_EXPLAIN_PATH, "explain_query_json");
+    if (response.status === 204) return undefined;
+    try {
+      return parseJson(new TextDecoder().decode(response.body)) as QueryExplanation;
     } catch (error) {
       throw HelixError.serialization(error instanceof Error ? error.message : String(error));
     }

@@ -156,6 +156,18 @@ fn diagnostics_round_trip_with_all_public_insight_variants() {
                 maximum_depth: 3,
             }),
         ],
+        accesses: vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Edge,
+            label: Some(name("REL")),
+            strategy: diagnostics::AccessStrategy::EqualityIndex,
+            bounded: false,
+            indexes: vec![diagnostics::SelectedIndex::Equality {
+                property: name("stableKey"),
+                unique: false,
+            }],
+            residual_predicates: vec!["namespace = ?".to_owned()],
+            residual_properties: diagnostics::PredicatePropertySet::new([name("namespace")]),
+        }],
     };
     let encoded = serde_json::to_string(&diagnostics).unwrap();
 
