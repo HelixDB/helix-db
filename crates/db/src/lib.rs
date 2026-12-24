@@ -1000,41 +1000,51 @@ impl std::ops::Deref for HelixWriter {
     }
 }
 
-struct VectorMemoryRefreshTask {
-    shutdown: watch::Sender<bool>,
-    initial_refresh: watch::Receiver<bool>,
-    handle: JoinHandle<()>,
-}
-
-impl VectorMemoryRefreshTask {
-    async fn stop(self) {
-        let _ = self.shutdown.send(true);
-        match self.handle.await {
-            Ok(()) => {}
-            Err(err) if err.is_cancelled() => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "vector memory refresh task failed during shutdown");
-            }
-        }
+impl search::vector::VectorCacheCatalog for HelixDB {
+    fn loaded_scopes(&self) -> Vec<DataScope> {
+        self.inner
+            .runtime_state
+            .read()
+            .expect("runtime state lock is not poisoned")
+            .loaded_scopes()
     }
-}
 
-struct VectorMemoryCache {
-    registry: Arc<search::vector::VectorCacheRegistry>,
-    simhasher_registry: Arc<search::vector::SimHasherRegistry>,
-    refresh_task: Mutex<Option<VectorMemoryRefreshTask>>,
-}
-
-impl VectorMemoryCache {
-    /// Builds all vector runtime caches from one validated, non-persisted policy.
-    fn new(settings: config::VectorMemorySettings, role: search::vector::VectorCacheRole) -> Self {
-        Self {
-            registry: Arc::new(search::vector::VectorCacheRegistry::new(role)),
-            simhasher_registry: Arc::new(search::vector::SimHasherRegistry::new(
-                search::vector::SimHasherRegistryLimits::from_config(settings.simhasher_cache()),
-            )),
-            refresh_task: Mutex::new(None),
+    /// Hydrates one scope from exact Active handles and this node's snapshots.
+    async fn hydrate_scope(
+        &self,
+        scope: DataScope,
+        registry: &search::vector::VectorCacheRegistry,
+        budget: search::vector::VectorCacheHydrationBudget,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<search::vector::VectorCacheHydrationOutcome> {
+        // The writer refreshes through the planning cache under a shared
+        // catalog permit, so a hydration pass never discards a reusable load.
+        let refreshed = match self.storage() {
+            HelixStorage::Writer(_) => {
+                let permit = self.index_catalog_scope_permit(scope).await;
+                self.refresh_runtime_catalog_under(scope, &permit).await
+            }
+            HelixStorage::Reader(_) => self.refresh_runtime_catalog(scope).await,
+        };
+        match refreshed {
+            Ok(()) => {}
+            // The reader applied newer state during the catalog read, so the
+            // scope keeps its stores until a later pass.
+            Err(HelixDbError::RequestReadViewChanged) => {
+                return Ok(search::vector::VectorCacheHydrationOutcome::Outrun);
+            }
+            Err(error) => return Err(error),
         }
+        let active = self.active_index_handles_loaded(scope);
+        index_lifecycle::vector::hydrate_active_generations(
+            self.storage().vector_cache_source(),
+            scope,
+            active,
+            registry,
+            budget,
+            shutdown,
+        )
+        .await
     }
 }
 
@@ -1078,17 +1088,6 @@ pub struct SlateCacheStateSnapshot {
 struct StartupCacheTasks {
     slate: Mutex<Option<CacheWarmTask>>,
     fts: Mutex<Option<CacheWarmTask>>,
-    /// Streams vector search rows into the object-store tier after the first
-    /// vector memory refresh; see [`HelixDB::warm_vector_object_store_parts`].
-    vector_parts: Mutex<Option<WatchedWarmTask>>,
-}
-
-/// A startup warm that `close()` can always stop: waiters watch `finished`,
-/// which closes when the task ends or is aborted, instead of taking the
-/// handle away from `close()`.
-struct WatchedWarmTask {
-    task: CacheWarmTask,
-    finished: watch::Receiver<()>,
 }
 
 impl StartupCacheTasks {
@@ -1096,7 +1095,6 @@ impl StartupCacheTasks {
         Self {
             slate: Mutex::new(None),
             fts: Mutex::new(None),
-            vector_parts: Mutex::new(None),
         }
     }
 }
@@ -1104,7 +1102,7 @@ impl StartupCacheTasks {
 struct HelixCaches {
     slate_db: Option<slate_cache::SlateDbCache>,
     fts: Option<Arc<search::text::FtsCache>>,
-    vector_memory: VectorMemoryCache,
+    vector_memory: search::vector::VectorMemoryRuntime,
     slate_last_warm: Mutex<Option<SlateWarmSummary>>,
     startup_tasks: StartupCacheTasks,
 }
@@ -2326,7 +2324,7 @@ impl HelixDB {
         index_scheduling: IndexLifecycleScheduling,
         reader_storage_compatibility: index_lifecycle::repository::ReaderStorageCompatibility,
     ) -> Self {
-        let vector_memory = VectorMemoryCache::new(
+        let vector_memory = search::vector::VectorMemoryRuntime::new(
             *config.db().cache().vector_memory(),
             storage.handle().vector_cache_source().role(),
         );
@@ -2352,8 +2350,8 @@ impl HelixDB {
         let index_worker_wake = index_lifecycle::worker::IndexWorkerWakeHandle::default();
         let vector_driver = index_lifecycle::vector::VectorIndexDriver::new(
             Arc::clone(&index_scope_gates),
-            Arc::clone(&vector_memory.registry),
-            Arc::clone(&vector_memory.simhasher_registry),
+            Arc::clone(vector_memory.registry()),
+            Arc::clone(vector_memory.simhasher_registry()),
         )
         .with_scan_tuning(lifecycle_throughput.scan())
         .with_bulk_builds(
@@ -2467,8 +2465,8 @@ impl HelixDB {
                     Arc::clone(&index_queue_store),
                     Arc::clone(&index_scope_gates),
                     index_lifecycle::queue::publication::VectorPublicationResources {
-                        cache_registry: Arc::clone(&vector_memory.registry),
-                        simhasher_registry: Arc::clone(&vector_memory.simhasher_registry),
+                        cache_registry: Arc::clone(vector_memory.registry()),
+                        simhasher_registry: Arc::clone(vector_memory.simhasher_registry()),
                         batch_reads: batch_reads::BatchReads::for_block_cache(
                             slate_db_cache.as_ref(),
                         ),
@@ -2770,28 +2768,7 @@ impl HelixDB {
         if let Some(task) = self.inner.caches.startup_tasks.fts.lock().await.take() {
             task.stop().await;
         }
-        if let Some(warm) = self
-            .inner
-            .caches
-            .startup_tasks
-            .vector_parts
-            .lock()
-            .await
-            .take()
-        {
-            warm.task.stop().await;
-        }
-        if let Some(task) = self
-            .inner
-            .caches
-            .vector_memory
-            .refresh_task
-            .lock()
-            .await
-            .take()
-        {
-            task.stop().await;
-        }
+        self.inner.caches.vector_memory.stop().await;
         // Only the joined worker stepped the builds.
         self.inner.vector_driver.release_held_work().await;
     }
@@ -4294,7 +4271,11 @@ impl HelixDB {
     /// refreshed, and a retry refreshes the rest.
     pub async fn refresh_vector_memory_cache(&self) -> Result<()> {
         match self
-            .refresh_loaded_vector_memory_caches(
+            .inner
+            .caches
+            .vector_memory
+            .refresh(
+                self,
                 self.inner.config.db().cache().vector_memory().budget(),
                 None,
             )
@@ -4371,7 +4352,7 @@ impl HelixDB {
             fts_disk,
             vector_memory: CacheTierSnapshot::ready(
                 CacheUsageSemantics::EstimatedResident,
-                self.inner.caches.vector_memory.registry.estimated_bytes(),
+                self.inner.caches.vector_memory.registry().estimated_bytes(),
                 self.inner
                     .config
                     .db()
@@ -4433,37 +4414,11 @@ impl HelixDB {
         if let Some(task) = self.inner.caches.startup_tasks.fts.lock().await.take() {
             task.wait().await;
         }
-        let initial_vector_refresh = self
-            .inner
+        self.inner
             .caches
             .vector_memory
-            .refresh_task
-            .lock()
-            .await
-            .as_ref()
-            .map(|task| task.initial_refresh.clone());
-        let Some(mut initial_vector_refresh) = initial_vector_refresh else {
-            return;
-        };
-        while !*initial_vector_refresh.borrow() {
-            if initial_vector_refresh.changed().await.is_err() {
-                break;
-            }
-        }
-        let vector_parts = self
-            .inner
-            .caches
-            .startup_tasks
-            .vector_parts
-            .lock()
-            .await
-            .as_ref()
-            .map(|warm| warm.finished.clone());
-        let Some(mut finished) = vector_parts else {
-            return;
-        };
-        // Nothing is ever sent: the channel closes when the warm ends.
-        while finished.changed().await.is_ok() {}
+            .wait_for_startup_warm()
+            .await;
     }
 
     /// Best-effort warm of currently loaded Active V2 text splits from one snapshot.
@@ -4571,96 +4526,6 @@ impl HelixDB {
         summary
     }
 
-    /// Refreshes every loaded runtime scope from a fresh Active inventory.
-    ///
-    /// A bounded global budget is divided deterministically across scopes before
-    /// per-index admission. The inventory is reread on every pass, so tenant
-    /// scopes loaded after task startup participate without restarting the
-    /// worker. A reader that advances during one scope's catalog read skips
-    /// only that scope, and the pass reports it as outrun.
-    async fn refresh_loaded_vector_memory_caches(
-        &self,
-        budget: config::VectorMemoryBudget,
-        mut shutdown: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<search::vector::VectorCacheHydrationOutcome> {
-        let scopes = self
-            .inner
-            .runtime_state
-            .read()
-            .expect("runtime state lock is not poisoned")
-            .loaded_scopes();
-        let scope_count = u64::try_from(scopes.len()).map_err(|_| {
-            HelixDbError::InvariantViolation(
-                "vector memory loaded scope count exceeds u64".to_string(),
-            )
-        })?;
-        let mut outcome = search::vector::VectorCacheHydrationOutcome::Settled;
-        for (ordinal, scope) in scopes.into_iter().enumerate() {
-            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
-                break;
-            }
-            let scope_budget = match budget.bytes() {
-                Some(bytes) => {
-                    let ordinal = u64::try_from(ordinal).map_err(|_| {
-                        HelixDbError::InvariantViolation(
-                            "vector memory scope ordinal exceeds u64".to_string(),
-                        )
-                    })?;
-                    let equal = bytes / scope_count;
-                    let remainder = bytes % scope_count;
-                    Some(equal + u64::from(ordinal < remainder))
-                }
-                None => None,
-            };
-            outcome = outcome.max(
-                self.refresh_one_vector_memory_scope(
-                    scope,
-                    search::vector::VectorCacheHydrationBudget::from_optional_bytes(scope_budget),
-                    shutdown.as_deref_mut(),
-                )
-                .await?,
-            );
-        }
-        Ok(outcome)
-    }
-
-    /// Hydrates one scope from exact Active handles and this node's snapshots.
-    async fn refresh_one_vector_memory_scope(
-        &self,
-        scope: DataScope,
-        budget: search::vector::VectorCacheHydrationBudget,
-        shutdown: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<search::vector::VectorCacheHydrationOutcome> {
-        // The writer refreshes through the planning cache under a shared
-        // catalog permit, so a hydration pass never discards a reusable load.
-        let refreshed = match self.storage() {
-            HelixStorage::Writer(_) => {
-                let permit = self.index_catalog_scope_permit(scope).await;
-                self.refresh_runtime_catalog_under(scope, &permit).await
-            }
-            HelixStorage::Reader(_) => self.refresh_runtime_catalog(scope).await,
-        };
-        match refreshed {
-            Ok(()) => {}
-            // The reader applied newer state during the catalog read, so the
-            // scope keeps its stores until a later pass.
-            Err(HelixDbError::RequestReadViewChanged) => {
-                return Ok(search::vector::VectorCacheHydrationOutcome::Outrun);
-            }
-            Err(error) => return Err(error),
-        }
-        let active = self.active_index_handles_loaded(scope);
-        index_lifecycle::vector::hydrate_active_generations(
-            self.storage().vector_cache_source(),
-            scope,
-            active,
-            &self.inner.caches.vector_memory.registry,
-            budget,
-            shutdown,
-        )
-        .await
-    }
-
     async fn run_configured_vector_memory_warm(
         &self,
         settings: config::VectorMemorySettings,
@@ -4684,87 +4549,27 @@ impl HelixDB {
 
         let runtime = Arc::downgrade(&self.inner);
         let budget = settings.budget();
-        let interval = Duration::from_secs(settings.poll_interval_secs());
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let (initial_refresh_tx, initial_refresh) = watch::channel(false);
-        let pass_shutdown = shutdown_rx.clone();
         // A pass holds the database only while it runs, so a waiting loop
         // never keeps a closed database alive.
-        let refresh = move || {
+        let pass = move |mut shutdown: watch::Receiver<bool>| {
             let runtime = runtime.clone();
-            let mut shutdown = pass_shutdown.clone();
             async move {
                 let database = HelixDB {
                     inner: runtime.upgrade()?,
                 };
                 Some(
-                    match database
-                        .refresh_loaded_vector_memory_caches(budget, Some(&mut shutdown))
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            tracing::warn!(%error, "failed to refresh vector memory stores");
-                            search::vector::VectorCacheHydrationOutcome::Settled
-                        }
-                    },
+                    database
+                        .inner
+                        .caches
+                        .vector_memory
+                        .refresh(&database, budget, Some(&mut shutdown))
+                        .await,
                 )
             }
         };
-        let handle = match self.storage().vector_cache_source() {
-            // Reader snapshots advance only when the poller applies new WAL or
-            // manifest state, and exact-sequence stores attach only at that
-            // state, so readers refresh after each advance, paced by how long
-            // their passes run.
-            search::vector::VectorCacheSnapshotSource::Reader(reader) => {
-                tokio::spawn(search::vector::run_reader_refreshes(
-                    reader.subscribe(),
-                    |status: &slatedb::DbStatus| status.durable_seq,
-                    interval,
-                    shutdown_rx,
-                    initial_refresh_tx,
-                    refresh,
-                ))
-            }
-            // Commit-fenced writer stores stay attached across sequences, so
-            // the writer refreshes on its interval.
-            search::vector::VectorCacheSnapshotSource::Writer(_) => {
-                let mut shutdown_rx = shutdown_rx;
-                tokio::spawn(async move {
-                    loop {
-                        // Checked on its own so the flag's guard is released
-                        // before the pass awaits.
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        if refresh().await.is_none() {
-                            break;
-                        }
-                        initial_refresh_tx
-                            .send_if_modified(|refreshed| !std::mem::replace(refreshed, true));
-                        tokio::select! {
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            () = tokio::time::sleep(interval) => {}
-                        }
-                    }
-                })
-            }
-        };
-        let mut first_refresh = initial_refresh.clone();
-        *self.inner.caches.vector_memory.refresh_task.lock().await =
-            Some(VectorMemoryRefreshTask {
-                shutdown,
-                initial_refresh,
-                handle,
-            });
-
         // Only when configured, which the server does in front of S3 unless
         // told not to warm: a local store serves cold reads itself.
-        let Some(tier) = self
+        let part_warm = self
             .inner
             .config
             .db()
@@ -4772,44 +4577,40 @@ impl HelixDB {
             .object_store_cache()
             .filter(|tier| matches!(tier.vector_part_warm(), config::VectorPartWarm::Background))
             .cloned()
-        else {
-            return Ok(());
-        };
-        // Half the tier, so the warm never evicts everything else.
-        let budget = tier.max_cache_size_bytes().map_or(u64::MAX, |bytes| {
-            u64::try_from(bytes / 2).unwrap_or(u64::MAX)
-        });
-        let runtime = Arc::downgrade(&self.inner);
-        let (finished_tx, finished) = watch::channel(());
-        let handle = tokio::spawn(async move {
-            // Dropped when the task ends or is aborted, closing `finished`.
-            let _finished = finished_tx;
-            // After the first refresh, so the resident rows load first.
-            while !*first_refresh.borrow() {
-                if first_refresh.changed().await.is_err() {
-                    return;
+            .map(|tier| {
+                // Half the tier, so the warm never evicts everything else.
+                let budget = tier.max_cache_size_bytes().map_or(u64::MAX, |bytes| {
+                    u64::try_from(bytes / 2).unwrap_or(u64::MAX)
+                });
+                let runtime = Arc::downgrade(&self.inner);
+                async move {
+                    let Some(inner) = runtime.upgrade() else {
+                        return;
+                    };
+                    let started = Instant::now();
+                    let (failed_scopes, summary) = (HelixDB { inner })
+                        .warm_vector_object_store_parts(tier.part_size_bytes(), budget)
+                        .await;
+                    tracing::info!(
+                        warmed_targets = summary.warmed_targets,
+                        failed_targets = summary.failed_targets,
+                        failed_scopes,
+                        charged = ?summary.read,
+                        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "vector search rows warmed into the object-store cache"
+                    );
                 }
-            }
-            let Some(inner) = runtime.upgrade() else {
-                return;
-            };
-            let started = Instant::now();
-            let (failed_scopes, summary) = (HelixDB { inner })
-                .warm_vector_object_store_parts(tier.part_size_bytes(), budget)
-                .await;
-            tracing::info!(
-                warmed_targets = summary.warmed_targets,
-                failed_targets = summary.failed_targets,
-                failed_scopes,
-                charged = ?summary.read,
-                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "vector search rows warmed into the object-store cache"
-            );
-        });
-        *self.inner.caches.startup_tasks.vector_parts.lock().await = Some(WatchedWarmTask {
-            task: CacheWarmTask { handle },
-            finished,
-        });
+            });
+        self.inner
+            .caches
+            .vector_memory
+            .start(
+                self.storage().vector_cache_source(),
+                Duration::from_secs(settings.poll_interval_secs()),
+                pass,
+                part_warm,
+            )
+            .await;
         Ok(())
     }
 
@@ -5440,12 +5241,12 @@ impl HelixDB {
     /// Hydration, managed reads, mutation publication, and cleanup share this
     /// owner so exact-generation retirement cannot race a detached cache map.
     pub(crate) fn vector_cache_registry(&self) -> &search::vector::VectorCacheRegistry {
-        &self.inner.caches.vector_memory.registry
+        self.inner.caches.vector_memory.registry()
     }
 
     /// Returns the runtime-owned bounded SimHasher projection registry.
     pub(crate) fn simhasher_registry(&self) -> &Arc<search::vector::SimHasherRegistry> {
-        &self.inner.caches.vector_memory.simhasher_registry
+        self.inner.caches.vector_memory.simhasher_registry()
     }
 
     /// Returns how this node's reads resolve batches of point reads: runs of
@@ -5814,15 +5615,10 @@ mod tests {
                 },
             ))
         };
-        let warm_started = |db: &HelixDB| {
-            db.inner
-                .caches
-                .startup_tasks
-                .vector_parts
-                .try_lock()
-                .expect("no one holds the warm slot")
-                .is_some()
-        };
+        async fn warm_started(db: &HelixDB) -> bool {
+            db.inner.caches.vector_memory.started_tasks().await
+                == search::vector::StartedTasks::RefreshAndPartWarm
+        }
         let root = tempfile::tempdir().expect("temporary cache root");
         for (config, started) in [
             (DbConfig::new(), false),
@@ -5858,15 +5654,15 @@ mod tests {
             )
             .await
             .expect("writer opens");
-            assert_eq!(warm_started(&db), started);
+            assert_eq!(warm_started(&db).await, started);
             db.wait_for_startup_cache_warm().await;
             assert_eq!(
-                warm_started(&db),
+                warm_started(&db).await,
                 started,
                 "waiting leaves the warm to close()"
             );
             db.close().await.expect("writer closes");
-            assert!(!warm_started(&db), "close() stops the warm");
+            assert!(!warm_started(&db).await, "close() stops the warm");
         }
 
         // close() stops a warm that has not finished, without waiting for it.
@@ -7420,17 +7216,6 @@ mod tests {
         reader.close().await.expect("reader closes");
         writer.close().await.expect("writer closes");
     }
-    #[test]
-    fn vector_runtime_owns_configured_simhasher_limits() {
-        let settings = config::VectorMemorySettings::default().with_simhasher_cache(
-            config::SimHasherCacheSettings::try_new(3 * 64 * core::mem::size_of::<f32>(), 2)
-                .unwrap(),
-        );
-        let cache = VectorMemoryCache::new(settings, search::vector::VectorCacheRole::Reader);
-        assert!(cache.simhasher_registry.validate_dimension(3).is_ok());
-        assert!(cache.simhasher_registry.validate_dimension(4).is_err());
-    }
-
     #[tokio::test]
     async fn public_vector_refresh_hydrates_the_canonical_active_generation() {
         use bytes::Bytes;
@@ -7446,16 +7231,12 @@ mod tests {
         })
         .await
         .expect("writer opens");
-        let refresh_task = db
-            .inner
-            .caches
-            .vector_memory
-            .refresh_task
-            .lock()
-            .await
-            .take()
-            .expect("writer owns the refresh task");
-        refresh_task.stop().await;
+        assert_eq!(
+            db.inner.caches.vector_memory.started_tasks().await,
+            search::vector::StartedTasks::Refresh,
+            "writer owns the refresh task"
+        );
+        db.inner.caches.vector_memory.stop().await;
 
         let scope = DataScope::LegacyUnscoped;
         let definition = ValidatedDynamicIndexDefinition::try_from(
@@ -7527,6 +7308,127 @@ mod tests {
         assert_eq!(
             guard.store().get_upper_vector(7).as_deref(),
             Some(b"canonical".as_slice())
+        );
+        drop(guard);
+        db.close().await.unwrap();
+    }
+
+    /// The writer refreshes its vector memory stores on its poll interval:
+    /// a generation activated after open is hydrated without a manual
+    /// refresh, and `close()` stops the loop.
+    #[tokio::test]
+    async fn writer_refreshes_vector_memory_on_its_interval() {
+        use bytes::Bytes;
+        use slatedb::IsolationLevel;
+
+        use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorUpperVectorKey};
+        use crate::encoding::v2::keys::ScopedKey;
+        use crate::encoding::v2::keys::{DataKey, DataKeyKind};
+        use crate::encoding::v2::values::encode_index_record;
+
+        let config = DbConfig::new();
+        let config = config.clone().with_cache(
+            config.cache().clone().with_vector_memory(
+                config::VectorMemorySettings::try_new(
+                    config::VectorMemoryBudget::bounded(64 * 1024 * 1024).unwrap(),
+                    1,
+                )
+                .unwrap(),
+            ),
+        );
+        let db = HelixDB::open_with_object_store_and_config(
+            "writer-vector-refresh-interval",
+            Arc::new(InMemory::new()),
+            config,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+
+        let scope = DataScope::LegacyUnscoped;
+        let definition = ValidatedDynamicIndexDefinition::try_from(
+            config::VectorIndexDefinition::new_node(
+                "Document",
+                "embedding",
+                3,
+                search::vector::VectorDistanceMetric::Euclidean,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ValidatedDynamicIndexDefinition::Vector(vector) = &definition else {
+            unreachable!("the fixture constructs a vector definition")
+        };
+        let descriptor = index_lifecycle::VectorGenerationDescriptor::for_definition(vector);
+        let physical_index_id = index_lifecycle::VectorPhysicalIndexId::new(708).unwrap();
+        let record = index_lifecycle::IndexRecordV2::building(
+            index_lifecycle::IndexId::new(71).unwrap(),
+            definition,
+            index_lifecycle::IndexRevision::initial(),
+            index_lifecycle::PhysicalGeneration::Vector {
+                generation: index_lifecycle::IndexGenerationId::initial(),
+                layout: index_lifecycle::VectorPhysicalLayout::Unpartitioned { physical_index_id },
+                descriptor,
+            },
+            index_lifecycle::IndexOperationId::new_v4(),
+        )
+        .unwrap()
+        .transition(index_lifecycle::IndexStateTransition::Activate)
+        .unwrap();
+        let active = index_lifecycle::ActiveIndexHandle::try_from_record(scope, &record).unwrap();
+        let generation = search::vector::ValidatedVectorGenerationHandle::try_from_active_current(
+            &active,
+            physical_index_id,
+        )
+        .unwrap();
+        let HelixStorage::Writer(writer) = db.storage() else {
+            unreachable!("the fixture opens writer storage")
+        };
+        let transaction = writer.db().begin(IsolationLevel::Snapshot).unwrap();
+        transaction
+            .put(
+                crate::encoding::v2::keys::ManagedIndexKey::Data {
+                    scope,
+                    kind: ScopedKey::index_record(record.identity().clone()),
+                }
+                .to_bytes(),
+                encode_index_record(&record),
+            )
+            .unwrap();
+        transaction
+            .put(
+                DataKey::Data {
+                    scope,
+                    kind: DataKeyKind::Vector(VectorKey::UpperVector(VectorUpperVectorKey::new(
+                        physical_index_id.get(),
+                        7,
+                    ))),
+                }
+                .to_bytes(),
+                Bytes::from_static(b"interval"),
+            )
+            .unwrap();
+        // Published like a real activation, under the scope's exclusive
+        // lifecycle permit, so the refresh's catalog load observes it.
+        let publication = db.inner.index_scope_gates.lifecycle_permit(scope).await;
+        transaction.commit().await.unwrap();
+        drop(publication);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let guard = loop {
+            let Ok(guard) = db.vector_cache_registry().resident_guard_for(&generation) else {
+                assert!(
+                    Instant::now() < deadline,
+                    "the writer's refresh loop never hydrated the generation"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            break guard;
+        };
+        assert_eq!(
+            guard.store().get_upper_vector(7).as_deref(),
+            Some(b"interval".as_slice())
         );
         drop(guard);
         db.close().await.unwrap();

@@ -12,6 +12,7 @@ mod pending;
 mod storage;
 pub(in crate::execution::interpreter) mod substring;
 mod tenant;
+mod vector;
 
 use super::super::*;
 

@@ -214,7 +214,7 @@ pub(super) fn publisher_with_presearch(
         Arc::clone(&db.inner.index_queue_store),
         Arc::clone(&db.inner.index_scope_gates),
         super::publication::VectorPublicationResources {
-            cache_registry: Arc::clone(&db.inner.caches.vector_memory.registry),
+            cache_registry: Arc::clone(db.inner.caches.vector_memory.registry()),
             simhasher_registry: Arc::clone(db.simhasher_registry()),
             batch_reads: db.batch_reads(),
             planning_cache: Arc::clone(
