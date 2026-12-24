@@ -276,8 +276,9 @@ impl<'ctx, 'db> RowValueResolver<'ctx, 'db> {
     /// Prefetch what reading any of `properties` from each row always loads:
     /// the row element's record and its edge endpoints, each with one
     /// multi-get, followed by the endpoint nodes needed by property paths.
-    /// Records the per-row lookup would skip are never read. Under a row-memory
-    /// budget, endpoint node records remain lazy to keep single-record admission.
+    /// Records the per-row lookup would skip are never read. Under a metered
+    /// row-memory budget, endpoint node records remain lazy to keep
+    /// single-record admission.
     pub(in crate::execution::interpreter::stream) async fn prefetch_rows(
         &mut self,
         rows: &[ExecutionRow],
@@ -299,7 +300,14 @@ impl<'ctx, 'db> RowValueResolver<'ctx, 'db> {
                         path,
                     } => {
                         edges.push(edge_id);
-                        if path.is_some() && self.context.row_memory.is_none() {
+                        if path.is_some()
+                            && self
+                                .context
+                                .row_memory
+                                .as_ref()
+                                .filter(|budget| budget.is_metered())
+                                .is_none()
+                        {
                             endpoints.push((edge_id, endpoint));
                         }
                     }
@@ -563,7 +571,7 @@ impl CachedPropertyBlob {
 
 /// Validates a stored record, borrowing aligned copies from `buffers`.
 ///
-/// Under a row-memory budget the record is copied, so its charged read is
+/// Under a metered row-memory budget the record is copied, so its charged read is
 /// released right after validation, where the full decoder released it, and
 /// cached rows never hold budget the decoded rows did not. Otherwise an
 /// aligned record is read in place.
@@ -577,7 +585,11 @@ fn decode_blob(
     };
     #[cfg(test)]
     context.record_property_decode();
-    let row = match context.row_memory {
+    let row = match context
+        .row_memory
+        .as_ref()
+        .filter(|budget| budget.is_metered())
+    {
         Some(_) => view::Row::copy(&value, buffers)?,
         None => view::Row::new(value, buffers)?,
     };

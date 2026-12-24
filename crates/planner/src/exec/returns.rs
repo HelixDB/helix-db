@@ -50,6 +50,7 @@ pub(crate) fn return_shape_from_ast(root: &AstNode) -> ReturnShape {
         | AstNode::Exists { .. }
         | AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
+        | AstNode::GetIndexBuild { .. }
         | AstNode::GetIndexOperation { .. }
         | AstNode::RetryIndexOperation { .. }
         | AstNode::AbortIndexOperation { .. } => ReturnShape::Scalar,

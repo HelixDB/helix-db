@@ -293,21 +293,42 @@ async fn exact_storage_obeys_encoded_primitives() {
         1
     );
     assert_eq!(
-        count_active_range_generation_with_membership(&db, &range, None, None, &[])
-            .await
-            .unwrap(),
+        count_active_range_generation_with_membership(
+            &db,
+            &range,
+            None,
+            None,
+            &[],
+            &UnobservedRangeScan
+        )
+        .await
+        .unwrap(),
         2
     );
     assert_eq!(
-        count_active_range_generation_with_membership(&db, &range, None, Some(1), &[])
-            .await
-            .unwrap(),
+        count_active_range_generation_with_membership(
+            &db,
+            &range,
+            None,
+            Some(1),
+            &[],
+            &UnobservedRangeScan
+        )
+        .await
+        .unwrap(),
         1
     );
     assert_eq!(
-        count_active_range_generation_with_membership(&db, &range, None, Some(0), &[])
-            .await
-            .unwrap(),
+        count_active_range_generation_with_membership(
+            &db,
+            &range,
+            None,
+            Some(0),
+            &[],
+            &UnobservedRangeScan
+        )
+        .await
+        .unwrap(),
         0
     );
     db.close().await.expect("exact serving database closes");

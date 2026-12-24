@@ -3,7 +3,8 @@
 //! [`StepPause::arm`] holds the first step on one database whose claimed
 //! progress matches, after it stages and before it commits, until the pause
 //! is released or dropped. It counts every staging of a matching step, so a
-//! step whose commit failed and ran again stages twice.
+//! step whose commit failed and ran again stages twice. An abort or a retry
+//! request counts as a step with the progress it stages.
 //! [`StepPause::arm_in_process`] does the same for a database that is not
 //! open yet, whose first steps run before its opener returns.
 
