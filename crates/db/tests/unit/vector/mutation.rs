@@ -770,7 +770,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut insert_reached_success = false;
     for successful_writes in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_write_after(successful_writes);
         let result =
             test_support::upsert(&index, &measured, 777, &[0.5, 0.25, 0.25], Some(2)).await;
@@ -785,7 +788,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut insert_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_read_after(successful_reads);
         let result = test_support::upsert(&index, &measured, 778, &[0.5, 0.2, 0.3], Some(2)).await;
         txn.rollback();
@@ -802,7 +808,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut descent_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_read_after(successful_reads);
         let result = test_support::upsert(&index, &measured, 779, &[0.5, 0.3, 0.2], Some(0)).await;
         txn.rollback();
@@ -816,7 +825,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut delete_reached_success = false;
     for successful_writes in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_write_after(successful_writes);
         let result = test_support::delete(&index, &measured, 3).await;
         txn.rollback();
@@ -830,7 +842,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut delete_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_read_after(successful_reads);
         let result = test_support::delete(&index, &measured, 3).await;
         txn.rollback();
@@ -846,7 +861,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut cached_item_delete_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         let mut metadata = index.get_metadata(&measured).await.unwrap().unwrap();
         let item = index.get_item(&measured, 3).await.unwrap().unwrap();
         let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
@@ -1417,7 +1435,10 @@ async fn run_build_session_flush_recovery_contract<D: Distance>() {
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&transaction);
+    let measured = MeasuredVectorTransaction::with_seam(
+        &transaction,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     measured.fail_next_write();
     assert!(session.flush_all(&measured).is_err());
     assert!(session

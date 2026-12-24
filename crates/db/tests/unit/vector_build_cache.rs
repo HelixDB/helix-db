@@ -177,6 +177,7 @@ async fn only_scan_steps_offer_a_session_and_the_budget_bounds_them() {
                 0,
                 0,
                 crate::index_lifecycle::worker::IndexWorkerWakeHandle::default(),
+                cache.seam().clone(),
             ),
         )
         .await,
@@ -207,6 +208,7 @@ async fn only_scan_steps_offer_a_session_and_the_budget_bounds_them() {
             0,
             0,
             crate::index_lifecycle::worker::IndexWorkerWakeHandle::default(),
+            cache.seam().clone(),
         ),
     )
     .await

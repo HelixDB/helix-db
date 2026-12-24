@@ -101,6 +101,8 @@ fn bulk_driver_waking(
         worker,
     );
     driver.bulk.unlink.step_time = std::time::Duration::MAX;
+    // Armed before any step, so the passes' runs and parked steps count.
+    driver.seam.arm();
     driver
 }
 
@@ -114,16 +116,15 @@ fn host_memory(
     worker: IndexWorkerWakeHandle,
 ) -> (Arc<BuildMemory>, Arc<AtomicU64>) {
     let resident = Arc::new(AtomicU64::new(0));
+    let seam = VectorDriverSeam::default();
+    seam.fix_host_memory(ceiling, Arc::clone(&resident));
     let memory = Arc::new(BuildMemory {
         policy,
         configured_bytes,
         write_buffer_bytes: WRITE_BUFFER,
-        host: HostMemory::Fixed {
-            ceiling,
-            resident: Arc::clone(&resident),
-        },
+        host: HostMemory(seam.clone()),
         ledger: parking_lot::Mutex::new(Ledger::default()),
-        parking: Arc::new(Parking::new(worker)),
+        parking: Arc::new(Parking::new(worker, seam)),
     });
     (memory, resident)
 }
@@ -480,9 +481,9 @@ async fn step(
     limits: SearchIndexBatchLimits,
 ) -> CommittedOperationStep {
     for _ in 0..1_000 {
-        let parked = driver.bulk.parked_steps.load(Ordering::Relaxed);
+        let parked = driver.seam.arm().parked_bulk_steps();
         let outcome = drive_one(db, driver, operation_id, claim_sequence, limits).await;
-        if driver.bulk.parked_steps.load(Ordering::Relaxed) == parked {
+        if driver.seam.parked_bulk_steps() == parked {
             return outcome;
         }
         assert_eq!(outcome, CommittedOperationStep::Progressed);
@@ -618,7 +619,7 @@ async fn retry_conflicted_step(
     limits: SearchIndexBatchLimits,
 ) -> CommittedOperationStep {
     unparked(db, driver, operation_id).await;
-    let parked = driver.bulk.parked_steps.load(Ordering::Relaxed);
+    let parked = driver.seam.arm().parked_bulk_steps();
     let writer_epoch = WriterEpoch::from_bytes([0x6B; 16]).expect("writer epoch is non-nil");
     let OperationPointerObservation::Delayed { delay_millis } =
         observe_operation_pointer(db, operation_id, writer_epoch, NOW_MILLIS)
@@ -650,7 +651,7 @@ async fn retry_conflicted_step(
     let outcome = execute_claimed_step(db, &claimed, driver, limits, retry_at)
         .await
         .expect("the repeated step commits");
-    if driver.bulk.parked_steps.load(Ordering::Relaxed) == parked {
+    if driver.seam.parked_bulk_steps() == parked {
         return outcome;
     }
     assert_eq!(outcome, CommittedOperationStep::Progressed);
@@ -2983,7 +2984,7 @@ async fn the_read_that_sizes_a_build_reads_one_run_of_bytes_at_most() {
             "{name}"
         );
         assert_eq!(
-            driver.bulk.faults.runs.load(Ordering::Relaxed),
+            driver.seam.bulk_faults().runs.load(Ordering::Relaxed),
             1,
             "{name}: the probe read one run"
         );
@@ -3095,7 +3096,8 @@ async fn a_build_waits_its_turn_without_moving_the_scan() {
 /// no more of it until its park limit.
 #[test]
 fn a_released_turn_is_free_when_its_waiters_are_woken() {
-    let parking = Arc::new(Parking::new(IndexWorkerWakeHandle::default()));
+    let seam = VectorDriverSeam::default();
+    let parking = Arc::new(Parking::new(IndexWorkerWakeHandle::default(), seam.clone()));
     let preparing = Arc::new(tokio::sync::Semaphore::new(1));
     let turn = Turn {
         _permit: Arc::clone(&preparing)
@@ -3107,10 +3109,10 @@ fn a_released_turn_is_free_when_its_waiters_are_woken() {
     parking.park(waiting);
     // What a woken build finds of the turn at the moment it is woken.
     let free_at_wake = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
-    *parking.woken.lock() = Some(Box::new({
+    seam.on_bulk_wake({
         let (preparing, free_at_wake) = (Arc::clone(&preparing), Arc::clone(&free_at_wake));
         move || free_at_wake.store(preparing.available_permits(), Ordering::Relaxed)
-    }));
+    });
     drop(turn);
     assert_eq!(free_at_wake.load(Ordering::Relaxed), 1);
     assert_eq!(parking.until(waiting), None);
@@ -4530,14 +4532,22 @@ async fn a_failed_bulk_attempt_is_discarded_and_built_serially() {
         let driver = bulk_driver(1, BUDGET, 16);
         let mut claim_sequence = 1;
         match failing {
-            Failing::Probe => driver.bulk.faults.read_blocked.store(1, Ordering::Relaxed),
+            Failing::Probe => driver
+                .seam
+                .bulk_faults()
+                .read_blocked
+                .store(1, Ordering::Relaxed),
             Failing::Upload => {
                 start_attempt(&db, &driver, build_id, &mut claim_sequence).await;
-                driver.bulk.faults.flush.store(1, Ordering::Relaxed);
+                driver.seam.bulk_faults().flush.store(1, Ordering::Relaxed);
             }
             Failing::Read => {
                 start_attempt(&db, &driver, build_id, &mut claim_sequence).await;
-                driver.bulk.faults.read_blocked.store(1, Ordering::Relaxed);
+                driver
+                    .seam
+                    .bulk_faults()
+                    .read_blocked
+                    .store(1, Ordering::Relaxed);
             }
             Failing::Passes => {
                 prepare_with(
@@ -4583,13 +4593,21 @@ async fn a_failed_bulk_attempt_is_discarded_and_built_serially() {
                 )
                 .await;
                 assert_eq!(applied_rows(&db, index_id, generation).await, 32, "{name}");
-                driver.bulk.faults.write_panics.store(1, Ordering::Relaxed);
+                driver
+                    .seam
+                    .bulk_faults()
+                    .write_panics
+                    .store(1, Ordering::Relaxed);
             }
         }
         let (failed, _) = drive(&db, &driver, build_id, &mut claim_sequence, limits).await;
         assert_eq!(failed, CommittedOperationStep::TransientFailure, "{name}");
         assert_eq!(
-            driver.bulk.faults.read_blocked.load(Ordering::Relaxed),
+            driver
+                .seam
+                .bulk_faults()
+                .read_blocked
+                .load(Ordering::Relaxed),
             0,
             "{name}"
         );
@@ -4684,7 +4702,11 @@ async fn a_step_that_fails_while_it_deletes_goes_on_deleting() {
                 writing.position = SOURCE as u32 - 1;
             }
         }
-        driver.bulk.faults.discard.store(1, Ordering::Relaxed);
+        driver
+            .seam
+            .bulk_faults()
+            .discard
+            .store(1, Ordering::Relaxed);
         // Step by step to the end: no step starts another attempt. A step
         // that failed is offered again once its delay has passed.
         let (mut delayed, mut failures) = (false, 0);
@@ -4706,7 +4728,7 @@ async fn a_step_that_fails_while_it_deletes_goes_on_deleting() {
             }
         };
         assert_eq!(
-            driver.bulk.faults.discard.load(Ordering::Relaxed),
+            driver.seam.bulk_faults().discard.load(Ordering::Relaxed),
             0,
             "{name}"
         );
@@ -4956,8 +4978,8 @@ async fn the_read_that_sizes_a_build_is_not_read_again_in_place() {
     let mut claim_sequence = 1;
     // As many failures as one run of pass 1 would read through.
     driver
-        .bulk
-        .faults
+        .seam
+        .bulk_faults()
         .read
         .store(READ_RUN_RETRIES as usize, Ordering::Relaxed);
     for left in (0..READ_RUN_RETRIES as usize).rev() {
@@ -4972,7 +4994,7 @@ async fn the_read_that_sizes_a_build_is_not_read_again_in_place() {
             }
         };
         assert_eq!(failed, CommittedOperationStep::TransientFailure);
-        assert_eq!(driver.bulk.faults.read.load(Ordering::Relaxed), left);
+        assert_eq!(driver.seam.bulk_faults().read.load(Ordering::Relaxed), left);
         assert_eq!(attempts(&db, build_id).await, None);
     }
     assert_eq!(
@@ -5016,7 +5038,11 @@ async fn a_blocking_row_that_cannot_be_read_for_now_still_blocks() {
         let (build_id, _, _) = create_build(&db, SCOPE, &definition, 59).await;
         let driver = bulk_driver(2, BUDGET, 16);
         let mut claim_sequence = 1;
-        driver.bulk.faults.row_read.store(faults, Ordering::Relaxed);
+        driver
+            .seam
+            .bulk_faults()
+            .row_read
+            .store(faults, Ordering::Relaxed);
         let ended = drive(&db, &driver, build_id, &mut claim_sequence, limits)
             .await
             .0;
@@ -5033,7 +5059,7 @@ async fn a_blocking_row_that_cannot_be_read_for_now_still_blocks() {
         };
         assert_eq!(blocked, CommittedOperationStep::Blocked, "{name}");
         assert_eq!(
-            driver.bulk.faults.row_read.load(Ordering::Relaxed),
+            driver.seam.bulk_faults().row_read.load(Ordering::Relaxed),
             0,
             "{name}"
         );
@@ -5069,7 +5095,11 @@ async fn a_retried_upload_of_the_count_keeps_the_attempt() {
     start_attempt(&db, &driver, build_id, &mut claim_sequence).await;
     let held = driver.bulk.memory.reserved();
     assert!(held > 0);
-    driver.bulk.faults.flush_retried.store(1, Ordering::Relaxed);
+    driver
+        .seam
+        .bulk_faults()
+        .flush_retried
+        .store(1, Ordering::Relaxed);
     let (failed, _) = drive(&db, &driver, build_id, &mut claim_sequence, limits).await;
     assert_eq!(failed, CommittedOperationStep::TransientFailure);
     {
@@ -5127,7 +5157,7 @@ async fn rows_changed_between_two_read_runs_are_stored_only_as_read() {
     start_attempt(&db, &driver, build_id, &mut claim_sequence).await;
     // One run is let through: the ids below `2 * RUN`.
     let gate = Arc::new(tokio::sync::Semaphore::new(1));
-    *driver.bulk.faults.read_gate.lock() = Some(Arc::clone(&gate));
+    *driver.seam.bulk_faults().read_gate.lock() = Some(Arc::clone(&gate));
     assert_eq!(
         drive_one(&db, &driver, build_id, &mut claim_sequence, limits).await,
         CommittedOperationStep::Progressed
@@ -5205,9 +5235,17 @@ async fn a_failed_read_run_is_read_again_before_it_costs_an_attempt() {
         driver.bulk.read_run.retry_delay = std::time::Duration::from_millis(1);
         let mut claim_sequence = 1;
         start_attempt(&db, &driver, build_id, &mut claim_sequence).await;
-        driver.bulk.faults.read.store(faults, Ordering::Relaxed);
+        driver
+            .seam
+            .bulk_faults()
+            .read
+            .store(faults, Ordering::Relaxed);
         let (ended, _) = drive(&db, &driver, build_id, &mut claim_sequence, limits).await;
-        assert_eq!(driver.bulk.faults.read.load(Ordering::Relaxed), 0, "{name}");
+        assert_eq!(
+            driver.seam.bulk_faults().read.load(Ordering::Relaxed),
+            0,
+            "{name}"
+        );
         match attempts_started {
             1 => assert_eq!(ended, CommittedOperationStep::Completed, "{name}"),
             _ => {
@@ -7096,7 +7134,7 @@ fn an_explicit_budget_is_taken_as_given() {
         policy: memory.policy,
         configured_bytes: 0,
         write_buffer_bytes,
-        host: HostMemory::Process,
+        host: HostMemory(VectorDriverSeam::default()),
         ledger: parking_lot::Mutex::new(Ledger::default()),
         parking: Arc::clone(&memory.parking),
     };
@@ -8101,7 +8139,7 @@ async fn a_read_run_takes_no_more_ids_than_its_bound() {
             bytes: READ_RUN_BYTES,
             retry_delay: READ_RUN_RETRY_DELAY,
         },
-        faults: Default::default(),
+        seam: VectorDriverSeam::default(),
     };
     let mut rows = SourceRows::new(&source, source.members.clone(), usize::MAX, u64::MAX, 0);
     // The rows of the first run: the second is not read before they are

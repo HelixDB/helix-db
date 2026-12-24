@@ -33,7 +33,6 @@
 //! fewest that run every change through every planner) and `DIRECT_SEED`
 //! scale them; the nightly workflow runs 24 per metric in release.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -369,7 +368,7 @@ async fn run(
     metric: VectorDistanceMetric,
     seed: u64,
     applied: &mut BTreeMap<Op, u64>,
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let mut rng = Rng(seed);
     let evicting = seed % 2 == 1;
     let name = format!("vector-graph-{metric:?}-{seed}");
@@ -400,6 +399,12 @@ async fn run(
     assert_vector_graph(&db, &model.history, &format!("{name}: built")).await;
 
     let publisher = tiny_publisher(&db, &mut rng);
+    // Read once the build is done, so only publication's discards count.
+    let discarded = publisher
+        .planning_cache()
+        .seam()
+        .search()
+        .discarded_entities();
     let mut commits = 0;
     for round in 0..ROUNDS {
         let context = format!("{name}, round {round}");
@@ -413,8 +418,14 @@ async fn run(
         *applied.entry(*op).or_default() += count;
     }
     let evictions = publisher.planning_cache().publication_evictions();
+    let discards = publisher
+        .planning_cache()
+        .seam()
+        .search()
+        .discarded_entities()
+        - discarded;
     db.close().await.unwrap();
-    (commits, evictions)
+    (commits, evictions, discards)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,25 +433,19 @@ async fn random_queued_vector_writes_keep_every_graph_valid() {
     let seeds = env_or("GRAPH_SEEDS", 2);
     let first = env_or("GRAPH_SEED", 0x6EA9);
     let mut applied = BTreeMap::new();
-    let (mut commits, mut evictions) = (0, 0);
-    // Publication plans in this task, so the scope counts its discards and
-    // not those of builds, which run in their own.
-    let discards = vector::DISCARDED_ENTITIES
-        .scope(Cell::new(0), async {
-            for (index, seed) in (first..first + seeds).enumerate() {
-                let metric = [
-                    VectorDistanceMetric::Euclidean,
-                    VectorDistanceMetric::Cosine,
-                ][(index + index / 2) % 2];
-                let (run_commits, run_evictions) = run(metric, seed, &mut applied).await;
-                commits += run_commits;
-                if !seed.is_multiple_of(2) {
-                    evictions += run_evictions;
-                }
-            }
-            vector::DISCARDED_ENTITIES.with(Cell::get)
-        })
-        .await;
+    let (mut commits, mut evictions, mut discards) = (0, 0, 0);
+    for (index, seed) in (first..first + seeds).enumerate() {
+        let metric = [
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Cosine,
+        ][(index + index / 2) % 2];
+        let (run_commits, run_evictions, run_discards) = run(metric, seed, &mut applied).await;
+        commits += run_commits;
+        discards += run_discards;
+        if !seed.is_multiple_of(2) {
+            evictions += run_evictions;
+        }
+    }
     assert!(
         OPS.iter()
             .all(|op| applied.get(op).is_some_and(|count| *count > 0)),

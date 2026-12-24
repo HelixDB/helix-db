@@ -61,6 +61,7 @@ use crate::search::vector::{
     VectorWriteRecorder,
 };
 
+use super::seam::VectorDriverSeam;
 #[cfg(test)]
 use super::vector_document;
 use super::VectorIndexedDocument;
@@ -90,8 +91,6 @@ use crate::transaction::Mutation;
 
 mod bulk;
 mod source_row;
-#[cfg(test)]
-pub(crate) use bulk::StatusGate;
 pub(crate) use bulk::{BulkBuildCommit, VectorBuildReports};
 
 /// Vector lifecycle driver sharing scope gates and the bounded SimHash owner.
@@ -102,6 +101,8 @@ pub(crate) struct VectorIndexDriver {
     scan_tuning: IndexLifecycleScanTuning,
     /// How build handles fetch HNSW row batches, fixed by the database's cache mode.
     batch_reads: crate::batch_reads::BatchReads,
+    /// What tests change or watch in this driver, its cache and its builds.
+    seam: VectorDriverSeam,
     /// Planning budget shared with queue publication.
     build_cache: Arc<VectorBuildCache>,
     /// In-memory graphs of the source scans that build in bulk.
@@ -562,15 +563,12 @@ fn max_min_cap(budget: usize, sizes: impl IntoIterator<Item = usize>) -> Option<
 /// adds. A dropped large session frees its entries on a background thread.
 pub(crate) struct VectorBuildCache {
     budget: NonZeroU64,
+    /// The seam of the driver the cache belongs to; every session the cache
+    /// makes reads its engine part.
+    seam: VectorDriverSeam,
     /// An async lock, because rebalancing holds it while its trim runs off the executor.
     retained: Arc<tokio::sync::Mutex<RetainedSessions>>,
     leases: Arc<SessionLeases>,
-    /// Keys publication planning read through its planning transactions.
-    #[cfg(test)]
-    publication_reads: AtomicU64,
-    /// Entries publication planning evicted from its checked-out sessions.
-    #[cfg(test)]
-    publication_evictions: AtomicU64,
 }
 
 /// What one leased session demands of the budget.
@@ -667,9 +665,9 @@ pub(crate) struct CheckedOutSession<D: Distance> {
 }
 
 impl<D: Distance> CheckedOutSession<D> {
-    fn fresh(lease: SessionLease, share: NonZeroU64) -> Self {
+    fn fresh(lease: SessionLease, share: NonZeroU64, seam: &VectorDriverSeam) -> Self {
         Self {
-            session: VectorBuildSession::new(share),
+            session: VectorBuildSession::with_seam(share, seam.search().clone()),
             bound: share,
             lease,
         }
@@ -719,38 +717,38 @@ impl<D: Distance> core::ops::DerefMut for CheckedOutSession<D> {
 }
 
 impl VectorBuildCache {
+    /// A cache with an armed seam of its own, for tests that need no driver.
+    #[cfg(test)]
     pub(crate) fn new(budget: NonZeroU64) -> Self {
+        Self::with_seam(budget, VectorDriverSeam::armed())
+    }
+
+    /// A cache of `budget` whose sessions read `seam`, its driver's.
+    pub(crate) fn with_seam(budget: NonZeroU64, seam: VectorDriverSeam) -> Self {
         Self {
             budget,
+            seam,
             retained: Arc::new(tokio::sync::Mutex::new(RetainedSessions::default())),
             leases: Arc::new(SessionLeases::default()),
-            #[cfg(test)]
-            publication_reads: AtomicU64::new(0),
-            #[cfg(test)]
-            publication_evictions: AtomicU64::new(0),
         }
     }
 
-    /// Counts the keys one publication attempt's planning read from storage
-    /// and the entries it evicted after checkout: per entity and at rebinds,
-    /// not the checkout's own trim.
-    #[cfg(test)]
-    pub(super) fn record_publication_planning(&self, reads: u64, evictions: u64) {
-        self.publication_reads.fetch_add(reads, Ordering::Relaxed);
-        self.publication_evictions
-            .fetch_add(evictions, Ordering::Relaxed);
+    /// The seam of the driver this cache belongs to.
+    pub(crate) fn seam(&self) -> &VectorDriverSeam {
+        &self.seam
     }
 
-    /// Returns keys publication planning has read from storage.
+    /// Returns keys publication planning has read from storage through
+    /// this cache's seam: per entity and at rebinds, not the checkout's trim.
     #[cfg(test)]
     pub(crate) fn publication_reads(&self) -> u64 {
-        self.publication_reads.load(Ordering::Relaxed)
+        self.seam.search().reads()
     }
 
     /// Returns entries publication planning has evicted.
     #[cfg(test)]
     pub(crate) fn publication_evictions(&self) -> u64 {
-        self.publication_evictions.load(Ordering::Relaxed)
+        self.seam.publication_evictions()
     }
 
     /// Checks out a fresh session of unbounded demand, as a build step
@@ -761,7 +759,7 @@ impl VectorBuildCache {
             .lease(None, |_| false, |_| LeaseDemand::Unbounded)
             .await;
         let share = lease.share();
-        CheckedOutSession::fresh(lease, share)
+        CheckedOutSession::fresh(lease, share, &self.seam)
     }
 
     /// Checks out a build step's retained session for exactly `checkpoint`,
@@ -845,7 +843,7 @@ impl VectorBuildCache {
         let (lease, own) = self.lease(Some(owner), reusable, demand).await;
         let share = lease.share();
         let Some(mut session) = own.and_then(|own| own.session.into_kernel::<D>()) else {
-            return CheckedOutSession::fresh(lease, share);
+            return CheckedOutSession::fresh(lease, share, &self.seam);
         };
         session.set_max_retained_bytes(share);
         if session.exceeds_limits() {
@@ -853,7 +851,7 @@ impl VectorBuildCache {
             let Some(shrunk) =
                 shrink_off_executor(session, |session| session.shrink_to(usize::MAX)).await
             else {
-                return CheckedOutSession::fresh(lease, share);
+                return CheckedOutSession::fresh(lease, share, &self.seam);
             };
             session = shrunk;
         }
@@ -1087,21 +1085,25 @@ impl VectorIndexDriver {
         cache_registry: Arc<vector::VectorCacheRegistry>,
         simhasher_registry: Arc<vector::SimHasherRegistry>,
     ) -> Self {
+        let seam = VectorDriverSeam::default();
         Self {
             scope_gates,
             cache_registry,
             simhasher_registry,
             scan_tuning: IndexLifecycleScanTuning::default(),
             batch_reads: crate::batch_reads::BatchReads::Single,
-            build_cache: Arc::new(VectorBuildCache::new(
+            build_cache: Arc::new(VectorBuildCache::with_seam(
                 SearchIndexBackfillLimits::default().vector_build_cache_bytes(),
+                seam.clone(),
             )),
             bulk: bulk::BulkBuilds::new(
                 VectorBulkBuildTuning::disabled(),
                 0,
                 0,
                 crate::index_lifecycle::worker::IndexWorkerWakeHandle::default(),
+                seam.clone(),
             ),
+            seam,
             cleanup_resume: Mutex::default(),
         }
     }
@@ -1122,8 +1124,13 @@ impl VectorIndexDriver {
         write_buffer_bytes: u64,
         worker: crate::index_lifecycle::worker::IndexWorkerWakeHandle,
     ) -> Self {
-        self.bulk =
-            bulk::BulkBuilds::new(tuning, configured_memory_bytes, write_buffer_bytes, worker);
+        self.bulk = bulk::BulkBuilds::new(
+            tuning,
+            configured_memory_bytes,
+            write_buffer_bytes,
+            worker,
+            self.seam.clone(),
+        );
         self
     }
 
@@ -1154,7 +1161,7 @@ impl VectorIndexDriver {
     /// Bounds the planning sessions of builds and of queue publication
     /// through [`Self::build_cache`] together.
     pub(crate) fn with_build_cache_bytes(mut self, budget: NonZeroU64) -> Self {
-        self.build_cache = Arc::new(VectorBuildCache::new(budget));
+        self.build_cache = Arc::new(VectorBuildCache::with_seam(budget, self.seam.clone()));
         self
     }
 
@@ -1186,7 +1193,7 @@ impl VectorIndexDriver {
     /// until the build is cancelled.
     #[cfg(test)]
     pub(crate) fn hold_bulk_linking_until_cancelled(&self) {
-        self.bulk.hold_linking_until_cancelled();
+        self.seam.hold_bulk_linking();
     }
 }
 
@@ -3739,15 +3746,7 @@ async fn try_start_presearch<D: Distance + 'static>(
     else {
         return Ok(None);
     };
-    #[cfg(test)]
-    if vector::PRESEARCH_START_FAILS
-        .try_with(|fails| fails.replace(!fails.get()))
-        .unwrap_or(false)
-    {
-        return Err(crate::error::HelixDbError::InvariantViolation(
-            "injected pre-search start failure".to_string(),
-        ));
-    }
+    resources.planning_cache.seam().before_presearch_start()?;
     let handle = target.physical::<D>(physical_index_id)?;
     let index =
         VectorIndex::<D>::from_generation(&handle, Arc::clone(&resources.simhasher_registry))
