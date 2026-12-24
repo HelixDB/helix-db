@@ -212,20 +212,21 @@ async fn main() -> anyhow::Result<ExitCode> {
     };
     match cli.command {
         Command::Run(args) => {
+            // Install on the startup path so registration errors fail the
+            // command before it connects to Neo4j or acquires a lease.
+            let signal = shutdown_signal()?;
             let stats = Arc::new(Stats::default());
             let phase = Arc::new(std::sync::Mutex::new("starting"));
             let reporter =
                 stats::spawn_reporter(stats.clone(), phase.clone(), Duration::from_secs(10));
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("installing the SIGTERM handler");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-                tracing::info!("stop requested; finishing the current batch");
+                let Some(signal) = signal.await else {
+                    tracing::error!("shutdown signal streams closed without a stop request");
+                    stop_tx.closed().await;
+                    return;
+                };
+                tracing::info!(signal, "stop requested; finishing the current batch");
                 let _ = stop_tx.send(true);
             });
             let options = Options {
@@ -351,6 +352,45 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 }
 
+/// Register all listeners synchronously. Only a delivered event requests a
+/// graceful stop. The OS may still force termination during host shutdown.
+#[cfg(unix)]
+fn shutdown_signal() -> anyhow::Result<impl Future<Output = Option<&'static str>>> {
+    use anyhow::Context as _;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+    let mut terminate =
+        signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+    Ok(async move {
+        tokio::select! {
+            Some(()) = interrupt.recv() => Some("SIGINT"),
+            Some(()) = terminate.recv() => Some("SIGTERM"),
+            else => None,
+        }
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> anyhow::Result<impl Future<Output = Option<&'static str>>> {
+    use anyhow::Context as _;
+    use tokio::signal::windows;
+
+    let mut interrupt = windows::ctrl_c().context("installing the Ctrl+C handler")?;
+    let mut ctrl_break = windows::ctrl_break().context("installing the Ctrl+Break handler")?;
+    let mut close = windows::ctrl_close().context("installing the console close handler")?;
+    let mut shutdown = windows::ctrl_shutdown().context("installing the shutdown handler")?;
+    Ok(async move {
+        tokio::select! {
+            Some(()) = interrupt.recv() => Some("Ctrl+C"),
+            Some(()) = ctrl_break.recv() => Some("Ctrl+Break"),
+            Some(()) = close.recv() => Some("console close"),
+            Some(()) = shutdown.recv() => Some("system shutdown"),
+            else => None,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +398,14 @@ mod tests {
     #[test]
     fn the_cli_is_well_formed() {
         <Cli as clap::CommandFactory>::command().debug_assert();
+    }
+
+    #[tokio::test]
+    async fn installing_listeners_does_not_request_a_stop() {
+        let signal = shutdown_signal().unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(20), signal)
+            .await
+            .is_err());
     }
 
     #[test]
