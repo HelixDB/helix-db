@@ -573,7 +573,11 @@ impl<'a> Source<'a> {
                 }
                 State::Done => return Ok(None),
                 State::Range { cursor, keyspace } => {
-                    let Some(id) = ctx.next_range_cursor(cursor).await? else {
+                    let demand = match self.remaining {
+                        Demand::Take(remaining) => Some(remaining),
+                        Demand::All | Demand::Done => None,
+                    };
+                    let Some(id) = ctx.next_range_cursor(cursor, demand).await? else {
                         self.state = State::Done;
                         continue;
                     };
@@ -1318,7 +1322,11 @@ mod tests {
                             .unwrap()]);
                         // Also cover direct cursor users and repeated polls of an exhausted cursor.
                         for _ in 0..2 {
-                            assert!(ctx.next_range_cursor(&mut cursor).await.unwrap().is_none());
+                            assert!(ctx
+                                .next_range_cursor(&mut cursor, None)
+                                .await
+                                .unwrap()
+                                .is_none());
                         }
                         assert_eq!(ctx.range_reads.entries.load(Ordering::Relaxed), 0);
                         assert_eq!(ctx.range_reads.reads.load(Ordering::Relaxed), 0);
