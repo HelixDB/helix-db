@@ -137,9 +137,8 @@ impl<D: Distance> BulkVectors<D> {
             .last_mut()
             .expect("a chunk was opened for this vector")
             .extend_from_slice(vector);
-        self.headers.push(D::new_header(
-            &UnalignedVector::<D::VectorCodec>::from_slice(vector),
-        ));
+        self.headers
+            .push(D::new_header(&UnalignedVector::from_slice(vector)));
         self.entity_ids.push(entity_id);
         self.source_hashes.push(Self::source_hash(vector));
         self.levels.push(level);
@@ -150,7 +149,7 @@ impl<D: Distance> BulkVectors<D> {
         let offset = (node & ((1 << self.chunk_shift) - 1)) * self.dimension;
         Item {
             header: self.headers[node],
-            vector: UnalignedVector::<D::VectorCodec>::from_slice(
+            vector: UnalignedVector::from_slice(
                 &self.chunks[node >> self.chunk_shift][offset..offset + self.dimension],
             ),
         }
@@ -1320,7 +1319,7 @@ impl<D: Distance> VectorIndex<D> {
         let dimension = VectorDimension::try_new(graph.vectors.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(vector),
+            UnalignedVector::from_slice(vector),
             semantics.distance_metric(),
             dimension,
         )

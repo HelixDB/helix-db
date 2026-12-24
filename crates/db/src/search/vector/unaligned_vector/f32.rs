@@ -1,84 +1,84 @@
 //! Native-endian `f32` views over the deployed vector payload bytes.
 //!
-//! The codec validates byte length before constructing an unaligned view and
-//! copies values only when an aligned allocation is explicitly requested. It
-//! preserves the existing row bytes; descriptor and generation validation live
-//! at higher boundaries.
+//! The view validates byte length before it is constructed and copies values
+//! only when an aligned allocation is explicitly requested. It preserves the
+//! existing row bytes; descriptor and generation validation live at higher
+//! boundaries.
 
-use std::{
-    borrow::Cow,
-    mem::{size_of, transmute},
-};
+use std::{borrow::Cow, mem::size_of};
 
 use bytemuck::{cast_slice, try_cast_slice};
 use byteorder::{ByteOrder, NativeEndian};
 
-use super::{
-    SimHash, SimHashError, SimHasher, SizeMismatch, UnalignedVector, UnalignedVectorCodec,
-};
+use super::{SimHash, SimHashError, SimHasher, SizeMismatch, UnalignedVector};
 
-impl UnalignedVectorCodec for f32 {
-    /// Creates an unaligned slice of f32 wrapper from a slice of bytes.
-    fn from_bytes(bytes: &[u8]) -> Result<Cow<'_, UnalignedVector<Self>>, SizeMismatch> {
+impl UnalignedVector {
+    /// Creates an unaligned vector from a slice of bytes.
+    /// Don't allocate.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Cow<'_, UnalignedVector>, SizeMismatch> {
         let rem = bytes.len() % size_of::<f32>();
         if rem == 0 {
-            // safety: `UnalignedF32Slice` is transparent
-            Ok(Cow::Borrowed(unsafe {
-                transmute::<&[u8], &UnalignedVector<f32>>(bytes)
-            }))
+            Ok(Cow::Borrowed(Self::from_bytes_unchecked(bytes)))
         } else {
-            Err(SizeMismatch {
-                vector_codec: "f32",
-                rem,
-            })
+            Err(SizeMismatch { rem })
         }
     }
 
-    /// Creates an unaligned slice of f32 wrapper from a slice of f32.
-    /// The slice is already known to be of the right length.
-    fn from_slice(slice: &[f32]) -> Cow<'_, UnalignedVector<Self>> {
+    /// Creates an unaligned vector from a slice of f32.
+    /// Don't allocate.
+    pub fn from_slice(slice: &[f32]) -> Cow<'_, UnalignedVector> {
         Self::from_bytes(cast_slice(slice)).unwrap()
     }
 
-    /// Creates an unaligned slice of f32 wrapper from a slice of f32.
-    /// The slice is already known to be of the right length.
-    fn from_vec(vec: Vec<f32>) -> Cow<'static, UnalignedVector<Self>> {
+    /// Creates an owned unaligned vector from a `Vec<f32>`.
+    pub fn from_vec(vec: Vec<f32>) -> Cow<'static, UnalignedVector> {
         let bytes = vec.into_iter().flat_map(|f| f.to_ne_bytes()).collect();
         Cow::Owned(bytes)
     }
 
-    fn to_vec(vec: &UnalignedVector<Self>) -> Vec<f32> {
-        let iter = vec.iter();
+    /// Returns an allocated and aligned `Vec<f32>`.
+    /// It's strictly equivalent to `.iter().collect()` but the performances
+    /// are better.
+    pub fn to_vec(&self) -> Vec<f32> {
+        let iter = self.iter();
         let mut ret = Vec::with_capacity(iter.len());
         ret.extend(iter);
         ret
     }
 
-    /// Returns an iterator of f32 that are read from the slice.
+    /// Returns an iterator of f32 that are read from the vector.
     /// The f32 are copied in memory and are therefore, aligned.
-    fn iter(vec: &UnalignedVector<Self>) -> impl ExactSizeIterator<Item = f32> + '_ {
-        vec.vector
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = f32> + '_ {
+        self.vector
             .as_chunks::<{ size_of::<f32>() }>()
             .0
             .iter()
             .map(|chunk| NativeEndian::read_f32(chunk))
     }
 
-    /// Return the number of f32 that fits into this slice.
-    fn len(vec: &UnalignedVector<Self>) -> usize {
-        vec.vector.len() / size_of::<f32>()
+    /// Returns the len of the vector in terms of elements.
+    pub fn len(&self) -> usize {
+        self.vector.len() / size_of::<f32>()
     }
 
-    fn is_zero(vec: &UnalignedVector<Self>) -> bool {
-        vec.iter().all(|v| v == 0.0)
+    /// Returns true if all the elements in the vector are equal to 0.
+    pub fn is_zero(&self) -> bool {
+        self.iter().all(|v| v == 0.0)
     }
 
-    fn compute_simhash(
-        vec: &UnalignedVector<Self>,
-        hasher: &SimHasher,
-    ) -> Result<SimHash, SimHashError> {
-        let Ok(values) = try_cast_slice::<u8, f32>(vec.as_bytes()) else {
-            return hasher.hash_from_repeated_iter(|| vec.iter());
+    /// Computes the SimHash of this vector using the provided hasher.
+    ///
+    /// Aligned bytes are hashed as an `f32` slice. Unaligned bytes are hashed
+    /// through a repeatable iterator in the same accumulation order, so both
+    /// paths give the same bits without copying the vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimHashError::DimensionMismatch`] when the vector length
+    /// differs from the dimension bound to `hasher`.
+    pub fn compute_simhash(&self, hasher: &SimHasher) -> Result<SimHash, SimHashError> {
+        let Ok(values) = try_cast_slice::<u8, f32>(self.as_bytes()) else {
+            return hasher.hash_from_repeated_iter(|| self.iter());
         };
         hasher.hash_from_slice(values)
     }

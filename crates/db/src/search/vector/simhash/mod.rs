@@ -17,7 +17,7 @@ use crate::search::vector::storage::transaction::MeasuredVectorTransaction;
 use crate::transaction::Mutation;
 
 use self::registry::SimHasherRegistryError;
-use super::{unaligned_vector::UnalignedVectorCodec, ValidatedMetricVector};
+use super::ValidatedMetricVector;
 
 pub(crate) use registry::{SimHashIdentity, SimHasherRegistry, SimHasherRegistryLimits};
 
@@ -255,24 +255,24 @@ impl SimHashCache {
     ///
     /// HNSW insertion uses this variant so the dedicated current-format SimHash
     /// row is included in the exact final transaction capacity calculation.
-    pub(crate) fn compute_and_cache_measured<C>(
+    pub(crate) fn compute_and_cache_measured(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
         node_id: NodeId,
-        vector: &ValidatedMetricVector<'_, C>,
-    ) -> Result<SimHash, HelixDbError>
-    where
-        C: UnalignedVectorCodec,
-    {
-        let simhash = C::compute_simhash(vector.values(), &self.simhasher).map_err(|error| {
-            let SimHashError::DimensionMismatch { expected, actual } = error else {
-                return HelixDbError::InvariantViolation(error.to_string());
-            };
-            HelixDbError::InvalidDimension {
-                expected,
-                got: actual,
-            }
-        })?;
+        vector: &ValidatedMetricVector<'_>,
+    ) -> Result<SimHash, HelixDbError> {
+        let simhash = vector
+            .values()
+            .compute_simhash(&self.simhasher)
+            .map_err(|error| {
+                let SimHashError::DimensionMismatch { expected, actual } = error else {
+                    return HelixDbError::InvariantViolation(error.to_string());
+                };
+                HelixDbError::InvalidDimension {
+                    expected,
+                    got: actual,
+                }
+            })?;
         let key = self.make_simhash_key(node_id);
         txn.put(key, encode_simhash(simhash.bits()))?;
         Ok(simhash)

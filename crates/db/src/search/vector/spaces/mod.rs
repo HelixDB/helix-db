@@ -87,7 +87,7 @@ pub(super) mod kernel_agreement {
     /// both sums are within a relative `(n - 1) * 2^-53` of the exact value, so
     /// they may differ by at most `n * f64::EPSILON` of the reference; inputs
     /// span unit embeddings and arbitrary finite binades.
-    pub fn assert_squared_norm_kernel(kernel: impl Fn(&UnalignedVector<f32>) -> f64, what: &str) {
+    pub fn assert_squared_norm_kernel(kernel: impl Fn(&UnalignedVector) -> f64, what: &str) {
         let mut rng = TestRng(0x2026_1007);
         for dimension in (1..=67).chain([128, 255, 256, 257, 768, 1536, 4096]) {
             let integers = (0..dimension)

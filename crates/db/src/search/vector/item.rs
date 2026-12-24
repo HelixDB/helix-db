@@ -9,7 +9,7 @@ pub struct Item<'a, D: Distance> {
     /// The header of this item.
     pub header: D::Header,
     /// The vector of this item.
-    pub vector: Cow<'a, UnalignedVector<D::VectorCodec>>,
+    pub vector: Cow<'a, UnalignedVector>,
 }
 
 impl<D: Distance> fmt::Debug for Item<'_, D> {
