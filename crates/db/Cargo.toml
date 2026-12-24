@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "573d1248bba85107fe0f330847d0730c27b8d7d4", features = ["azure", "compaction_filters", "gcp", "zstd"] }
-slatedb-common = { git = "https://github.com/HelixDB/slatedb.git", rev = "573d1248bba85107fe0f330847d0730c27b8d7d4", optional = true }
+slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "86ed12de17d6ad035ef6d762da10d02ff745e8f7", features = ["azure", "compaction_filters", "gcp", "zstd"] }
+slatedb-common = { git = "https://github.com/HelixDB/slatedb.git", rev = "86ed12de17d6ad035ef6d762da10d02ff745e8f7", optional = true }
 http-body = { version = "1", optional = true }
 helix-ast = { path = "../ast" }
 helix-grep = { path = "../grep" }
@@ -69,7 +69,7 @@ memmap2 = "0.9"
 [dev-dependencies]
 # `wal_disable` only adds the opt-in `Settings::wal_enabled` field (default
 # `true`); one legacy-text migration fixture writes without a WAL.
-slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "573d1248bba85107fe0f330847d0730c27b8d7d4", features = ["wal_disable"] }
+slatedb = { git = "https://github.com/HelixDB/slatedb.git", rev = "86ed12de17d6ad035ef6d762da10d02ff745e8f7", features = ["wal_disable"] }
 tokio-test = "0.4"
 proptest = "1"
 # Captures SlateDB's `log` records in the GC-filter contract tests.
