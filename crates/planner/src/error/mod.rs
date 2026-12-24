@@ -83,7 +83,8 @@ pub enum PlannerError {
         /// Missing parameter name.
         param: NonEmptyString,
     },
-    /// A bound equality value cannot be represented by a secondary-index literal.
+    /// Reserved. A bound equality value no secondary-index literal represents
+    /// is matched on each row, or read at run time, instead.
     #[error("unsupported planning equality parameter `{param}`")]
     UnsupportedPlanningEqualityParameter {
         /// Unsupported parameter name.
