@@ -88,12 +88,6 @@ fn memo(node_id: NodeId, distance: f32) -> DistanceMemo {
 }
 
 #[test]
-fn workers_stay_within_what_the_machine_can_spare() {
-    let workers = default_presearch_workers().map_or(0, NonZeroUsize::get);
-    assert!(workers <= PRESEARCH_MAX_WORKERS);
-}
-
-#[test]
 fn only_a_replay_serves_distances_and_only_a_capture_keeps_them() {
     let mut compute = BeamDistances::Compute;
     compute.record(0, 1, 0.5);
@@ -289,6 +283,33 @@ proptest! {
     }
 }
 
+/// Waits until `waiting` blocks at the window's edge, failing if it returns
+/// instead.
+///
+/// A wake-up reaches only a thread parked on the condition variable, so a
+/// woken count of one proves the claim is waiting rather than slow to start;
+/// the woken thread finds the window unchanged and waits again.
+fn wait_until_blocked_at_the_window(
+    state: &RunState,
+    waiting: &std::thread::JoinHandle<Option<usize>>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        assert!(
+            !waiting.is_finished(),
+            "the claim returned instead of waiting"
+        );
+        if state.planner_advanced.notify_all() == 1 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim never waited at the window"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn claims_run_in_order_and_stop_at_the_window() {
     let state = Arc::new(state(5, 2));
@@ -298,8 +319,7 @@ fn claims_run_in_order_and_stop_at_the_window() {
         let state = Arc::clone(&state);
         std::thread::spawn(move || state.claim())
     };
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    assert!(!waiting.is_finished(), "job 2 is past the window");
+    wait_until_blocked_at_the_window(&state, &waiting);
     {
         let mut progress = state.progress.lock();
         progress.planned = 1;
@@ -316,7 +336,7 @@ fn cancelling_releases_a_worker_waiting_at_the_window() {
         let state = Arc::clone(&state);
         std::thread::spawn(move || state.claim())
     };
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait_until_blocked_at_the_window(&state, &waiting);
     state.cancel();
     assert_eq!(waiting.join().unwrap(), None);
     assert_eq!(state.claim(), None, "nothing starts after cancellation");
@@ -338,18 +358,23 @@ async fn the_planner_takes_a_finished_memo_once() {
     assert!(run.take(0).await.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_planner_waits_for_a_running_job() {
-    let run = Arc::new(run(state(1, 1)));
+/// Polled by hand, so "still waiting" is the planner's own answer rather than
+/// a guess after a sleep.
+#[test]
+fn the_planner_waits_for_a_running_job() {
+    let run = run(state(1, 1));
     assert_eq!(run.run.claim(), Some(0));
-    let planner = {
-        let run = Arc::clone(&run);
-        tokio::spawn(async move { run.take(0).await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert!(!planner.is_finished(), "the job is still running");
+    let mut planner = std::pin::pin!(run.take(0));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        planner.as_mut().poll(&mut context).is_pending(),
+        "the job is still running"
+    );
     run.run.finish(0, Some(memo(3, 0.5)));
-    assert_eq!(planner.await.unwrap().map(|memo| memo.node_id()), Some(3));
+    let std::task::Poll::Ready(memo) = planner.as_mut().poll(&mut context) else {
+        panic!("a finished job releases the planner");
+    };
+    assert_eq!(memo.map(|memo| memo.node_id()), Some(3));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

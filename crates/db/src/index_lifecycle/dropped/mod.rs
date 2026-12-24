@@ -344,7 +344,11 @@ pub(crate) async fn unadmit_fixture(db: &Db) -> Result<()> {
 /// that holds rows, so a pass that finds the rows retained is followed by
 /// the write of one node no index covers. The writer stops reading the
 /// discarded rows at its next manifest poll, which may be after this returns.
-#[cfg(any(test, feature = "index-lifecycle-testing"))]
+#[cfg(any(
+    test,
+    feature = "index-lifecycle-testing",
+    feature = "production-scale"
+))]
 pub(crate) async fn reclaim_fixture(db: &crate::HelixDB) {
     use helix_ast::value::PropertyInput;
     use helix_ast::{batch::write_batch, query::QueryRequest, traversal::g};
