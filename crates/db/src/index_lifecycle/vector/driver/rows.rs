@@ -270,3 +270,7 @@ pub(super) fn operation_error(
 ) -> HelixDbError {
     HelixDbError::InvariantViolation(error.to_string())
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/vector_driver/rows.rs"]
+mod tests;

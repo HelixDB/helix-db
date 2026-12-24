@@ -275,3 +275,7 @@ pub(super) async fn scan_source<D: Distance>(
         committed: None,
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/vector_driver/scan.rs"]
+mod tests;
