@@ -187,6 +187,7 @@ fn ast_children<'a>(node: &'a AstNode, push: &mut impl FnMut(Node<'a>)) {
         | AstNode::Edges { .. }
         | AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
+        | AstNode::GetIndexBuild { .. }
         | AstNode::GetIndexOperation { .. }
         | AstNode::RetryIndexOperation { .. }
         | AstNode::AbortIndexOperation { .. }
