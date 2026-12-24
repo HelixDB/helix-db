@@ -337,6 +337,33 @@ pub(in crate::search::vector) async fn insert_fresh<D: Distance>(
     Ok(())
 }
 
+/// Creates the index `config` describes and inserts `nodes`, each an ID, a
+/// vector and a layer, in order through one session, as a serial build does.
+pub(in crate::search::vector) async fn build_serially<'a, D: Distance>(
+    index: &VectorIndex<D>,
+    txn: &MeasuredVectorTransaction<'_>,
+    config: VectorIndexConfig,
+    nodes: impl IntoIterator<Item = &'a (NodeId, Vec<f32>, u16)>,
+) -> Result<(), HelixDbError> {
+    index.stage_create(txn, config).await?;
+    let mut session = VectorBuildSession::new(SESSION_BYTES);
+    for (node_id, vector, layer) in nodes {
+        let mut staging = session.begin_entity(None);
+        staging
+            .insert_known_fresh_at_layer(
+                index,
+                txn,
+                *node_id,
+                vector,
+                *layer,
+                FreshVectorBuildProof::for_test(),
+            )
+            .await?;
+        staging.flush(txn)?.enforce_limits(txn)?.admit();
+    }
+    Ok(())
+}
+
 /// Plans one delete of `node_id` as one entity.
 pub(crate) async fn delete<D: Distance>(
     index: &VectorIndex<D>,

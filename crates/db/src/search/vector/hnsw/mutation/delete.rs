@@ -339,10 +339,6 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Removes one reciprocal reference and stages the row only when changed.
-    ///
-    /// Removing a member keeps the row canonical, so the reduced set is staged
-    /// without the copy and validation [`Self::stage_neighbors_for_mutation`]
-    /// applies to algorithm output.
     pub(in crate::search::vector) async fn remove_edge_from_neighbor(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
@@ -353,19 +349,10 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<bool, HelixDbError> {
         self.load_neighbors_for_mutation(txn, layer, neighbor_id, mutation_cache)
             .await?;
-        let row = MutationOpCache::<D>::node_row_id(layer, neighbor_id);
-        let NeighborRowValue::Present(neighbors) = mutation_cache
-            .neighbor(row)
-            .expect("a loaded vector neighbor row stays cached until the cache next changes")
-            .current()
-        else {
-            return Ok(false);
-        };
-        let Some(remaining) = neighbors.without(node_to_remove) else {
-            return Ok(false);
-        };
-        mutation_cache.stage_loaded_neighbor(row, NeighborRowValue::Present(remaining))?;
-        Ok(true)
+        mutation_cache.unlink_loaded_neighbor(
+            MutationOpCache::<D>::node_row_id(layer, neighbor_id),
+            node_to_remove,
+        )
     }
 
     /// Relinks one affected source after a node is removed from an HNSW layer.
@@ -374,6 +361,15 @@ impl<D: Distance> VectorIndex<D> {
     /// retained neighbors, diversity-pruned to the layer degree, and staged.
     /// Every newly selected connection is then inserted and independently
     /// pruned on the reciprocal row before the operation-level flush.
+    ///
+    /// Copies of the source all tie as its nearest candidates, and every
+    /// source of a deletion among them would pick the same few. Their rows
+    /// would drop the copies they hold for the sources, and with one-way
+    /// links a large group of copies falls apart. So on layer 0:
+    ///
+    /// - A copy of the source takes a new link only while its row has room.
+    /// - A pruned row keeps a copy of its owner that it linked before, as
+    ///   [`Self::keep_linked_copies`] states.
     pub(in crate::search::vector) async fn relink_neighbor(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
@@ -405,13 +401,29 @@ impl<D: Distance> VectorIndex<D> {
         );
         current_neighbors.clear();
         current_neighbors.extend_from_slice(old_neighbors);
+        let copy_distance = D::distance(neighbor_item.as_ref(), neighbor_item.as_ref());
+        let new_copies = &mut *reverse_neighbors;
         distances.clear();
+        new_copies.clear();
         for (candidate_id, item) in &candidates.items {
             let Some(item) = item.as_ref().filter(|_| *candidate_id != neighbor_id) else {
                 continue;
             };
             let distance = D::distance(neighbor_item.as_ref(), item.as_ref());
+            if layer == 0 && distance <= copy_distance && !old_neighbors.contains(candidate_id) {
+                new_copies.push(*candidate_id);
+            }
             distances.push(Candidate::try_new(*candidate_id, distance)?);
+        }
+        if !new_copies.is_empty() {
+            self.prefetch_layer0_neighbors_for_mutation(txn, new_copies, mutation_cache)
+                .await?;
+            distances.retain(|candidate| {
+                let row = MutationOpCache::<D>::node_row_id(0, candidate.node_id);
+                candidate.score() > copy_distance
+                    || old_neighbors.contains(&candidate.node_id)
+                    || mutation_cache.current_neighbors(row).len() < maximum_neighbors
+            });
         }
         // Candidates have distinct node IDs and `Candidate` orders by distance
         // then node ID, so the partitioned prefix holds exactly the nearest
@@ -447,13 +459,25 @@ impl<D: Distance> VectorIndex<D> {
             // Current neighbors are unique, so an unstable sort orders them
             // exactly as a stable one would.
             distances.sort_unstable();
-            selected = Some(select_diverse(
+            let mut kept = select_diverse(
                 neighbor_item.as_ref(),
                 distances
                     .iter()
                     .map(|&candidate| (candidate, items.get(&candidate.node_id).map(Arc::as_ref))),
                 maximum_neighbors,
-            )?);
+            )?;
+            if layer == 0 {
+                self.keep_linked_copies(
+                    txn,
+                    old_neighbors,
+                    distances,
+                    copy_distance,
+                    &mut kept,
+                    mutation_cache,
+                )
+                .await?;
+            }
+            selected = Some(kept);
         }
         let current_neighbors = selected.as_deref().unwrap_or(current_neighbors.as_slice());
 
@@ -495,13 +519,28 @@ impl<D: Distance> VectorIndex<D> {
                 // The pushed source is not yet a reverse neighbor, so they
                 // stay unique and an unstable sort is exact.
                 distances.sort_unstable();
-                reverse_selected = Some(select_diverse(
+                let mut kept = select_diverse(
                     reverse_item.as_ref(),
                     distances.iter().map(|&candidate| {
                         (candidate, items.get(&candidate.node_id).map(Arc::as_ref))
                     }),
                     maximum_neighbors,
-                )?);
+                )?;
+                if layer == 0 {
+                    let (_, linked) = reverse_neighbors
+                        .split_last()
+                        .expect("the source was just pushed");
+                    self.keep_linked_copies(
+                        txn,
+                        linked,
+                        distances,
+                        D::distance(reverse_item.as_ref(), reverse_item.as_ref()),
+                        &mut kept,
+                        mutation_cache,
+                    )
+                    .await?;
+                }
+                reverse_selected = Some(kept);
             }
             self.stage_neighbors_for_mutation(
                 layer,
@@ -511,6 +550,46 @@ impl<D: Distance> VectorIndex<D> {
                     .unwrap_or(reverse_neighbors.as_slice()),
                 mutation_cache,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Puts copies of a layer-0 row's owner back into `kept`, the selection
+    /// that prunes the row.
+    ///
+    /// `linked` holds the neighbors the row had before the relink, and
+    /// `ranked` all it chose from, nearest first; the copies are those within
+    /// `copy_distance`. A linked copy that `kept` left out returns unless a
+    /// kept neighbor links it and so still leads to it. A neighbor the row did
+    /// not have before makes way, the last selected first.
+    async fn keep_linked_copies(
+        &self,
+        txn: &MeasuredVectorTransaction<'_>,
+        linked: &[NodeId],
+        ranked: &[Candidate],
+        copy_distance: f32,
+        kept: &mut [NodeId],
+        mutation_cache: &mut MutationOpCache<D>,
+    ) -> Result<(), HelixDbError> {
+        // Imperative: each step awaits rows and reads what the last one kept.
+        for &Candidate { node_id: copy, .. } in ranked
+            .iter()
+            .take_while(|candidate| candidate.score() <= copy_distance)
+        {
+            if kept.contains(&copy) || !linked.contains(&copy) {
+                continue;
+            }
+            self.prefetch_layer0_neighbors_for_mutation(txn, kept, mutation_cache)
+                .await?;
+            let led_to = kept.iter().any(|neighbor| {
+                mutation_cache
+                    .current_neighbors(MutationOpCache::<D>::node_row_id(0, *neighbor))
+                    .contains(&copy)
+            });
+            if !led_to && let Some(new) = kept.iter_mut().rev().find(|node| !linked.contains(node))
+            {
+                *new = copy;
+            }
         }
         Ok(())
     }
