@@ -227,7 +227,8 @@ impl Source {
         })
     }
 
-    async fn indexes(&self) -> anyhow::Result<Vec<SourceIndex>> {
+    /// Read source definitions again after a long snapshot or index wait.
+    pub(crate) async fn indexes(&self) -> anyhow::Result<Vec<SourceIndex>> {
         let unique: Vec<SourceIndex> = self
             .rows(query(
                 "SHOW CONSTRAINTS YIELD type, entityType, labelsOrTypes, properties \

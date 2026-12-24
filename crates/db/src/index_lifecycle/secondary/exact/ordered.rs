@@ -29,8 +29,10 @@ pub(crate) trait ExactRangeScanProgress: Sync {
     }
 }
 
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
 pub(crate) struct UnobservedRangeScan;
 
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
 impl ExactRangeScanProgress for UnobservedRangeScan {
     fn checkpoint(&self) -> Result<()> {
         Ok(())

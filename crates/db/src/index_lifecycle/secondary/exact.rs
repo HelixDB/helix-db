@@ -17,9 +17,10 @@ pub(super) use equality_lane::equality_lane_rows;
 pub(crate) use equality_lane::EqualityLane;
 
 mod ordered;
+#[cfg(any(test, feature = "index-lifecycle-testing"))]
+pub(crate) use ordered::UnobservedRangeScan;
 pub(crate) use ordered::{
     scan_active_range_generation_ordered, ExactRangeScanProgress, OrderedRangeCursor,
-    UnobservedRangeScan,
 };
 
 #[async_trait]
@@ -492,6 +493,7 @@ pub(crate) async fn scan_active_range_generation_with_membership(
         limit,
         membership,
         ExactRangeOwners::default(),
+        &UnobservedRangeScan,
     )
     .await
 }
@@ -500,13 +502,15 @@ pub(crate) async fn scan_active_range_generation_with_membership(
 ///
 /// Bitmap membership is evaluated in executable-plan order and `limit` is an
 /// accepted-owner threshold, so a bounded physical count stops as soon as the
-/// planner-selected count window has enough verified matches.
+/// planner-selected count window has enough verified matches. `progress` checks
+/// the deadline before each entry and observes the reads.
 pub(crate) async fn count_active_range_generation_with_membership(
     reader: &(impl DbReadOps + Sync),
     handle: &ActiveIndexHandle,
     query: Option<&SecondaryRangeQuery>,
     limit: Option<usize>,
     membership: &[&roaring::RoaringTreemap],
+    progress: &dyn ExactRangeScanProgress,
 ) -> Result<usize> {
     execute_active_range_generation_with_membership(
         reader,
@@ -515,6 +519,7 @@ pub(crate) async fn count_active_range_generation_with_membership(
         limit,
         membership,
         ExactRangeCount::default(),
+        progress,
     )
     .await
 }
@@ -526,6 +531,7 @@ async fn execute_active_range_generation_with_membership<A: ExactRangeAccumulato
     limit: Option<usize>,
     membership: &[&roaring::RoaringTreemap],
     accumulator: A,
+    progress: &dyn ExactRangeScanProgress,
 ) -> Result<A::Output> {
     let Some(definition) = handle.secondary_definition() else {
         return Err(corruption(
@@ -562,6 +568,12 @@ async fn execute_active_range_generation_with_membership<A: ExactRangeAccumulato
         ScopedKey::secondary_lane_prefix(handle.index_id(), handle.generation(), lane),
     );
     let rows = reader.scan_prefix(&prefix, bounds).await?;
+    if let Some(budget) = progress.budget() {
+        budget.record_reads(query_resources::StorageReadUsage {
+            scans: 1,
+            ..Default::default()
+        });
+    }
     consume_active_range_rows(
         reader,
         handle,
@@ -573,6 +585,7 @@ async fn execute_active_range_generation_with_membership<A: ExactRangeAccumulato
         limit,
         membership,
         accumulator,
+        progress,
     )
     .await
 }
@@ -589,8 +602,15 @@ async fn consume_active_range_rows<A: ExactRangeAccumulator>(
     limit: Option<usize>,
     membership: &[&roaring::RoaringTreemap],
     mut accumulator: A,
+    progress: &dyn ExactRangeScanProgress,
 ) -> Result<A::Output> {
-    while let Some(row) = rows.next_exact().await? {
+    loop {
+        // Check before each storage read, including long runs of non-members.
+        progress.checkpoint()?;
+        let Some(row) = rows.next_exact().await? else {
+            break;
+        };
+        progress.entry_visited();
         let IndexKey::Data {
             kind: ScopedKey::SecondaryEntry(key),
             ..
@@ -627,6 +647,8 @@ async fn consume_active_range_rows<A: ExactRangeAccumulator>(
         {
             continue;
         }
+        progress.checkpoint()?;
+        progress.authoritative_reads(1);
         let record = reader
             .get(authoritative_property_key(
                 handle.scope(),
@@ -643,7 +665,7 @@ async fn consume_active_range_rows<A: ExactRangeAccumulator>(
             key_value,
             query,
             &[],
-            &UnobservedRangeScan,
+            progress,
         )?;
         if check != RecordCheck::Admitted {
             continue;
@@ -1236,6 +1258,7 @@ mod tests {
             None,
             &[],
             ExactRangeOwners::default(),
+            &UnobservedRangeScan,
         )
         .await
         .is_err());
@@ -1250,6 +1273,7 @@ mod tests {
             None,
             &[],
             ExactRangeCount::default(),
+            &UnobservedRangeScan,
         )
         .await
         .is_err());
