@@ -806,6 +806,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: crate::config::SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             Ok(IndexOperationStepExecution::new(

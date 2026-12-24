@@ -25,7 +25,7 @@ use crate::search::vector::{ValidatedMetricVector, VectorDimension};
 
 use super::{
     ActiveIndexHandle, IndexEntityId, IndexGenerationId, IndexId, IndexOperationId, IndexStateV2,
-    TextPartition, ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition,
+    TextPartition, ValidatedVectorIndexDefinition,
 };
 
 mod driver;
@@ -37,8 +37,8 @@ pub(crate) mod publication;
 #[cfg(test)]
 pub(crate) use driver::StatusGate;
 pub(crate) use driver::{
-    BulkBuildCommit, OfferedVectorBuild, PublicationBacklog, VectorBuildCache, VectorBuildReports,
-    VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,
+    BulkBuildCommit, OfferedVectorBuild, PreparedVectorStep, PublicationBacklog, VectorBuildCache,
+    VectorBuildReports, VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,
 };
 
 /// Validated vector and its canonical physical-partition identity.
@@ -135,10 +135,12 @@ impl VectorMutationSet {
         self.targets.len()
     }
 
-    /// Classifies one same-snapshot canonical vector record.
+    /// Classifies one same-snapshot canonical vector record whose vector
+    /// `definition` the caller read from that record.
     pub(super) fn include_catalog_entry(
         &mut self,
         entry: super::mutation_catalog::MutationCatalogEntry<'_>,
+        definition: &ValidatedVectorIndexDefinition,
     ) -> Result<usize> {
         let (record, handle) = match entry {
             super::mutation_catalog::MutationCatalogEntry::Building(record) => (record, None),
@@ -150,11 +152,6 @@ impl VectorMutationSet {
                 }
                 (record, Some(handle))
             }
-        };
-        let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
-            return Err(corruption(
-                "vector mutation classifier received another family",
-            ));
         };
         let mode = match handle {
             Some(handle) => VectorMutationMode::Active(handle.clone()),
@@ -365,7 +362,8 @@ mod tests {
     use crate::encoding::v2::values::encode_metadata_value;
     use crate::index_lifecycle::{
         IndexOperationId, IndexRecordV2, IndexRevision, IndexStateTransition, IndexV2MetadataValue,
-        PhysicalGeneration, VectorGenerationDescriptor, VectorPhysicalIdWatermark,
+        PhysicalGeneration, ValidatedDynamicIndexDefinition, VectorGenerationDescriptor,
+        VectorPhysicalIdWatermark,
     };
     use crate::search::vector::{VectorIndex, VectorIndexConfig};
 
@@ -587,6 +585,7 @@ mod tests {
         let hidden = routed
             .include_catalog_entry(
                 super::super::mutation_catalog::MutationCatalogEntry::Building(&building),
+                &definition,
             )
             .unwrap();
         let published = routed
@@ -595,6 +594,7 @@ mod tests {
                     record: &active,
                     handle: &handle,
                 },
+                &definition,
             )
             .unwrap();
         assert_eq!(
@@ -607,7 +607,8 @@ mod tests {
         );
         assert!(matches!(
             routed.include_catalog_entry(
-                super::super::mutation_catalog::MutationCatalogEntry::Building(&active)
+                super::super::mutation_catalog::MutationCatalogEntry::Building(&active),
+                &definition,
             ),
             Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("not building")
         ));
