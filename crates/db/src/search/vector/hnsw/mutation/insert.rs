@@ -9,11 +9,12 @@ use crate::error::HelixDbError;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::index::VectorIndex;
 use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::hnsw::neighbor_set::select_diverse;
 use crate::search::vector::item::Item;
 use crate::search::vector::seam;
 use crate::search::vector::storage::{EntryCandidateLayerRow, VectorWriteRows};
 use crate::search::vector::{
-    encode_item, select_diverse, MeasuredVectorTransaction, VectorIndexMetadata, VectorIndexState,
+    encode_item, MeasuredVectorTransaction, VectorIndexMetadata, VectorIndexState,
 };
 
 use super::cache::{MutationOpCache, MutationScratch};

@@ -13,21 +13,22 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use slatedb::object_store::memory::InMemory;
 use slatedb::IsolationLevel;
 
 use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::hnsw::model::Candidate;
 use crate::search::vector::hnsw::mutation::{
     FreshVectorBuildProof, MutationOpCache, MutationScratch,
 };
 use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
 use crate::search::vector::storage::VectorRows;
+use crate::search::vector::test_support;
 use crate::search::vector::VectorDimension;
 use crate::search::vector::{
-    self, Candidate, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
+    self, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
     VectorGenerationIdentity,
 };
 
@@ -169,14 +170,6 @@ fn index<D: Distance>(dimension: usize) -> VectorIndex<D> {
     )
 }
 
-async fn database(name: &str) -> Arc<slatedb::Db> {
-    Arc::new(
-        slatedb::Db::open(name, Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
-    )
-}
-
 async fn committed_rows(db: &slatedb::Db) -> BTreeMap<bytes::Bytes, bytes::Bytes> {
     let mut rows = db.scan::<std::ops::RangeFull>(..).await.unwrap();
     let mut committed = BTreeMap::new();
@@ -294,7 +287,7 @@ proptest! {
             .iter()
             .map(|(distance, node)| Candidate::try_new(NodeId::from(*node), distance.get()).unwrap())
             .collect::<Vec<_>>();
-        let serial = vector::select_diverse(
+        let serial = vector::hnsw::neighbor_set::select_diverse(
             reference,
             candidates
                 .iter()
@@ -374,9 +367,9 @@ async fn assert_one_thread_build_stores_the_serial_build_rows<D: Distance>() {
             ..config
         };
 
-        let serial = database("bulk-graph-serial").await;
+        let serial = test_support::test_inner_db("bulk-graph-serial").await;
         store_serially(&serial, &index, &source, &config).await;
-        let bulk = database("bulk-graph-one-thread").await;
+        let bulk = test_support::test_inner_db("bulk-graph-one-thread").await;
         let graph = built::<D>(&source, &config, ONE_THREAD);
         assert_graph_contract(&graph);
         store(&bulk, &index, &graph, &source, &config).await;
@@ -423,9 +416,9 @@ async fn concurrent_build_is_symmetric_linked_and_searchable() {
     let graph = built::<Euclidean>(&source, &config, THREADS);
     assert_graph_contract(&graph);
 
-    let bulk = database("bulk-graph-concurrent").await;
+    let bulk = test_support::test_inner_db("bulk-graph-concurrent").await;
     store(&bulk, &index, &graph, &source, &config).await;
-    let serial = database("bulk-graph-concurrent-serial").await;
+    let serial = test_support::test_inner_db("bulk-graph-concurrent-serial").await;
     store_serially(&serial, &index, &source, &config).await;
 
     let metadata = index.get_metadata(bulk.as_ref()).await.unwrap().unwrap();
@@ -465,8 +458,8 @@ async fn concurrent_build_is_symmetric_linked_and_searchable() {
 
     let queries = self::source(8, 200, dimension, config.ml);
     let params = SearchParams::new(10).unwrap();
-    let searchable = crate::search::vector::test_support::TestVectorIndex::<Euclidean>::new(
-        crate::search::vector::test_support::configured_like::<Euclidean>(
+    let searchable = test_support::TestVectorIndex::<Euclidean>::new(
+        test_support::configured_like::<Euclidean>(
             ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
                 .unwrap(),
             &config,
@@ -634,7 +627,7 @@ async fn a_serial_beam_enters_each_entry_point_once() {
         index_name: index.name().to_string(),
         ..config
     };
-    let db = database("bulk-graph-serial-beam-starts").await;
+    let db = test_support::test_inner_db("bulk-graph-serial-beam-starts").await;
     store_serially(&db, &index, &source, &config).await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
@@ -748,9 +741,9 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
         ..config
     };
     let graph = built::<Euclidean>(&source, &config, ONE_THREAD);
-    let bulk = database("bulk-graph-filament").await;
+    let bulk = test_support::test_inner_db("bulk-graph-filament").await;
     store(&bulk, &index, &graph, &source, &config).await;
-    let serial = database("bulk-graph-filament-serial").await;
+    let serial = test_support::test_inner_db("bulk-graph-filament-serial").await;
     store_serially(&serial, &index, &source, &config).await;
     assert!(
         committed_rows(&bulk).await == committed_rows(&serial).await,
@@ -764,8 +757,8 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
         .with_simhash_mode(vector::SimHashMode::Off)
         .with_pre_simhash_sampling_ratio(1.0)
         .unwrap();
-    let searchable = crate::search::vector::test_support::TestVectorIndex::<Euclidean>::new(
-        crate::search::vector::test_support::configured_like::<Euclidean>(
+    let searchable = test_support::TestVectorIndex::<Euclidean>::new(
+        test_support::configured_like::<Euclidean>(
             ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
                 .unwrap(),
             &config,
@@ -834,7 +827,7 @@ async fn link_changes_restage_stored_rows_to_the_unlinked_graph() {
 
     // As pass 3 does: nodes are visited in source order and either stored or
     // unlinked, and a change is restaged only for a source already stored.
-    let restaged = database("bulk-graph-restaged").await;
+    let restaged = test_support::test_inner_db("bulk-graph-restaged").await;
     for node in 0..graph.len() as u32 {
         let transaction = restaged.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
@@ -881,7 +874,7 @@ async fn link_changes_restage_stored_rows_to_the_unlinked_graph() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let direct = database("bulk-graph-direct").await;
+    let direct = test_support::test_inner_db("bulk-graph-direct").await;
     store(&direct, &index, &graph, &source, &config).await;
     assert!(committed_rows(&restaged).await == committed_rows(&direct).await);
     assert_eq!(graph.linked_len(), 400 - unlinked);
@@ -1432,7 +1425,7 @@ async fn staging_rejects_a_vector_of_another_dimension() {
     let source = source(1, 5, 3, config.ml);
     let graph = built::<Euclidean>(&source, &config, ONE_THREAD);
     let index = index::<Euclidean>(3);
-    let db = database("bulk-graph-dimension").await;
+    let db = test_support::test_inner_db("bulk-graph-dimension").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     assert!(index
@@ -1453,7 +1446,7 @@ async fn an_emptied_graph_stages_no_metadata() {
     graph.unlink(0, &mut changes).unwrap();
     graph.unlink(1, &mut changes).unwrap();
     let index = index::<Euclidean>(3);
-    let db = database("bulk-graph-emptied").await;
+    let db = test_support::test_inner_db("bulk-graph-emptied").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index
@@ -1618,7 +1611,7 @@ async fn write_serially<D: Distance>(
 /// Entities of `live` a search for their own vector returns among ten.
 async fn found_by_own_vector<D: Distance>(
     db: &slatedb::Db,
-    index: &crate::search::vector::test_support::TestVectorIndex<D>,
+    index: &test_support::TestVectorIndex<D>,
     live: &Live,
 ) -> usize {
     let params = SearchParams::new(10).unwrap();
@@ -1660,9 +1653,9 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     };
     let graph = built::<Euclidean>(&source, &config, THREADS);
     assert_graph_contract(&graph);
-    let bulk = database("bulk-graph-host").await;
+    let bulk = test_support::test_inner_db("bulk-graph-host").await;
     store(&bulk, &index, &graph, &source, &config).await;
-    let serial = database("bulk-graph-host-serial").await;
+    let serial = test_support::test_inner_db("bulk-graph-host-serial").await;
     store_serially(&serial, &index, &source, &config).await;
 
     let mut live = source
@@ -1731,8 +1724,8 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     let gone = gone.into_iter().collect::<Vec<_>>();
     assert!(deleted.len() > 400 && gone.len() < deleted.len());
 
-    let searchable = crate::search::vector::test_support::TestVectorIndex::<Euclidean>::new(
-        crate::search::vector::test_support::configured_like::<Euclidean>(
+    let searchable = test_support::TestVectorIndex::<Euclidean>::new(
+        test_support::configured_like::<Euclidean>(
             ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
                 .unwrap(),
             &config,

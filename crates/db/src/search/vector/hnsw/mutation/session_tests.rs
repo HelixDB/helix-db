@@ -6,7 +6,6 @@ use super::super::neighbor_row::NeighborRowValue;
 use super::super::test_fixtures::{
     assert_recency_is_consistent, cached_current_neighbors, cached_original_neighbors,
     canonical_neighbor_set, install_dirty_test_neighbors, neighbors, session_identity,
-    session_test_db,
 };
 use super::*;
 use crate::search::vector::distance::Cosine;
@@ -77,7 +76,7 @@ async fn build_session_enforces_every_class_limit_and_payload_ceiling() {
     }
     session.restore_cache(identity, cache);
 
-    let db = session_test_db("vector-build-session-limits").await;
+    let db = test_inner_db("vector-build-session-limits").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     session.enforce_limits(&measured).unwrap();
@@ -109,7 +108,7 @@ async fn failed_session_neighbor_flush_preserves_dirty_state() {
         .unwrap();
     session.restore_cache(identity.clone(), cache);
 
-    let db = session_test_db("vector-build-session-flush-failure").await;
+    let db = test_inner_db("vector-build-session-flush-failure").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::with_hooks(
         &transaction,
@@ -150,7 +149,7 @@ async fn build_session_reuses_upper_beam_neighbor_item_and_simhash_state() {
         &handle,
         Arc::default(),
     );
-    let db = session_test_db("vector-build-session-traversal-reuse").await;
+    let db = test_inner_db("vector-build-session-traversal-reuse").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index
@@ -281,7 +280,7 @@ async fn build_session_budget_charges_entry_overhead_and_evicts_least_recent() {
     for node_id in 1..=5 {
         cache.put_simhash(
             node_id,
-            Some(crate::search::vector::SimHash::from_bits(node_id)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
         );
     }
     // Touching node 1 leaves nodes 2 and 3 as the least recently used.
@@ -296,7 +295,7 @@ async fn build_session_budget_charges_entry_overhead_and_evicts_least_recent() {
         5 * core::mem::size_of::<u64>()
     );
 
-    let db = session_test_db("vector-build-session-byte-budget").await;
+    let db = test_inner_db("vector-build-session-byte-budget").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     session
         .enforce_limits(&MeasuredVectorTransaction::new(&transaction))
@@ -321,7 +320,7 @@ async fn build_session_class_counts_scale_with_the_budget() {
     use crate::encoding::v2::keys::scope::DataScope;
     use crate::search::vector::distance::Cosine;
 
-    let db = session_test_db("vector-build-session-class-counts").await;
+    let db = test_inner_db("vector-build-session-class-counts").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let identity = session_identity(DataScope::LegacyUnscoped, 82);
@@ -334,7 +333,7 @@ async fn build_session_class_counts_scale_with_the_budget() {
         for node_id in 0..u64::try_from(entries).unwrap() {
             cache.put_simhash(
                 node_id,
-                Some(crate::search::vector::SimHash::from_bits(node_id)),
+                Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
             );
         }
         session.restore_cache(identity.clone(), cache);
@@ -763,7 +762,7 @@ async fn build_session_evicts_global_lru_across_namespaces_and_drops_emptied_one
         let mut cache = session.take_cache(identity, 8, 4).unwrap();
         cache.put_simhash(
             node_id,
-            Some(crate::search::vector::SimHash::from_bits(node_id)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
         );
         session.restore_cache(identity.clone(), cache);
     }
@@ -773,7 +772,7 @@ async fn build_session_evicts_global_lru_across_namespaces_and_drops_emptied_one
     let per_simhash = VECTOR_BUILD_SESSION_SIMHASH_OVERHEAD_BYTES + core::mem::size_of::<u64>();
     let budget = 2 * VECTOR_BUILD_SESSION_NAMESPACE_OVERHEAD_BYTES + 4 * per_simhash;
     session.max_payload_bytes = budget;
-    let db = session_test_db("vector-build-session-global-lru").await;
+    let db = test_inner_db("vector-build-session-global-lru").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     session
         .enforce_limits(&MeasuredVectorTransaction::new(&transaction))
@@ -804,7 +803,7 @@ async fn build_session_keeps_only_budgeted_namespaces_of_many_partitions() {
     let mut session = VectorBuildSession::<Cosine>::new(
         NonZeroU64::new(u64::try_from(kept_bytes).unwrap()).unwrap(),
     );
-    let db = session_test_db("vector-build-session-many-partitions").await;
+    let db = test_inner_db("vector-build-session-many-partitions").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let tenant = |tenant: u64| {
@@ -816,7 +815,10 @@ async fn build_session_keeps_only_budgeted_namespaces_of_many_partitions() {
     for id in 0..TENANTS {
         let identity = tenant(id);
         let mut cache = session.take_cache(&identity, 8, 4).unwrap();
-        cache.put_simhash(1, Some(crate::search::vector::SimHash::from_bits(1)));
+        cache.put_simhash(
+            1,
+            Some(crate::search::vector::simhash::SimHash::from_bits(1)),
+        );
         session.restore_cache(identity, cache);
         session.enforce_limits(&measured).unwrap();
     }
@@ -888,7 +890,7 @@ proptest! {
             .build()
             .unwrap()
             .block_on(async {
-                let db = session_test_db("vector-build-session-bookkeeping").await;
+                let db = test_inner_db("vector-build-session-bookkeeping").await;
                 let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
                 let measured = MeasuredVectorTransaction::new(&transaction);
                 let mut session = VectorBuildSession::<Cosine>::new(
@@ -905,7 +907,7 @@ proptest! {
                             mutate_session_namespace(&mut session, namespace, node_id, |cache| {
                                 cache.put_simhash(
                                     node_id,
-                                    Some(crate::search::vector::SimHash::from_bits(node_id)),
+                                    Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
                                 );
                             });
                         }
@@ -971,7 +973,7 @@ async fn build_session_budget_holds_under_hit_and_insert_churn() {
     use crate::search::vector::distance::Cosine;
     type Cache = MutationOpCache<Cosine>;
 
-    let db = session_test_db("vector-build-session-churn").await;
+    let db = test_inner_db("vector-build-session-churn").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let item = Arc::new(Item::<Cosine>::new(vec![1.0, 0.0]));
@@ -1086,7 +1088,7 @@ async fn dirty_rows_survive_eviction_pressure() {
     );
     assert_session_bookkeeping(&session);
 
-    let db = session_test_db("vector-build-session-dirty-pressure").await;
+    let db = test_inner_db("vector-build-session-dirty-pressure").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let budget = VECTOR_BUILD_SESSION_NAMESPACE_OVERHEAD_BYTES

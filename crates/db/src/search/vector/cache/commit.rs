@@ -221,14 +221,23 @@ impl VectorCacheWriteSet {
 }
 
 #[cfg(test)]
-mod contract_tests {
+mod tests {
     use std::num::NonZeroU64;
-    use std::panic::AssertUnwindSafe;
 
+    use bytes::Bytes;
+    use helix_db_testkit::gated_wal::GatedWalStore;
+    use slatedb::object_store::ObjectStore;
+    use slatedb::{DbTransaction, IsolationLevel};
+
+    use super::super::registry::{VectorCacheRegistry, VectorCacheRole};
+    use super::super::store::{
+        VectorMemoryPendingDirtyRows, VectorMemoryStore, VectorMemoryStoreBuilder,
+    };
     use super::*;
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::Cosine;
     use crate::search::vector::{VectorDimension, VectorGenerationIdentity};
+    use std::panic::AssertUnwindSafe;
 
     /// Proves retirement closes the transaction-local physical-write state.
     #[test]
@@ -379,25 +388,6 @@ mod contract_tests {
         );
         txn.rollback();
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use bytes::Bytes;
-    use helix_db_testkit::gated_wal::GatedWalStore;
-    use slatedb::object_store::ObjectStore;
-    use slatedb::{DbTransaction, IsolationLevel};
-
-    use super::super::registry::{VectorCacheRegistry, VectorCacheRole};
-    use super::super::store::{
-        VectorMemoryPendingDirtyRows, VectorMemoryStore, VectorMemoryStoreBuilder,
-    };
-    use super::*;
-    use crate::encoding::keys::scope::DataScope;
-    use crate::search::vector::distance::Cosine;
-    use crate::search::vector::{VectorDimension, VectorGenerationIdentity};
 
     /// Builds a distinct descriptor identity for write-set isolation tests.
     fn handle(generation: u64) -> ValidatedVectorGenerationHandle {

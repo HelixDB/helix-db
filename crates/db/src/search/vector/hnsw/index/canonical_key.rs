@@ -22,7 +22,7 @@ impl<D: Distance> VectorIndex<D> {
     pub(in crate::search::vector) fn canonical_vector_key_from_simhash(
         &self,
         node_id: NodeId,
-        simhash: crate::search::vector::SimHash,
+        simhash: crate::search::vector::simhash::SimHash,
     ) -> CanonicalVectorRowKey {
         let order_code = order_code_from_simhash_bits(simhash.bits());
         self.rows.canonical_vector_row_key(node_id, order_code)
@@ -53,7 +53,7 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
-        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
         context: &'static str,
     ) -> Result<SimHashReadStats, HelixDbError> {
         self.memory_access
@@ -79,7 +79,7 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
-        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
         context: &'static str,
     ) -> Result<(Vec<Option<CanonicalVectorRowKey>>, SimHashReadStats), HelixDbError> {
         let stats = self
@@ -116,7 +116,7 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
-        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
         context: &'static str,
     ) -> Result<(Vec<CanonicalVectorRowKey>, SimHashReadStats), HelixDbError> {
         let stats = self

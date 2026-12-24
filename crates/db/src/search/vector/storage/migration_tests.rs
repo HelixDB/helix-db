@@ -8,8 +8,8 @@ use std::sync::Arc;
 use slatedb::object_store::memory::InMemory;
 use slatedb::IsolationLevel;
 
-use super::super::contract_tests::legacy_definition;
 use super::super::tests::database;
+use super::super::tests::legacy_definition;
 use super::super::VectorRowKeyspace;
 use super::*;
 use crate::encoding::keys::scope::DataScope;

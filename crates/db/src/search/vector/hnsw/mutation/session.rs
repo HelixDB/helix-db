@@ -408,7 +408,7 @@ impl<D: Distance> VectorBuildSession<D> {
         for node_id in 0..simhashes {
             cache.put_simhash(
                 node_id,
-                Some(crate::search::vector::SimHash::from_bits(node_id)),
+                Some(crate::search::vector::simhash::SimHash::from_bits(node_id)),
             );
         }
         session.restore_cache(identity, cache);
