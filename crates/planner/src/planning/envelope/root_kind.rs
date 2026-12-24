@@ -68,6 +68,7 @@ pub(super) fn ast_root_kind(root: &AstNode) -> &'static str {
         AstNode::EdgeProperties { .. } => "edge_properties",
         AstNode::CreateIndex { .. } => "create_index",
         AstNode::DropIndex { .. } => "drop_index",
+        AstNode::GetIndexBuild { .. } => "get_index_build",
         AstNode::GetIndexOperation { .. } => "get_index_operation",
         AstNode::RetryIndexOperation { .. } => "retry_index_operation",
         AstNode::AbortIndexOperation { .. } => "abort_index_operation",
