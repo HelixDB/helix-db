@@ -26,7 +26,6 @@ use crate::search::vector::distance::{Cosine, Distance};
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
 use crate::search::vector::hnsw::restricted::{RestrictedSearchStats, FILTERED_BEAM_PERCENT};
 use crate::search::vector::hnsw::search::SearchStats;
-use crate::search::vector::hnsw::search::{SearchObserver, SearchSession};
 use crate::search::vector::{
     generation, MeasuredVectorTransaction, RestrictedVectorCandidates, SearchParams, SearchResult,
     ValidatedVectorGenerationHandle, VectorBuildSession, VectorDimension, VectorGenerationIdentity,
@@ -185,9 +184,10 @@ impl<D: Distance> std::ops::Deref for TestVectorIndex<D> {
 }
 
 impl<D: Distance> TestVectorIndex<D> {
-    /// Makes the index of `handle`, with a projection registry of its own.
+    /// Makes the index of `handle`, with a projection registry of its own
+    /// and an armed seam, so its searches can be observed.
     pub(crate) fn new(handle: ValidatedVectorGenerationHandle) -> Self {
-        let index = VectorIndex::from_generation(&handle, Default::default());
+        let index = VectorIndex::from_generation(&handle, Default::default()).with_armed_seam();
         Self { handle, index }
     }
 
@@ -231,8 +231,9 @@ impl<D: Distance> TestVectorIndex<D> {
             .await
     }
 
-    /// Opens the row and runs the production traversal while collecting its
-    /// diagnostics.
+    /// Opens the row and runs [`VectorIndex::search_proven`] while the
+    /// index seam observes it, returning the counters of its layer-0 pass.
+    /// A search with no layer-0 pass returns the empty snapshot.
     pub(crate) async fn search_with_stats(
         &self,
         read: &(impl DbReadOps + Send + Sync),
@@ -240,11 +241,13 @@ impl<D: Distance> TestVectorIndex<D> {
         params: &SearchParams,
     ) -> Result<(Vec<SearchResult>, SearchStats), HelixDbError> {
         let metadata = self.open(read).await?;
-        let mut stats = SearchStats::default();
-        let results = SearchSession::new(&self.index, read, SearchObserver::collecting(&mut stats))
-            .run_proven(&metadata, query, params)
-            .await?;
-        Ok((results, stats))
+        self.index.seam().observe_searches();
+        let results = self
+            .index
+            .search_proven(read, &metadata, query, params)
+            .await;
+        let stats = self.index.seam().take_search_stats();
+        Ok((results?, stats))
     }
 
     /// Opens the row and runs [`VectorIndex::search_restricted_proven`].
