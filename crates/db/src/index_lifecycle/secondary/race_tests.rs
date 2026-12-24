@@ -2,7 +2,8 @@
 //!
 //! Values are padded so that a few hundred rows outgrow the buffer. Both
 //! serving paths must return what checking every row would, in index order,
-//! whether or not the driver's scan was opened again part way.
+//! whether or not the driver's scan was opened again part way, by the race or
+//! because an equality is checked beside a wide range.
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,14 +16,15 @@ use crate::config::SecondaryIndexDefinition;
 use crate::encoding::v2::values::property::encode_properties;
 use crate::query_resources::Budget;
 
-/// One element: its driver value, `tie`, padded to `width`, and its raced
-/// `age`.
+/// One element: its driver value, `tie`, padded to `width`, its raced `age`,
+/// and whether it is `held` by the index on `tenant`, with a value of its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Row {
     id: u64,
     tie: u16,
     width: usize,
     age: i64,
+    held: bool,
 }
 
 impl Row {
@@ -31,12 +33,23 @@ impl Row {
     }
 }
 
-/// A query for the elements whose `tie` is in `ties` and whose `age` is in
-/// every range of `ages`, each of which is raced.
+/// What a query asks of `tenant`. No index holds the rows without one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tenant {
+    Any,
+    /// None, checked on the record of every row in the ranges.
+    Null,
+    /// None, skipping the rows the index on `tenant` holds once it is read.
+    NullSkippingHeld,
+}
+
+/// A query for the elements whose `tie` is in `ties`, whose `age` is in every
+/// range of `ages`, each of which is raced, and which `tenant` admits.
 #[derive(Debug, Clone)]
 struct Wanted {
     ties: RangeInclusive<u16>,
     ages: Vec<RangeInclusive<i64>>,
+    tenant: Tenant,
 }
 
 impl Wanted {
@@ -45,16 +58,23 @@ impl Wanted {
         Self {
             ties: 0..=9_999,
             ages: vec![i64::MIN..=age],
+            tenant: Tenant::Any,
         }
+    }
+
+    fn with_tenant(self, tenant: Tenant) -> Self {
+        Self { tenant, ..self }
     }
 }
 
-/// Elements range-indexed on `name`, which drives, and `age`, which is raced.
-/// The two indexes have opposite directions, so each has its own lane.
+/// Elements range-indexed on `name`, which drives, and `age`, which is raced,
+/// and equality-indexed on `tenant`. The two range indexes have opposite
+/// directions, so each has its own lane.
 struct Elements {
     db: slatedb::Db,
     name: ActiveIndexHandle,
     age: ActiveIndexHandle,
+    tenant: ActiveIndexHandle,
 }
 
 impl Elements {
@@ -78,6 +98,20 @@ impl Elements {
         let elements = Self {
             name: active_read_handle(&db, definition("name", direction)).await,
             age: active_read_handle(&db, definition("age", opposite)).await,
+            // Unique, so each row's entry is a storage row of its own.
+            tenant: active_read_handle(
+                &db,
+                match kind {
+                    IndexElementKind::Node => {
+                        SecondaryIndexDefinition::node_unique_equality("Post", "tenant")
+                    }
+                    IndexElementKind::Edge => {
+                        SecondaryIndexDefinition::edge_unique_equality("LINK", "tenant")
+                    }
+                }
+                .unwrap(),
+            )
+            .await,
             db,
         };
         let mut batch = slatedb::WriteBatch::new();
@@ -91,23 +125,27 @@ impl Elements {
         elements
     }
 
-    /// The driver entry, the raced entry and the record of `row`.
-    fn stored(&self, row: Row) -> [(Bytes, Bytes); 3] {
+    /// The driver entry, the raced entry and the record of `row`, and its
+    /// `tenant` entry if it has one.
+    fn stored(&self, row: Row) -> Vec<(Bytes, Bytes)> {
         let id = IndexEntityId::new(row.id);
-        let entry = |handle: &ActiveIndexHandle, value: &PropertyValue| {
-            let definition = handle.secondary_definition().unwrap();
+        let range = |handle: &ActiveIndexHandle, value: &PropertyValue| {
             let RangeValueProjection::Indexed(value) =
                 project_range_value(value, storage_direction(handle))
             else {
                 panic!("test values are indexable");
             };
+            CanonicalSecondaryValue::range(value)
+        };
+        let entry = |handle: &ActiveIndexHandle, value: CanonicalSecondaryValue| {
+            let definition = handle.secondary_definition().unwrap();
             (
                 secondary_entry_key(
                     handle.scope(),
                     handle.index_id(),
                     handle.generation(),
                     definition,
-                    CanonicalSecondaryValue::range(value),
+                    value,
                     id,
                 )
                 .unwrap(),
@@ -120,9 +158,10 @@ impl Elements {
             )
         };
         let definition = self.name.secondary_definition().unwrap();
+        let tenant = row.held.then(|| format!("tenant-{}", row.id));
         [
-            entry(&self.name, &row.name()),
-            entry(&self.age, &PropertyValue::I64(row.age)),
+            entry(&self.name, range(&self.name, &row.name())),
+            entry(&self.age, range(&self.age, &PropertyValue::I64(row.age))),
             (
                 authoritative_property_key(
                     self.name.scope(),
@@ -131,13 +170,30 @@ impl Elements {
                         id,
                     },
                 ),
-                encode_properties(&[
-                    Property::string("$label", definition.label().as_str()),
-                    Property::new("name", row.name()),
-                    Property::new("age", PropertyValue::I64(row.age)),
-                ]),
+                encode_properties(
+                    &[
+                        Property::string("$label", definition.label().as_str()),
+                        Property::new("name", row.name()),
+                        Property::new("age", PropertyValue::I64(row.age)),
+                    ]
+                    .into_iter()
+                    .chain(
+                        tenant
+                            .iter()
+                            .map(|tenant| Property::string("tenant", tenant.as_str())),
+                    )
+                    .collect::<Vec<_>>(),
+                ),
             ),
         ]
+        .into_iter()
+        .chain(tenant.iter().map(|tenant| {
+            entry(
+                &self.tenant,
+                CanonicalSecondaryValue::equality_string(tenant),
+            )
+        }))
+        .collect()
     }
 
     /// The `wanted` rows, checked one by one, in the order `iteration` serves
@@ -153,6 +209,7 @@ impl Elements {
             .filter(|row| {
                 wanted.ties.contains(&row.tie)
                     && wanted.ages.iter().all(|ages| ages.contains(&row.age))
+                    && (wanted.tenant == Tenant::Any || !row.held)
             })
             .collect::<Vec<_>>();
         let ascending = (storage_direction(&self.name) == StorageRangeIndexDirection::Asc)
@@ -191,16 +248,20 @@ impl Elements {
                     iteration,
                     limit,
                     &[],
-                    &self.raced(&wanted.ages),
+                    &self.residual(wanted),
                     progress,
                 )
                 .await
             }
             Path::Cursor => {
-                let mut cursor =
-                    OrderedRangeCursor::open(reader, self.name.clone(), Some(query), iteration)
-                        .await?
-                        .with_residual(self.raced(&wanted.ages));
+                let mut cursor = OrderedRangeCursor::open(
+                    reader,
+                    self.name.clone(),
+                    Some(query),
+                    iteration,
+                    self.residual(wanted),
+                )
+                .await?;
                 let mut served = Vec::new();
                 while served.len() < limit.unwrap_or(usize::MAX) {
                     let Some(id) = cursor.next(reader, None, progress).await? else {
@@ -213,8 +274,24 @@ impl Elements {
         }
     }
 
-    fn raced(&self, ages: &[RangeInclusive<i64>]) -> Vec<ResidualCheck> {
-        ages.iter()
+    /// The `wanted` checks beside `name`: its raced ages, and its tenant.
+    fn residual(&self, wanted: &Wanted) -> Vec<ResidualCheck> {
+        let null = || ResidualEquality::new("tenant", PropertyValue::Null).unwrap();
+        let tenant = match wanted.tenant {
+            Tenant::Any => None,
+            Tenant::Null => Some(null()),
+            Tenant::NullSkippingHeld => Some(
+                null()
+                    .skipping_rows_of(EqualityLane {
+                        handle: self.tenant.clone(),
+                        compatibility: ReaderStorageCompatibility::Current,
+                    })
+                    .unwrap(),
+            ),
+        };
+        wanted
+            .ages
+            .iter()
             .map(|ages| {
                 ResidualCheck::Range(
                     ResidualRange::new(
@@ -233,6 +310,7 @@ impl Elements {
                     .unwrap(),
                 )
             })
+            .chain(tenant.map(ResidualCheck::Equality))
             .collect()
     }
 }
@@ -302,15 +380,18 @@ impl ExactRangeScanProgress for Observed {
     }
 }
 
-/// `count` rows in ties of seven, with ages equal to their position.
+/// `count` rows in ties of seven, with ages equal to their position, two in
+/// three of them held.
 fn tied_rows(count: u64, width: usize) -> Vec<Row> {
     (0..count)
         .map(|at| Row {
             // Scattered IDs, so neither index is in the order of the other.
-            id: at * 7919 % 10_007 + 1,
+            // The first is 0, so an unpadded range starts at its first key.
+            id: at * 7919 % 10_007,
             tie: u16::try_from(at / 7).unwrap(),
             width,
             age: i64::try_from(at).unwrap(),
+            held: at % 3 != 0,
         })
         .collect()
 }
@@ -431,8 +512,15 @@ async fn buffered_drivers_are_not_read_again() {
 /// writes and no write committed after it began.
 #[tokio::test]
 async fn a_reopened_driver_reads_the_same_transaction_view() {
-    let rows = tied_rows(200, 8_000);
-    for (path, iteration) in SERVED {
+    for ((path, iteration), (count, tenant)) in SERVED.into_iter().flat_map(|served| {
+        [
+            (served, (200, Tenant::Any)),
+            // More than 256 of these lie past the race's buffer.
+            (served, (420, Tenant::Null)),
+        ]
+    }) {
+        let rows = tied_rows(count, 8_000);
+        let wanted = Wanted::aged_up_to(i64::MAX).with_tenant(tenant);
         let elements = Elements::new(IndexElementKind::Node, RangeIndexDirection::Asc, &rows).await;
         let transaction = elements
             .db
@@ -443,7 +531,8 @@ async fn a_reopened_driver_reads_the_same_transaction_view() {
         let mut view = Vec::new();
         for (at, &row) in rows.iter().enumerate() {
             let moved = Row {
-                tie: 28 - row.tie,
+                tie: rows[rows.len() - 1].tie - row.tie,
+                held: !row.held,
                 ..row
             };
             if at % 5 == 0 || at % 7 == 0 {
@@ -479,26 +568,15 @@ async fn a_reopened_driver_reads_the_same_transaction_view() {
         }
         elements.db.write(later).await.unwrap();
 
-        let limit = 3 * 1024 * 1024;
+        let limit = 64 * 1024 * 1024;
         let progress = Observed::new(Some(limit));
         assert_eq!(
             elements
-                .serve(
-                    &transaction,
-                    path,
-                    iteration,
-                    &Wanted::aged_up_to(i64::MAX),
-                    None,
-                    &progress
-                )
+                .serve(&transaction, path, iteration, &wanted, None, &progress)
                 .await
                 .unwrap(),
-            elements.filtered(
-                view.iter().copied(),
-                &Wanted::aged_up_to(i64::MAX),
-                iteration
-            ),
-            "{path:?} {iteration:?}"
+            elements.filtered(view.iter().copied(), &wanted, iteration),
+            "{path:?} {iteration:?} {tenant:?}"
         );
         assert!(progress.released(limit));
         assert!(
@@ -522,11 +600,15 @@ async fn a_reopened_cursor_does_not_see_rows_written_while_it_is_consumed() {
             .begin(slatedb::IsolationLevel::Snapshot)
             .unwrap();
         let progress = Observed::new(Some(3 * 1024 * 1024));
-        let mut cursor =
-            OrderedRangeCursor::open(&transaction, elements.name.clone(), None, iteration)
-                .await
-                .unwrap()
-                .with_residual(elements.raced(&[i64::MIN..=i64::MAX]));
+        let mut cursor = OrderedRangeCursor::open(
+            &transaction,
+            elements.name.clone(),
+            None,
+            iteration,
+            elements.residual(&Wanted::aged_up_to(i64::MAX)),
+        )
+        .await
+        .unwrap();
         let mut served = vec![cursor
             .next(&transaction, None, &progress)
             .await
@@ -557,44 +639,169 @@ async fn a_reopened_cursor_does_not_see_rows_written_while_it_is_consumed() {
     elements.db.close().await.unwrap();
 }
 
-/// A deadline at any checkpoint of a race that outgrows its buffer ends the
-/// query and releases what it admitted.
+/// A deadline at any checkpoint of a scan whose race outgrows its buffer, or
+/// that is opened again after its race, ends the query and releases what it
+/// admitted.
 #[tokio::test]
 async fn every_checkpoint_of_a_reopened_race_can_cancel_it() {
-    // 18 of these 20 driver entries fill the buffer.
-    let rows = tied_rows(20, 60_000);
-    let elements = Elements::new(IndexElementKind::Node, RangeIndexDirection::Asc, &rows).await;
-    let limit = 3 * 1024 * 1024;
-    for (path, iteration) in SERVED {
-        let mut checkpoints = 0;
-        loop {
-            let progress = Observed::new(Some(limit));
-            progress.checkpoints.store(checkpoints, Ordering::Relaxed);
-            let served = elements
-                .serve(
-                    &elements.db,
-                    path,
-                    iteration,
-                    &Wanted::aged_up_to(i64::MAX),
-                    None,
-                    &progress,
-                )
-                .await;
-            assert!(
-                progress.released(limit),
-                "{path:?} {iteration:?} {checkpoints}"
-            );
-            let Err(error) = served else {
-                assert_eq!(progress.entries(), 20 + 20 + 2);
-                // Each entry read was preceded by its own checkpoint.
-                assert!(checkpoints >= progress.entries());
-                break;
-            };
-            assert!(matches!(error, HelixDbError::QueryDeadlineExceeded));
-            checkpoints += 1;
+    let limit = 64 * 1024 * 1024;
+    // 18 of 20 driver entries fill the buffer.
+    let few = tied_rows(20, 60_000);
+    for (rows, age, tenant, entries, step) in [
+        (few.clone(), i64::MAX, Tenant::Any, 20 + 20 + 2, 1),
+        (few, i64::MAX, Tenant::Null, 20 + 20 + 2, 1),
+        // The race ends with the buffer's 261 entries, and the next one opens
+        // the last 8 again.
+        (tied_rows(270, 0), 259, Tenant::Null, 270 + 260, 7),
+        // 131 fill the buffer, and more than 256 follow.
+        (
+            tied_rows(400, 8_000),
+            i64::MAX,
+            Tenant::Null,
+            400 + 400 + 269,
+            61,
+        ),
+    ] {
+        let elements = Elements::new(IndexElementKind::Node, RangeIndexDirection::Asc, &rows).await;
+        let wanted = Wanted::aged_up_to(age).with_tenant(tenant);
+        for (path, iteration) in SERVED {
+            for checkpoints in (0..).step_by(step) {
+                let progress = Observed::new(Some(limit));
+                progress.checkpoints.store(checkpoints, Ordering::Relaxed);
+                let served = elements
+                    .serve(&elements.db, path, iteration, &wanted, None, &progress)
+                    .await;
+                let case = format!("{tenant:?} {path:?} {iteration:?} {checkpoints}");
+                assert!(progress.released(limit), "{case}");
+                match served {
+                    Ok(served) => {
+                        assert_eq!(
+                            served,
+                            elements.filtered(rows.iter().copied(), &wanted, iteration),
+                            "{case}"
+                        );
+                        assert_eq!(progress.entries(), entries, "{case}");
+                        // Each entry read was preceded by its own checkpoint.
+                        assert!(checkpoints >= entries, "{case}");
+                        break;
+                    }
+                    Err(error) => {
+                        assert!(matches!(error, HelixDbError::QueryDeadlineExceeded));
+                    }
+                }
+            }
         }
+        elements.db.close().await.unwrap();
+    }
+}
+
+/// A budget that any part of a reopened race beside an equality does not fit
+/// ends the query and releases what it admitted. One that fits serves every
+/// row.
+#[tokio::test]
+async fn a_reopened_race_beside_an_equality_fails_when_memory_runs_out() {
+    // 131 of these 400 driver entries fill the buffer.
+    let rows = tied_rows(400, 8_000);
+    let elements = Elements::new(IndexElementKind::Edge, RangeIndexDirection::Desc, &rows).await;
+    let wanted = Wanted::aged_up_to(i64::MAX).with_tenant(Tenant::NullSkippingHeld);
+    for (path, iteration) in SERVED {
+        let (mut failed, mut ended) = (0, 0);
+        for limit in (0..=8 * 1024 * 1024).step_by(256 * 1024) {
+            let progress = Observed::new(Some(limit));
+            let served = elements
+                .serve(&elements.db, path, iteration, &wanted, None, &progress)
+                .await;
+            assert!(progress.released(limit), "{path:?} {iteration:?} {limit}");
+            match served {
+                Ok(served) => {
+                    assert_eq!(
+                        served,
+                        elements.filtered(rows.iter().copied(), &wanted, iteration),
+                        "{path:?} {iteration:?} {limit}"
+                    );
+                    ended += 1;
+                }
+                Err(error) => {
+                    assert!(matches!(error, HelixDbError::QueryMemoryLimitExceeded));
+                    failed += 1;
+                }
+            }
+        }
+        // The buffer alone needs 1 MiB.
+        assert!(failed > 4 && ended > 0, "{failed} failed, {ended} ended");
     }
     elements.db.close().await.unwrap();
+}
+
+/// Beside an equality, a driver of more than 256 entries is opened again once,
+/// whether its race outgrew the buffer or ended before or after that many
+/// entries, and only a race that outgrew the buffer reads entries twice. One
+/// that ended with the range opens nothing again, and neither does a range
+/// without an equality whose race fits the buffer.
+#[tokio::test]
+async fn a_raced_driver_beside_an_equality_is_opened_again_once() {
+    // 131 of the 500 large driver entries fill the buffer, which holds all of
+    // the 600 small ones.
+    for (rows, cases) in [
+        (
+            tied_rows(500, 8_000),
+            vec![
+                (i64::MAX, Tenant::Null, 500 + 500 + 369, [1, 1]),
+                (299, Tenant::Null, 301 + 300 + 369, [1, 1]),
+                // Its race reads fewer than 256 entries, and more follow.
+                (199, Tenant::Null, 201 + 200 + 369, [1, 1]),
+                (99, Tenant::Null, 500 + 100, [1, 1]),
+                (i64::MAX, Tenant::Any, 500 + 500 + 369, [1, 1]),
+                (99, Tenant::Any, 500 + 100, [0, 0]),
+            ],
+        ),
+        (
+            tied_rows(600, 0),
+            vec![
+                (i64::MAX, Tenant::Null, 600 + 600, [0, 0]),
+                (598, Tenant::Null, 600 + 599, [0, 0]),
+                // Reversed, the entry that would open the range again holds
+                // its first key, so nothing is left to open.
+                (597, Tenant::Null, 600 + 598, [1, 0]),
+                (299, Tenant::Null, 600 + 300, [1, 1]),
+                (99, Tenant::Null, 600 + 100, [1, 1]),
+                (299, Tenant::Any, 600 + 300, [0, 0]),
+            ],
+        ),
+    ] {
+        for kind in [IndexElementKind::Node, IndexElementKind::Edge] {
+            let elements = Elements::new(kind, RangeIndexDirection::Asc, &rows).await;
+            for &(age, tenant, entries, [forward, reverse]) in &cases {
+                let wanted = Wanted::aged_up_to(age).with_tenant(tenant);
+                for (path, iteration) in SERVED {
+                    let case = format!(
+                        "{kind:?} {} rows, {age} {tenant:?} {path:?} {iteration:?}",
+                        rows.len()
+                    );
+                    let progress = Observed::new(Some(64 * 1024 * 1024));
+                    assert_eq!(
+                        elements
+                            .serve(&elements.db, path, iteration, &wanted, None, &progress)
+                            .await
+                            .unwrap(),
+                        elements.filtered(rows.iter().copied(), &wanted, iteration),
+                        "{case}"
+                    );
+                    assert_eq!(progress.entries(), entries, "{case}");
+                    let opened = match iteration {
+                        Forward => forward,
+                        Reverse => reverse,
+                    };
+                    assert_eq!(
+                        progress.budget.as_ref().unwrap().reads().scans,
+                        opened,
+                        "{case}"
+                    );
+                }
+            }
+            elements.db.close().await.unwrap();
+        }
+    }
 }
 
 /// A cursor whose race fails serves nothing more, rather than the rows it had
@@ -605,16 +812,25 @@ async fn a_cursor_whose_race_fails_serves_no_partial_range() {
     let rows = tied_rows(20, 60_000);
     let elements = Elements::new(IndexElementKind::Node, RangeIndexDirection::Asc, &rows).await;
     let limit = 3 * 1024 * 1024;
-    for iteration in [Forward, Reverse] {
+    for (iteration, tenant) in [
+        (Forward, Tenant::Any),
+        (Reverse, Tenant::Any),
+        (Forward, Tenant::Null),
+        (Reverse, Tenant::Null),
+    ] {
         // The race opens one raced scan, reads two indexes of 20 entries and
         // the end of the driver, and opens the rest of the driver again.
         for checkpoints in 0..1 + 2 * 20 + 1 + 1 {
             let progress = Observed::new(Some(limit));
-            let mut cursor =
-                OrderedRangeCursor::open(&elements.db, elements.name.clone(), None, iteration)
-                    .await
-                    .unwrap()
-                    .with_residual(elements.raced(&[i64::MIN..=i64::MAX]));
+            let mut cursor = OrderedRangeCursor::open(
+                &elements.db,
+                elements.name.clone(),
+                None,
+                iteration,
+                elements.residual(&Wanted::aged_up_to(i64::MAX).with_tenant(tenant)),
+            )
+            .await
+            .unwrap();
             progress.checkpoints.store(checkpoints, Ordering::Relaxed);
             let error = cursor
                 .next(&elements.db, None, &progress)
@@ -645,7 +861,7 @@ async fn corrupt_entries_past_the_buffer_fail_the_query() {
             Forward => rows[199],
             Reverse => rows[0],
         };
-        let [(entry, _), _, _] = elements.stored(last);
+        let entry = elements.stored(last)[0].0.clone();
         elements.db.put(entry, b"corrupt").await.unwrap();
         let progress = Observed::new(Some(limit));
         elements
@@ -666,20 +882,27 @@ async fn corrupt_entries_past_the_buffer_fail_the_query() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Random ties, widths, ranges, directions, limits, budgets and
+    /// Random ties, widths, ranges, tenants, directions, limits, budgets and
     /// uncommitted writes serve what checking every row does, rows whose
-    /// record is gone excepted. Most cases have enough rows, of 30 KB on
-    /// average, for a wide driver range to outgrow the buffer.
+    /// record is gone excepted. Most cases have enough rows for a wide driver
+    /// range to outgrow the buffer, and half of them more than 256 rows past
+    /// it. Records read together beside an equality may not fit the budget.
     #[test]
     fn raced_ranges_serve_the_rows_a_per_row_filter_keeps(
-        rows in prop_oneof![1 => 1_usize..20, 3 => 100_usize..160].prop_flat_map(|count| {
-            proptest::collection::vec(
-                (0_u16..12, 0_i64..60, proptest::bool::weighted(0.1), any::<bool>()),
-                count,
-            )
-        }),
+        rows in prop_oneof![1 => 1_usize..20, 3 => 100_usize..160, 4 => 420_usize..600]
+            .prop_flat_map(|count| {
+                proptest::collection::vec(
+                    (
+                        (0_u16..12, 0_i64..60),
+                        proptest::bool::weighted(0.1),
+                        any::<bool>(),
+                        any::<bool>(),
+                    ),
+                    count,
+                )
+            }),
         edges in any::<bool>(),
         descending in any::<bool>(),
         ties in (0_u16..4, 2_u16..12).prop_map(|(first, more)| first..=first + more),
@@ -687,24 +910,33 @@ proptest! {
             (0_i64..10, 20_i64..70).prop_map(|(first, more)| first..=first + more),
             1..3,
         ),
-        limit in proptest::option::of(1_usize..40),
+        tenant in proptest::sample::select(vec![
+            Tenant::Any,
+            Tenant::Null,
+            Tenant::NullSkippingHeld,
+        ]),
+        limit in proptest::option::of(prop_oneof![1_usize..40, 40_usize..400]),
         budget in proptest::sample::select(vec![None, Some(3 * 512 * 1024)]),
     ) {
+        // Wide enough for the buffer to hold some 140 entries on
+        // average, however many rows there are.
+        let scale = if rows.len() > 160 { 4 } else { 1 };
         let rows = rows
             .into_iter()
             .enumerate()
-            .map(|(at, (tie, age, stale, uncommitted))| {
+            .map(|(at, ((tie, age), stale, uncommitted, held))| {
                 let row = Row {
-                    id: u64::try_from(at).unwrap() * 7919 % 10_007 + 1,
+                    id: u64::try_from(at).unwrap() * 7919 % 10_007,
                     tie,
                     // One width per value, so rows of one tie share it.
-                    width: [0, 20_000, 40_000, 60_000][usize::from(tie) % 4],
+                    width: [0, 20_000, 40_000, 60_000][usize::from(tie) % 4] / scale,
                     age,
+                    held,
                 };
                 (row, stale, uncommitted)
             })
             .collect::<Vec<_>>();
-        let wanted = Wanted { ties, ages };
+        let wanted = Wanted { ties, ages, tenant };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let elements = Elements::new(
                 if edges { IndexElementKind::Edge } else { IndexElementKind::Node },
@@ -740,12 +972,17 @@ proptest! {
                 let progress = Observed::new(budget);
                 let served = elements
                     .serve(&transaction, path, iteration, &wanted, limit, &progress)
-                    .await
-                    .unwrap();
+                    .await;
+                assert!(budget.is_none_or(|budget| progress.released(budget)));
+                if budget.is_some()
+                    && tenant != Tenant::Any
+                    && matches!(served, Err(HelixDbError::QueryMemoryLimitExceeded))
+                {
+                    continue;
+                }
                 let mut expected = elements.filtered(live.clone(), &wanted, iteration);
                 expected.truncate(limit.unwrap_or(usize::MAX));
-                assert_eq!(served, expected, "{path:?} {iteration:?}");
-                assert!(budget.is_none_or(|budget| progress.released(budget)));
+                assert_eq!(served.unwrap(), expected, "{path:?} {iteration:?}");
             }
             drop(transaction);
             elements.db.close().await.unwrap();
