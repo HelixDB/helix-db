@@ -157,7 +157,7 @@ pub(crate) use benchmarks::{
 #[doc(hidden)]
 pub use benchmarks::{
     VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-    VectorBatchBenchmarkMetric, VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
+    VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
 };
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
@@ -812,10 +812,9 @@ pub(crate) fn decode_item_borrowed<'a, D: Distance>(
             actual: vector.len(),
         });
     }
-    let vector =
-        ValidatedMetricVector::try_new(vector, D::SEMANTICS.distance_metric(), expected_dimension)
-            .map_err(VectorItemDecodeError::from)?
-            .into_values();
+    let vector = ValidatedMetricVector::try_new(vector, D::SEMANTICS.metric(), expected_dimension)
+        .map_err(VectorItemDecodeError::from)?
+        .into_values();
 
     let expected_header = D::new_header(&vector);
     if bytemuck::bytes_of(&header) != bytemuck::bytes_of(&expected_header) {

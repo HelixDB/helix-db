@@ -8,6 +8,7 @@ use crate::search::vector::{
     item::Item,
     spaces::simple::{dot_product, euclidean_distance},
     unaligned_vector::UnalignedVector,
+    VectorDistanceMetric,
 };
 
 /// The Euclidean distance between two points in Euclidean space
@@ -36,15 +37,11 @@ impl Distance for Euclidean {
     type Header = NodeHeaderEuclidean;
 
     const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
-        metric: vector_values::ActiveMetricKind::Euclidean,
+        metric: VectorDistanceMetric::Euclidean,
         codec: vector_values::ActiveVectorCodec::F32V1,
         score: vector_values::ActiveScoreSemantic::SquaredEuclideanF32V1,
         cosine_norm: None,
     };
-
-    fn name() -> &'static str {
-        "euclidean"
-    }
 
     fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderEuclidean { bias: 0.0 }

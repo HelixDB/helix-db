@@ -817,7 +817,7 @@ impl<D: Distance> VectorIndex<D> {
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let query_vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(query),
-            D::SEMANTICS.distance_metric(),
+            D::SEMANTICS.metric(),
             dimension,
         )
         .map_err(HelixDbError::from)?;

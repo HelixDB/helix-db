@@ -389,43 +389,18 @@ impl ValidatedVectorGenerationHandle {
             return Err(VectorGenerationValidationError::DescriptorMismatch);
         }
         let semantics = D::SEMANTICS;
-        let metric = match semantics.metric() {
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
-                VectorDistanceMetric::Cosine
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Euclidean => {
-                VectorDistanceMetric::Euclidean
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Manhattan => {
-                VectorDistanceMetric::Manhattan
-            }
-        };
+        let metric = semantics.metric();
         let codec = match semantics.codec() {
             crate::encoding::v2::values::indexes::vector::ActiveVectorCodec::F32V1 => {
                 crate::index_lifecycle::ActiveVectorCodecV2::F32V1
             }
         };
-        let score_semantic = match semantics.score() {
-            crate::encoding::v2::values::indexes::vector::ActiveScoreSemantic::CosineHalfF32V1 => {
-                crate::index_lifecycle::VectorScoreSemanticV2::CosineHalfF32V1
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveScoreSemantic::SquaredEuclideanF32V1 => {
-                crate::index_lifecycle::VectorScoreSemanticV2::SquaredEuclideanF32V1
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveScoreSemantic::ManhattanF32V1 => {
-                crate::index_lifecycle::VectorScoreSemanticV2::ManhattanF32V1
-            }
-        };
-        let cosine_norm_policy = match semantics.cosine_norm() {
-            Some(
-                crate::encoding::v2::values::indexes::vector::CosineNormPolicyId::RejectZeroScaledL2V1,
-            ) => crate::index_lifecycle::CosineNormPolicyV2::RejectZeroScaledL2V1,
-            None => crate::index_lifecycle::CosineNormPolicyV2::NotApplicable,
-        };
         if metric != descriptor.metric()
             || codec != descriptor.codec()
-            || score_semantic != descriptor.score_semantic()
-            || cosine_norm_policy != descriptor.cosine_norm_policy()
+            || crate::index_lifecycle::VectorScoreSemanticV2::from(semantics.score())
+                != descriptor.score_semantic()
+            || crate::index_lifecycle::CosineNormPolicyV2::from(semantics.cosine_norm())
+                != descriptor.cosine_norm_policy()
         {
             return Err(VectorGenerationValidationError::MetricMismatch);
         }
@@ -457,17 +432,7 @@ impl ValidatedVectorGenerationHandle {
     pub(crate) fn create_current<D: Distance>(
         identity: VectorGenerationIdentity,
     ) -> Result<Self, VectorGenerationValidationError> {
-        let metric = match D::SEMANTICS.metric() {
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
-                VectorDistanceMetric::Cosine
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Euclidean => {
-                VectorDistanceMetric::Euclidean
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Manhattan => {
-                VectorDistanceMetric::Manhattan
-            }
-        };
+        let metric = D::SEMANTICS.metric();
         let definition = match identity.entity_kind() {
             IndexElementKind::Node => crate::config::VectorIndexDefinition::new_node(
                 "TestVector",
@@ -497,18 +462,7 @@ impl ValidatedVectorGenerationHandle {
     pub(crate) fn validate_distance<D: Distance>(
         &self,
     ) -> Result<(), VectorGenerationValidationError> {
-        let metric = match D::SEMANTICS.metric() {
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
-                VectorDistanceMetric::Cosine
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Euclidean => {
-                VectorDistanceMetric::Euclidean
-            }
-            crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Manhattan => {
-                VectorDistanceMetric::Manhattan
-            }
-        };
-        if metric != self.metric {
+        if D::SEMANTICS.metric() != self.metric {
             return Err(VectorGenerationValidationError::MetricMismatch);
         }
         Ok(())
