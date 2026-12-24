@@ -1103,3 +1103,102 @@ async fn a_range_is_opened_again_at_any_distance_from_its_end() {
     drop(transaction);
     db.close().await.unwrap();
 }
+
+/// With nothing cached, what a race that outgrew its buffer left of a range
+/// beside an equality is read many blocks at a time, in both directions. The
+/// race already showed the range is wide, so it is opened again only once.
+#[tokio::test]
+async fn a_range_a_race_outgrew_is_read_many_blocks_at_a_time() {
+    const COUNT: u64 = 4000;
+    // Both ends of the driver, and 3,000 rows in all, so the race ends some
+    // 700 entries after its buffer is full and leaves 1,000 unread.
+    let raced = || (0..COUNT).filter(|id| !(1500..2500).contains(id));
+    let store = Arc::new(CountedStore::default());
+    let db = cold_db(&store).await;
+    crate::migrations::startup::bootstrap_writer(&db)
+        .await
+        .unwrap();
+    let score = active_read_handle(
+        &db,
+        SecondaryIndexDefinition::node_range(LABEL, "score").unwrap(),
+    )
+    .await;
+    let rank = active_read_handle(
+        &db,
+        SecondaryIndexDefinition::node_range(LABEL, "rank").unwrap(),
+    )
+    .await;
+    let ranked = |id: u64| format!("{id:04}{}", "x".repeat(400));
+    // Written together, the rows share a few WAL flushes.
+    futures::future::join_all(raced().map(|id| put_read_entry(&db, &score, "1", id))).await;
+    futures::future::join_all((0..COUNT).map(|id| {
+        let (db, rank, ranked) = (&db, &rank, &ranked);
+        async move { put_read_entry(db, rank, &ranked(id), id).await }
+    }))
+    .await;
+    // The first and the last rows are the only ones whose records are read.
+    let ends = [0, COUNT - 1];
+    for id in ends {
+        db.put(
+            authoritative_property_key(
+                rank.scope(),
+                IndexEntity {
+                    kind: IndexElementKind::Node,
+                    id: IndexEntityId::new(id),
+                },
+            ),
+            encode_properties(&[
+                Property::string("$label", LABEL),
+                Property::string("rank", ranked(id).as_str()),
+                Property::string("score", "1"),
+            ]),
+        )
+        .await
+        .unwrap();
+    }
+    db.close().await.unwrap();
+
+    for (iteration, expected) in [
+        (RangeScanIteration::Forward, ends),
+        (RangeScanIteration::Reverse, [ends[1], ends[0]]),
+    ] {
+        let db = cold_db(&store).await;
+        let progress = Observed {
+            budget: Some(query_resources::Budget::new(4 * 1024 * 1024)),
+            ..Observed::default()
+        };
+        let checks = vec![
+            ResidualCheck::Range(
+                ResidualRange::new("score".to_string(), StorageRangeIndexDirection::Asc, None)
+                    .unwrap()
+                    .expect("servable residual")
+                    .raced(score.clone())
+                    .unwrap(),
+            ),
+            ResidualCheck::Equality(ResidualEquality::new("tenant", PropertyValue::Null).unwrap()),
+        ];
+        let mut cursor = OrderedRangeCursor::open(&db, rank.clone(), None, iteration, checks)
+            .await
+            .unwrap()
+            .with_membership(vec![bitmap::Bitmap::singleton(ends[0], None)
+                .unwrap()
+                .union(bitmap::Bitmap::singleton(ends[1], None).unwrap())
+                .unwrap()]);
+        // The race, which reads both indexes one block at a time.
+        assert_eq!(
+            cursor.next(&db, None, &progress).await.unwrap(),
+            Some(expected[0])
+        );
+        store.reads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            cursor.next(&db, None, &progress).await.unwrap(),
+            Some(expected[1])
+        );
+        assert_eq!(cursor.next(&db, None, &progress).await.unwrap(), None);
+        // The unread entries fill some 250 blocks of 4 KiB.
+        let reads = store.reads.load(Ordering::Relaxed);
+        assert!(reads <= 80, "{iteration:?}: {reads} reads");
+        assert_eq!(progress.budget().unwrap().reads().scans, 1);
+        db.close().await.unwrap();
+    }
+}
