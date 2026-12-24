@@ -125,6 +125,27 @@ pub(super) fn grep_pattern(
     })
 }
 
+pub(super) fn search_tenant_value(
+    ctx: &context::PlannerContext,
+    tenant_value: Option<&PropertyInput>,
+) -> Result<Option<PropertyInput>, error::PlannerError> {
+    let Some(tenant_value) = tenant_value else {
+        return Ok(None);
+    };
+    match tenant_value {
+        PropertyInput::Value(value) => Ok(Some(PropertyInput::Value(value.clone()))),
+        PropertyInput::Expr(expr) => {
+            let specialized = expression(ctx, expr)?;
+            if matches!(specialized, Expr::Constant(PropertyValue::Null))
+                && !matches!(expr, Expr::Constant(_))
+            {
+                return Ok(Some(PropertyInput::Expr(expr.clone())));
+            }
+            Ok(Some(PropertyInput::Expr(specialized)))
+        }
+    }
+}
+
 fn expression(
     ctx: &context::PlannerContext,
     expression: &Expr,
@@ -331,6 +352,62 @@ mod tests {
         }
         assert!(matches!(
             grep_pattern(&bound, &GrepPattern::regex_param("")),
+            Err(error::PlannerError::InvalidEmptyName {
+                field: ir::NameField::Param
+            })
+        ));
+    }
+
+    #[test]
+    fn search_tenant_value_specializes_non_null_bound_params_only() {
+        let bound = context::PlannerContext {
+            params: context::ParamBindings::default()
+                .with_query_value(name("tenant"), QueryValue::String("t0".to_owned()))
+                .with_query_value(name("null_tenant"), QueryValue::Null)
+                .with_value(name("int_tenant"), 7_i64)
+                .into(),
+            ..context::PlannerContext::default()
+        };
+        let mut late_bound = bound.clone();
+        late_bound.late_bound_params.insert(name("items"));
+
+        assert_eq!(search_tenant_value(&bound, None).unwrap(), None);
+        assert_eq!(
+            search_tenant_value(&bound, Some(&PropertyInput::param("tenant"))).unwrap(),
+            Some(PropertyInput::Expr(Expr::Constant(PropertyValue::from(
+                "t0"
+            ))))
+        );
+        assert_eq!(
+            search_tenant_value(&bound, Some(&PropertyInput::param("int_tenant"))).unwrap(),
+            Some(PropertyInput::Expr(Expr::Constant(PropertyValue::I64(7))))
+        );
+        assert_eq!(
+            search_tenant_value(&bound, Some(&PropertyInput::param("null_tenant"))).unwrap(),
+            Some(PropertyInput::param("null_tenant"))
+        );
+        assert_eq!(
+            search_tenant_value(&bound, Some(&PropertyInput::Value(PropertyValue::Null))).unwrap(),
+            Some(PropertyInput::Value(PropertyValue::Null))
+        );
+        assert_eq!(
+            search_tenant_value(
+                &bound,
+                Some(&PropertyInput::Expr(Expr::Constant(PropertyValue::Null)))
+            )
+            .unwrap(),
+            Some(PropertyInput::Expr(Expr::Constant(PropertyValue::Null)))
+        );
+        assert_eq!(
+            search_tenant_value(&bound, Some(&PropertyInput::param("missing"))).unwrap(),
+            Some(PropertyInput::param("missing"))
+        );
+        assert_eq!(
+            search_tenant_value(&late_bound, Some(&PropertyInput::param("tenant"))).unwrap(),
+            Some(PropertyInput::param("tenant"))
+        );
+        assert!(matches!(
+            search_tenant_value(&bound, Some(&PropertyInput::param(""))),
             Err(error::PlannerError::InvalidEmptyName {
                 field: ir::NameField::Param
             })

@@ -25,10 +25,12 @@ pub(super) fn node_text(
     label: &str,
     property: &str,
     tenant_property: &Option<String>,
+    analyzer: index::TextAnalyzerKind,
 ) -> Result<ir::IndexDdlCreateSpec, error::PlannerError> {
     Ok(ir::IndexDdlCreateSpec::NodeText {
         key: shared::scoped_property_key(label, property)?,
         scope: shared::search_scope(tenant_property)?,
+        analyzer,
     })
 }
 
@@ -51,9 +53,11 @@ pub(super) fn edge_text(
     label: &str,
     property: &str,
     tenant_property: &Option<String>,
+    analyzer: index::TextAnalyzerKind,
 ) -> Result<ir::IndexDdlCreateSpec, error::PlannerError> {
     Ok(ir::IndexDdlCreateSpec::EdgeText {
         key: shared::scoped_property_key(label, property)?,
         scope: shared::search_scope(tenant_property)?,
+        analyzer,
     })
 }

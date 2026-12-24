@@ -401,6 +401,45 @@ func TestReturningEmptySerializesSequence(t *testing.T) {
 	}
 }
 
+func TestTextAnalyzerKindJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec IndexSpec
+		want string
+	}{
+		{
+			name: "node default omitted",
+			spec: NodeTextIndex("Doc", "body"),
+			want: `{"node_text":{"label":"Doc","property":"body"}}`,
+		},
+		{
+			name: "node explicit standard omitted",
+			spec: NodeTextIndexWithAnalyzer("Doc", "body", TextAnalyzerStandard),
+			want: `{"node_text":{"label":"Doc","property":"body"}}`,
+		},
+		{
+			name: "node stem en with tenant",
+			spec: NodeTextIndexWithAnalyzer("Doc", "body", TextAnalyzerStandardStemEn, "tenant"),
+			want: `{"node_text":{"analyzer":"standard_stem_en","label":"Doc","property":"body","tenant_property":"tenant"}}`,
+		},
+		{
+			name: "edge whitespace lowercase",
+			spec: EdgeTextIndexWithAnalyzer("REFS", "code", TextAnalyzerWhitespaceLowercase),
+			want: `{"edge_text":{"analyzer":"whitespace_lowercase","label":"REFS","property":"code"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(body) != tc.want {
+				t.Fatalf("unexpected JSON: %s", body)
+			}
+		})
+	}
+}
+
 func TestRangeIndexDirectionJSON(t *testing.T) {
 	for _, tc := range []struct {
 		name string

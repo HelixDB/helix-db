@@ -244,6 +244,246 @@ fn vector_searches_keep_the_restricted_search_over_any_scope() {
     }
 }
 
+fn plan_with<S: TraversalState>(
+    traversal: Traversal<S, ReadOnly>,
+    indexes: IndexCatalogSnapshot,
+    params: ParamBindings,
+) -> ExecutablePlan {
+    let mut planner_ctx = ctx(indexes);
+    planner_ctx.params = params.into();
+    executable_traversal(traversal, planner_ctx)
+}
+
+fn indexes_without_tenant_equality() -> IndexCatalogSnapshot {
+    builtin_label_indexes()
+        .with_node_eq(ScopedPropertyKey::try_new("TDoc", "$label").unwrap())
+        .with_edge_eq(ScopedPropertyKey::try_new("TCITES", "$label").unwrap())
+        .with_text(
+            SearchIndexKey::try_new(ElementKind::Node, "TDoc", "body").unwrap(),
+            tenant(),
+        )
+        .with_text(
+            SearchIndexKey::try_new(ElementKind::Edge, "TCITES", "body").unwrap(),
+            tenant(),
+        )
+        .with_vector(
+            SearchIndexKey::try_new(ElementKind::Node, "TDoc", "embedding").unwrap(),
+            tenant(),
+        )
+}
+
+#[test]
+fn bound_tenant_parameters_plan_as_index_wide_text_searches() {
+    let t_name = NonEmptyString::new("tenant").unwrap();
+    let bound_values = [
+        PropertyValue::from("t0"),
+        PropertyValue::I64(7),
+        PropertyValue::Bool(true),
+        PropertyValue::DateTime(1_700_000_000_000),
+    ];
+
+    for catalog in [indexes(), indexes_without_tenant_equality()] {
+        for value in &bound_values {
+            let params = ParamBindings::default().with_value(t_name.clone(), value.clone());
+            for planned in [
+                plan_with(
+                    g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+                        .text_search_with(
+                            "TDoc",
+                            "body",
+                            "alpha".to_string(),
+                            10usize,
+                            Some(PropertyInput::param("tenant")),
+                        ),
+                    catalog.clone(),
+                    params.clone(),
+                ),
+                plan_with(
+                    g().n_with_label("TDoc")
+                        .where_(Predicate::Eq {
+                            left: Expr::param("tenant"),
+                            right: Expr::prop("tenant"),
+                        })
+                        .text_search_with(
+                            "TDoc",
+                            "body",
+                            "alpha".to_string(),
+                            10usize,
+                            Some(PropertyInput::param("tenant")),
+                        ),
+                    catalog.clone(),
+                    params.clone(),
+                ),
+                plan_with(
+                    g().e_with_label_where(
+                        "TCITES",
+                        Predicate::eq("tenant", Expr::param("tenant")),
+                    )
+                    .text_search_with(
+                        "TCITES",
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                    catalog.clone(),
+                    params.clone(),
+                ),
+                plan_with(
+                    g().n_with_label("TDoc")
+                        .has("tenant", value.clone())
+                        .text_search_with(
+                            "TDoc",
+                            "body",
+                            "alpha".to_string(),
+                            10usize,
+                            Some(PropertyInput::param("tenant")),
+                        ),
+                    catalog.clone(),
+                    params.clone(),
+                ),
+            ] {
+                assert_index_wide(&planned, 10);
+            }
+        }
+    }
+
+    let query_value_params = ParamBindings::default()
+        .with_query_value(t_name.clone(), QueryValue::String("t0".to_owned()));
+    let mut low_budget = ctx(indexes_without_tenant_equality());
+    low_budget.params = query_value_params.into();
+    low_budget.optimizer_limits.exploration_rule_fires =
+        crate::properties::PositiveUsize::at_least_one(1);
+    let planned = executable_traversal(
+        g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+            .text_search_with(
+                "TDoc",
+                "body",
+                "alpha".to_string(),
+                10usize,
+                Some(PropertyInput::param("tenant")),
+            ),
+        low_budget,
+    );
+    assert_index_wide(&planned, 10);
+}
+
+#[test]
+fn non_covering_bound_tenant_parameters_keep_restricted_search() {
+    let t_name = NonEmptyString::new("tenant").unwrap();
+    let other_name = NonEmptyString::new("other").unwrap();
+
+    for catalog in [indexes(), indexes_without_tenant_equality()] {
+        for (traversal, params) in [
+            (
+                g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("other")))
+                    .text_search_with(
+                        "TDoc",
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                ParamBindings::default()
+                    .with_value(t_name.clone(), "t0")
+                    .with_value(other_name.clone(), "t1"),
+            ),
+            (
+                g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+                    .text_search_with(
+                        "TDoc",
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                ParamBindings::default().with_value(t_name.clone(), PropertyValue::F64(1.0)),
+            ),
+            (
+                g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+                    .text_search_with(
+                        "TDoc",
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                ParamBindings::default().with_value(t_name.clone(), PropertyValue::F64(f64::NAN)),
+            ),
+            (
+                g().n_with_label_where(
+                    "TDoc",
+                    Predicate::and(vec![
+                        Predicate::eq("tenant", Expr::param("tenant")),
+                        Predicate::eq("kind", "a"),
+                    ]),
+                )
+                .text_search_with(
+                    "TDoc",
+                    "body",
+                    "alpha".to_string(),
+                    10usize,
+                    Some(PropertyInput::param("tenant")),
+                ),
+                ParamBindings::default().with_value(t_name.clone(), "t0"),
+            ),
+            (
+                g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+                    .vector_search_with(
+                        "TDoc",
+                        "embedding",
+                        PropertyInput::from(query()),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                ParamBindings::default().with_value(t_name.clone(), "t0"),
+            ),
+        ] {
+            let planned = plan_with(traversal, catalog.clone(), params);
+            assert_restricted(&planned);
+        }
+    }
+
+    let null_planned = plan_with(
+        g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+            .text_search_with(
+                "TDoc",
+                "body",
+                "alpha".to_string(),
+                10usize,
+                Some(PropertyInput::param("tenant")),
+            ),
+        indexes(),
+        ParamBindings::default().with_query_value(t_name.clone(), QueryValue::Null),
+    );
+    assert!(!matches!(
+        null_planned.steps().first().map(|step| &step.op),
+        Some(ExecOp::Access { plan })
+            if matches!(
+                plan.as_ref(),
+                ExecAccessPlan::Node(ExecNodeAccessPlan::TextSearch { .. })
+            )
+    ));
+
+    let mut late_bound = ctx(indexes());
+    late_bound.params = ParamBindings::default().with_value(t_name, "t0").into();
+    late_bound
+        .late_bound_params
+        .insert(NonEmptyString::new("rows").unwrap());
+    let late_planned = executable_traversal(
+        g().n_with_label_where("TDoc", Predicate::eq("tenant", Expr::param("tenant")))
+            .text_search_with(
+                "TDoc",
+                "body",
+                "alpha".to_string(),
+                10usize,
+                Some(PropertyInput::param("tenant")),
+            ),
+        late_bound,
+    );
+    assert_restricted(&late_planned);
+}
+
 #[test]
 fn scopes_that_may_not_cover_the_searched_partition_keep_the_restricted_search() {
     let t0 = || Some(PropertyValue::from("t0"));
@@ -334,5 +574,53 @@ fn scopes_that_may_not_cover_the_searched_partition_keep_the_restricted_search()
         ),
     ] {
         assert_restricted(&plan);
+    }
+}
+
+#[test]
+fn virtual_and_endpoint_property_filters_never_rewrite_to_index_wide_text_search() {
+    for (element, label, prop) in [
+        (ElementKind::Edge, "TCITES", "$from.tenant"),
+        (ElementKind::Edge, "TCITES", "$to.tenant"),
+        (ElementKind::Edge, "TCITES", "$from"),
+        (ElementKind::Edge, "TCITES", "$to"),
+        (ElementKind::Edge, "TCITES", "$id"),
+        (ElementKind::Node, "TDoc", "$id"),
+    ] {
+        let catalog = builtin_label_indexes().with_text(
+            SearchIndexKey::try_new(element, label, "body").unwrap(),
+            SearchIndexScope::Tenant {
+                property: NonEmptyString::new(prop).unwrap(),
+            },
+        );
+        let t_name = NonEmptyString::new("tenant").unwrap();
+        let params = ParamBindings::default().with_value(t_name, "t0");
+        let planned = match element {
+            ElementKind::Edge => plan_with(
+                g().e_with_label_where(label, Predicate::eq(prop, Expr::param("tenant")))
+                    .text_search_with(
+                        label,
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                catalog,
+                params,
+            ),
+            ElementKind::Node => plan_with(
+                g().n_with_label_where(label, Predicate::eq(prop, Expr::param("tenant")))
+                    .text_search_with(
+                        label,
+                        "body",
+                        "alpha".to_string(),
+                        10usize,
+                        Some(PropertyInput::param("tenant")),
+                    ),
+                catalog,
+                params,
+            ),
+        };
+        assert_restricted(&planned);
     }
 }

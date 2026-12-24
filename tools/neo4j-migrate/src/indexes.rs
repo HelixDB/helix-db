@@ -17,7 +17,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use helix_ast::prelude::{IndexSpec, VectorDistanceMetric};
+use helix_ast::prelude::{IndexSpec, TextAnalyzerKind, VectorDistanceMetric};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -228,6 +228,7 @@ pub fn mirror_spec(index: &SourceIndex) -> Option<IndexSpec> {
             label: label.clone(),
             property: crate::model::helix_property_name(property),
             tenant_property: None,
+            analyzer: TextAnalyzerKind::Standard,
         }),
     }
 }

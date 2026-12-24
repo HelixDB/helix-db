@@ -1,4 +1,4 @@
-use helix_ast::index::{IndexSpec, RangeIndexDirection, VectorDistanceMetric};
+use helix_ast::index::{IndexSpec, RangeIndexDirection, TextAnalyzerKind, VectorDistanceMetric};
 use std::num::NonZeroUsize;
 
 use super::*;
@@ -94,6 +94,22 @@ fn create_spec_preserves_search_index_attributes() {
             ir::IndexDdlCreateSpec::NodeText {
                 key: catalog::ScopedPropertyKey::try_new("Doc", "body").unwrap(),
                 scope: catalog::SearchIndexScope::Unscoped,
+                analyzer: TextAnalyzerKind::Standard,
+            },
+        ),
+        (
+            IndexSpec::node_text_with_analyzer(
+                "Doc",
+                "summary",
+                Some("tenant_id"),
+                TextAnalyzerKind::StandardStemEn,
+            ),
+            ir::IndexDdlCreateSpec::NodeText {
+                key: catalog::ScopedPropertyKey::try_new("Doc", "summary").unwrap(),
+                scope: catalog::SearchIndexScope::Tenant {
+                    property: ir::NonEmptyString::new("tenant_id").unwrap(),
+                },
+                analyzer: TextAnalyzerKind::StandardStemEn,
             },
         ),
         (
@@ -118,6 +134,20 @@ fn create_spec_preserves_search_index_attributes() {
             ir::IndexDdlCreateSpec::EdgeText {
                 key: catalog::ScopedPropertyKey::try_new("MENTIONS", "body").unwrap(),
                 scope: catalog::SearchIndexScope::Unscoped,
+                analyzer: TextAnalyzerKind::Standard,
+            },
+        ),
+        (
+            IndexSpec::edge_text_with_analyzer(
+                "MENTIONS",
+                "code",
+                None::<&str>,
+                TextAnalyzerKind::WhitespaceLowercase,
+            ),
+            ir::IndexDdlCreateSpec::EdgeText {
+                key: catalog::ScopedPropertyKey::try_new("MENTIONS", "code").unwrap(),
+                scope: catalog::SearchIndexScope::Unscoped,
+                analyzer: TextAnalyzerKind::WhitespaceLowercase,
             },
         ),
     ];

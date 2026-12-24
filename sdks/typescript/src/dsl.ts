@@ -594,6 +594,12 @@ export enum VectorDistanceMetric {
   Manhattan = "manhattan",
 }
 
+export enum TextAnalyzerKind {
+  Standard = "standard",
+  StandardStemEn = "standard_stem_en",
+  WhitespaceLowercase = "whitespace_lowercase",
+}
+
 function rangeIndexFields(label: string, property: string, direction: RangeIndexDirection): Record<string, unknown> {
   return { label, property, direction };
 }
@@ -1243,8 +1249,16 @@ export class IndexSpec implements Encodable {
     if (!Object.values(VectorDistanceMetric).includes(metric)) throw new TypeError(`unsupported vector distance metric: ${String(metric)}`);
     return new IndexSpec("NodeVector", { label, property, dimension, metric, tenant_property: tenantProperty ?? undefined });
   }
-  static nodeText(label: string, property: string, tenantProperty?: string | null): IndexSpec {
-    return new IndexSpec("NodeText", { label, property, tenant_property: tenantProperty ?? undefined });
+  static nodeText(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): IndexSpec {
+    if (analyzer != null && !Object.values(TextAnalyzerKind).includes(analyzer)) {
+      throw new TypeError(`unsupported text analyzer kind: ${String(analyzer)}`);
+    }
+    return new IndexSpec("NodeText", {
+      label,
+      property,
+      tenant_property: tenantProperty ?? undefined,
+      analyzer: analyzer != null && analyzer !== TextAnalyzerKind.Standard ? analyzer : undefined,
+    });
   }
   static edgeVector(
     label: string,
@@ -1258,8 +1272,16 @@ export class IndexSpec implements Encodable {
     if (!Object.values(VectorDistanceMetric).includes(metric)) throw new TypeError(`unsupported vector distance metric: ${String(metric)}`);
     return new IndexSpec("EdgeVector", { label, property, dimension, metric, tenant_property: tenantProperty ?? undefined });
   }
-  static edgeText(label: string, property: string, tenantProperty?: string | null): IndexSpec {
-    return new IndexSpec("EdgeText", { label, property, tenant_property: tenantProperty ?? undefined });
+  static edgeText(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): IndexSpec {
+    if (analyzer != null && !Object.values(TextAnalyzerKind).includes(analyzer)) {
+      throw new TypeError(`unsupported text analyzer kind: ${String(analyzer)}`);
+    }
+    return new IndexSpec("EdgeText", {
+      label,
+      property,
+      tenant_property: tenantProperty ?? undefined,
+      analyzer: analyzer != null && analyzer !== TextAnalyzerKind.Standard ? analyzer : undefined,
+    });
   }
   /** Substring index over one String property of a node label: candidates for contains, grep and regex filters. */
   static nodeSubstring(label: string, property: string): IndexSpec {
@@ -1821,11 +1843,11 @@ export class Step implements Encodable {
   ): Step {
     return Step.createIndex(IndexSpec.edgeVector(label, property, dimension, metric, tenantProperty), true);
   }
-  static createTextIndexNodes(label: string, property: string, tenantProperty?: string | null): Step {
-    return Step.createIndex(IndexSpec.nodeText(label, property, tenantProperty), true);
+  static createTextIndexNodes(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): Step {
+    return Step.createIndex(IndexSpec.nodeText(label, property, tenantProperty, analyzer), true);
   }
-  static createTextIndexEdges(label: string, property: string, tenantProperty?: string | null): Step {
-    return Step.createIndex(IndexSpec.edgeText(label, property, tenantProperty), true);
+  static createTextIndexEdges(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): Step {
+    return Step.createIndex(IndexSpec.edgeText(label, property, tenantProperty, analyzer), true);
   }
   static addN(label: string, properties: [string, PropertyInput][]): Step {
     return Step.struct("AddN", { label, properties });
@@ -2520,11 +2542,21 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   ): Traversal<"terminal", "write"> {
     return this.createIndexIfNotExists(IndexSpec.edgeVector(label, property, dimension, metric, tenantProperty));
   }
-  createTextIndexNodes(label: string, property: string, tenantProperty?: string | null): Traversal<"terminal", "write"> {
-    return this.createIndexIfNotExists(IndexSpec.nodeText(label, property, tenantProperty));
+  createTextIndexNodes(
+    label: string,
+    property: string,
+    tenantProperty?: string | null,
+    analyzer?: TextAnalyzerKind | null,
+  ): Traversal<"terminal", "write"> {
+    return this.createIndexIfNotExists(IndexSpec.nodeText(label, property, tenantProperty, analyzer));
   }
-  createTextIndexEdges(label: string, property: string, tenantProperty?: string | null): Traversal<"terminal", "write"> {
-    return this.createIndexIfNotExists(IndexSpec.edgeText(label, property, tenantProperty));
+  createTextIndexEdges(
+    label: string,
+    property: string,
+    tenantProperty?: string | null,
+    analyzer?: TextAnalyzerKind | null,
+  ): Traversal<"terminal", "write"> {
+    return this.createIndexIfNotExists(IndexSpec.edgeText(label, property, tenantProperty, analyzer));
   }
   out(label?: string | null): Traversal<"nodes", M> {
     return this.push(Step.out(label), "nodes", this.mode) as Traversal<"nodes", M>;
@@ -3713,6 +3745,7 @@ export const prelude = {
   RepeatConfig,
   IndexSpec,
   RangeIndexDirection,
+  TextAnalyzerKind,
   VectorDistanceMetric,
   Traversal,
   SubTraversal,

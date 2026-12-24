@@ -3,6 +3,7 @@
 use helix_ast::traversal::AstNode;
 
 use super::contract::{NativePipelineOp, NativePipelineOpMatch};
+use crate::planning::selected::native::parameter_specialization;
 use crate::{context, error, ir, logical, planning};
 
 pub(super) fn pipeline_op_from_ast<'a>(
@@ -18,6 +19,8 @@ pub(super) fn pipeline_op_from_ast<'a>(
             query_text,
             k,
         } => {
+            let tenant_value =
+                parameter_specialization::search_tenant_value(ctx, tenant_value.as_ref())?;
             let search = planning::search::node_text_search(
                 &ctx.indexes,
                 label,
@@ -55,6 +58,8 @@ pub(super) fn pipeline_op_from_ast<'a>(
             query_text,
             k,
         } => {
+            let tenant_value =
+                parameter_specialization::search_tenant_value(ctx, tenant_value.as_ref())?;
             let search = planning::search::edge_text_search(
                 &ctx.indexes,
                 label,
@@ -92,6 +97,8 @@ pub(super) fn pipeline_op_from_ast<'a>(
             query_vector,
             k,
         } => {
+            let tenant_value =
+                parameter_specialization::search_tenant_value(ctx, tenant_value.as_ref())?;
             let search = planning::search::node_vector_search(
                 &ctx.indexes,
                 label,
@@ -129,6 +136,8 @@ pub(super) fn pipeline_op_from_ast<'a>(
             query_vector,
             k,
         } => {
+            let tenant_value =
+                parameter_specialization::search_tenant_value(ctx, tenant_value.as_ref())?;
             let search = planning::search::edge_vector_search(
                 &ctx.indexes,
                 label,
@@ -166,24 +175,28 @@ pub(super) fn pipeline_op_from_ast<'a>(
             text,
             rrf_k,
             limit,
-        } => NativePipelineOpMatch::Op(NativePipelineOp::new(
-            input,
-            logical::StreamPipelineOp::HybridSearch {
-                plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
-                    planning::search::node_hybrid_search(
-                        &ctx.indexes,
-                        planning::search::HybridSearchAst {
-                            label,
-                            tenant_value: tenant_value.as_ref(),
-                            vector,
-                            text,
-                            rrf_k: *rrf_k,
-                            limit,
-                        },
-                    )?,
-                )),
-            },
-        )),
+        } => {
+            let tenant_value =
+                parameter_specialization::search_tenant_value(ctx, tenant_value.as_ref())?;
+            NativePipelineOpMatch::Op(NativePipelineOp::new(
+                input,
+                logical::StreamPipelineOp::HybridSearch {
+                    plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
+                        planning::search::node_hybrid_search(
+                            &ctx.indexes,
+                            planning::search::HybridSearchAst {
+                                label,
+                                tenant_value: tenant_value.as_ref(),
+                                vector,
+                                text,
+                                rrf_k: *rrf_k,
+                                limit,
+                            },
+                        )?,
+                    )),
+                },
+            ))
+        }
         AstNode::HybridSearchEdgesWithin {
             input,
             label,
@@ -192,24 +205,28 @@ pub(super) fn pipeline_op_from_ast<'a>(
             text,
             rrf_k,
             limit,
-        } => NativePipelineOpMatch::Op(NativePipelineOp::new(
-            input,
-            logical::StreamPipelineOp::HybridSearch {
-                plan: Box::new(ir::RestrictedHybridSearchPlan::Edges(
-                    planning::search::edge_hybrid_search(
-                        &ctx.indexes,
-                        planning::search::HybridSearchAst {
-                            label,
-                            tenant_value: tenant_value.as_ref(),
-                            vector,
-                            text,
-                            rrf_k: *rrf_k,
-                            limit,
-                        },
-                    )?,
-                )),
-            },
-        )),
+        } => {
+            let tenant_value =
+                parameter_specialization::search_tenant_value(ctx, tenant_value.as_ref())?;
+            NativePipelineOpMatch::Op(NativePipelineOp::new(
+                input,
+                logical::StreamPipelineOp::HybridSearch {
+                    plan: Box::new(ir::RestrictedHybridSearchPlan::Edges(
+                        planning::search::edge_hybrid_search(
+                            &ctx.indexes,
+                            planning::search::HybridSearchAst {
+                                label,
+                                tenant_value: tenant_value.as_ref(),
+                                vector,
+                                text,
+                                rrf_k: *rrf_k,
+                                limit,
+                            },
+                        )?,
+                    )),
+                },
+            ))
+        }
         _ => NativePipelineOpMatch::NotThisFamily,
     })
 }

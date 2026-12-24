@@ -463,6 +463,7 @@ fn text_create_plan_with_scope(
                         key: catalog::ScopedPropertyKey::try_new(label, property)
                             .expect("fixture text key is valid"),
                         scope,
+                        analyzer: helix_ast::index::TextAnalyzerKind::Standard,
                     },
                     mode: ir::IndexCreateMode::ErrorIfExists,
                 },

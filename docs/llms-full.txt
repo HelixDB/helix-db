@@ -9646,17 +9646,26 @@ projection ends the traversal. To keep it, `bind` the hit and read it with
 
 ## How text matches
 
-The index and the query text go through the same analyzer:
+The index and the query text go through the same analyzer preset. Pass an optional
+`analyzer` field on `node_text` / `edge_text` at index creation to choose one:
 
-- Terms are lowercased runs of Unicode letters and digits; everything else, including
-  punctuation and hyphens, separates them. `"Graph-DB v2"` becomes `graph`, `db`, `v2`.
-- No stemming or stopwords: `running` does not match `run`, and `the` is a term.
+- `standard` (default): lowercased runs of Unicode letters and digits; punctuation and
+  hyphens split terms (`"Graph-DB v2"` becomes `graph`, `db`, `v2`). No stemming or
+  stopwords.
+- `standard_stem_en`: same tokenization and lowercasing as `standard`, plus English
+  stemming (`running` matches `run` and `runs`).
+- `whitespace_lowercase`: splits on whitespace only and lowercases tokens, keeping
+  hyphenated codes and identifiers intact (`"FOIA-2025-01"` stays `foia-2025-01`).
+
+Query matching rules:
+
 - Query terms are deduplicated and ORed: a document matches if it contains any term.
   BM25 (fixed `k1` 1.2, `b` 0.75) ranks more and rarer terms higher.
 - No phrase, prefix, wildcard, or fuzzy queries: `"consensus protocol"` matches either
   word, adjacent or not.
 - An empty query fails with `invalid_search_input` as a literal and `invalid_query` as a
-  parameter. A query with no letters or digits, such as `"---"`, returns no hits.
+  parameter. A query with no indexed tokens, such as `"---"` under `standard`, returns
+  no hits.
 
 To combine keyword and semantic ranking in one step, see
 [Hybrid search](/database/helix-db/query-guides/hybrid-search).

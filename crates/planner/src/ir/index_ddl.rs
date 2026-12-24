@@ -248,6 +248,9 @@ pub enum IndexDdlCreateSpec {
         key: catalog::ScopedPropertyKey,
         /// Tenant scoping configuration.
         scope: catalog::SearchIndexScope,
+        /// Text analyzer preset.
+        #[serde(default)]
+        analyzer: helix_ast::index::TextAnalyzerKind,
     },
     /// Edge vector index.
     EdgeVector {
@@ -266,6 +269,9 @@ pub enum IndexDdlCreateSpec {
         key: catalog::ScopedPropertyKey,
         /// Tenant scoping configuration.
         scope: catalog::SearchIndexScope,
+        /// Text analyzer preset.
+        #[serde(default)]
+        analyzer: helix_ast::index::TextAnalyzerKind,
     },
     /// Node substring index.
     NodeSubstring {

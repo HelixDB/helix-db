@@ -49,7 +49,8 @@ pub(in crate::planning) fn index_ddl_create_spec(
             label,
             property,
             tenant_property,
-        } => search::node_text(label, property, tenant_property),
+            analyzer,
+        } => search::node_text(label, property, tenant_property, *analyzer),
         IndexSpec::EdgeVector {
             label,
             property,
@@ -61,7 +62,8 @@ pub(in crate::planning) fn index_ddl_create_spec(
             label,
             property,
             tenant_property,
-        } => search::edge_text(label, property, tenant_property),
+            analyzer,
+        } => search::edge_text(label, property, tenant_property, *analyzer),
         IndexSpec::NodeSubstring { label, source } => Ok(ir::IndexDdlCreateSpec::NodeSubstring {
             label: shared::label(label)?,
             source: shared::substring_source(source)?,
