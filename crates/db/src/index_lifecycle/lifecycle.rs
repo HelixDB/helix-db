@@ -25,7 +25,7 @@ use crate::execution_control;
 use crate::transaction::{CommitDurability, Mutation};
 
 use super::failpoints::{self, IndexOutboxFailpoint};
-use super::outbox::{self, ExpectedCanonicalRevision};
+use super::outbox::{self, ExpectedCanonicalRevision, LifecycleChange};
 use super::{
     IndexCursor, IndexDdlReceipt, IndexDefinitionFamily, IndexElementKind, IndexGenerationId,
     IndexOperationExecutionState, IndexOperationFamily, IndexOperationKind, IndexOperationProgress,
@@ -125,43 +125,33 @@ pub(crate) async fn create_index_operation_from_current_source(
     mode: helix_planner::ir::IndexCreateMode,
 ) -> Result<IndexDdlReceipt> {
     let execution_control = execution_control::ExecutionControl::unlimited();
-    create_index_operation_from_current_source_with_control(
-        db,
-        scope,
-        definition,
-        mode,
-        CommitDurability::Durable,
-        &execution_control,
-    )
-    .await
+    stage_index_create_from_current_source(db, scope, definition, mode, &execution_control)
+        .await?
+        .commit(CommitDurability::Durable)
+        .await
 }
 
-/// Captures and enqueues one request-owned BUILD, returning once its commit
-/// is as durable as `durability` asks. A query's DDL commits applied and its
-/// request waits once for all of them.
-pub(crate) async fn create_index_operation_from_current_source_with_control(
+/// Captures the graph source cut and stages one request-owned BUILD, or
+/// settles on the index that already has this definition.
+pub(crate) async fn stage_index_create_from_current_source(
     db: &Db,
     scope: DataScope,
     definition: ValidatedDynamicIndexDefinition,
     mode: helix_planner::ir::IndexCreateMode,
-    durability: CommitDurability,
     execution_control: &execution_control::ExecutionControl,
-) -> Result<IndexDdlReceipt> {
+) -> Result<LifecycleChange<IndexDdlReceipt>> {
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueBefore)?;
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let initial_progress =
         initial_progress_from_current_source(&transaction, scope, &definition).await?;
-    create_index_operation_in_transaction_with_physical(
+    stage_index_create_in_transaction(
         transaction,
         scope,
         definition,
         mode,
         initial_progress,
         VectorPhysicalSelection::Allocate,
-        CreateCommit {
-            durability,
-            execution_control,
-        },
+        execution_control,
     )
     .await
 }
@@ -176,18 +166,17 @@ pub(crate) async fn create_legacy_vector_adoption_operation(
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueBefore)?;
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let execution_control = execution_control::ExecutionControl::unlimited();
-    create_index_operation_in_transaction_with_physical(
+    stage_index_create_in_transaction(
         transaction,
         scope,
         definition,
         helix_planner::ir::IndexCreateMode::IfNotExists,
         InitialBuildProgress::legacy_vector(),
         VectorPhysicalSelection::AdoptLegacy(physical_index_id),
-        CreateCommit {
-            durability: CommitDurability::Durable,
-            execution_control: &execution_control,
-        },
+        &execution_control,
     )
+    .await?
+    .commit(CommitDurability::Durable)
     .await
 }
 
@@ -201,18 +190,17 @@ async fn create_index_operation_in_transaction(
     initial_progress: InitialBuildProgress,
     execution_control: &execution_control::ExecutionControl,
 ) -> Result<IndexDdlReceipt> {
-    create_index_operation_in_transaction_with_physical(
+    stage_index_create_in_transaction(
         transaction,
         scope,
         definition,
         mode,
         initial_progress,
         VectorPhysicalSelection::Allocate,
-        CreateCommit {
-            durability: CommitDurability::Durable,
-            execution_control,
-        },
+        execution_control,
     )
+    .await?
+    .commit(CommitDurability::Durable)
     .await
 }
 
@@ -222,24 +210,16 @@ enum VectorPhysicalSelection {
     AdoptLegacy(VectorPhysicalIndexId),
 }
 
-/// How one create commits: returning once as durable as `durability` asks,
-/// unless `execution_control` stops it first.
-#[derive(Clone, Copy)]
-struct CreateCommit<'a> {
-    durability: CommitDurability,
-    execution_control: &'a execution_control::ExecutionControl,
-}
-
-async fn create_index_operation_in_transaction_with_physical(
+async fn stage_index_create_in_transaction(
     transaction: DbTransaction,
     scope: DataScope,
     definition: ValidatedDynamicIndexDefinition,
     mode: helix_planner::ir::IndexCreateMode,
     initial_progress: InitialBuildProgress,
     vector_physical: VectorPhysicalSelection,
-    commit: CreateCommit<'_>,
-) -> Result<IndexDdlReceipt> {
-    commit.execution_control.check()?;
+    execution_control: &execution_control::ExecutionControl,
+) -> Result<LifecycleChange<IndexDdlReceipt>> {
+    execution_control.check()?;
     let family = operation_family(definition.family());
     if initial_progress.family() != family {
         return Err(HelixDbError::InvariantViolation(
@@ -286,9 +266,11 @@ async fn create_index_operation_in_transaction_with_physical(
                         if operation.operation_id() != *build_operation_id {
                             return Err(corruption("building operation link changed"));
                         }
-                        Ok(IndexDdlReceipt::ExistingOperation {
-                            operation_id: *build_operation_id,
-                        })
+                        Ok(LifecycleChange::Settled(
+                            IndexDdlReceipt::ExistingOperation {
+                                operation_id: *build_operation_id,
+                            },
+                        ))
                     }
                 };
             }
@@ -300,10 +282,10 @@ async fn create_index_operation_in_transaction_with_physical(
                     ),
                     helix_planner::ir::IndexCreateMode::IfNotExists => {
                         linked_operation(&transaction, scope, index).await?;
-                        Ok(IndexDdlReceipt::AlreadyActive {
+                        Ok(LifecycleChange::Settled(IndexDdlReceipt::AlreadyActive {
                             index_id: index.index_id(),
                             generation: physical.generation(),
-                        })
+                        }))
                     }
                 };
             }
@@ -396,14 +378,13 @@ async fn create_index_operation_in_transaction_with_physical(
     .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
     outbox::stage_operation(&transaction, scope, expected, &next_index, &operation).await?;
     failpoints::trip(IndexOutboxFailpoint::DdlEnqueueAfterStaging)?;
-    transaction
-        .commit_with_options(&commit.durability.write_options())
-        .await
-        .map_err(HelixDbError::from_storage_commit)?;
-    Ok(IndexDdlReceipt::Accepted {
-        operation_id,
-        index_id,
-        generation,
+    Ok(LifecycleChange::Staged {
+        transaction,
+        outcome: IndexDdlReceipt::Accepted {
+            operation_id,
+            index_id,
+            generation,
+        },
     })
 }
 
