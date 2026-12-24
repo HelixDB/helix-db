@@ -482,6 +482,55 @@ mod tests {
         db.close().await.expect("DB should close");
     }
 
+    /// Both database error shapes for a conflict carry the same code, so only a
+    /// write that really loses its commit shows which category callers get.
+    #[tokio::test]
+    async fn a_write_that_loses_its_commit_is_a_transaction_failure() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "uniffi-write-conflict".to_string(),
+        })
+        .await
+        .expect("in-memory DB should open");
+        db.cypher_json(br#"{"query":"CREATE (:Counter {n: 0})"}"#.to_vec())
+            .await
+            .expect("counter should be created");
+
+        let mut committed = 0;
+        let mut conflicts = 0;
+        for _ in 0..200 {
+            let mut writes = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let db = std::sync::Arc::clone(&db);
+                writes.spawn(async move {
+                    db.cypher_json(br#"{"query":"MATCH (c:Counter) SET c.n = c.n + 1"}"#.to_vec())
+                        .await
+                });
+            }
+            while let Some(write) = writes.join_next().await {
+                match write.expect("write task should not panic") {
+                    Ok(_) => committed += 1,
+                    Err(HelixError::Transaction { error, .. }) => {
+                        assert_eq!(error, "transaction_conflict");
+                        conflicts += 1;
+                    }
+                    Err(error) => panic!("unexpected write failure: {error:?}"),
+                }
+            }
+            if conflicts > 0 {
+                break;
+            }
+        }
+        assert!(conflicts > 0, "no write lost its commit");
+
+        let count = db
+            .cypher_json(br#"{"query":"MATCH (c:Counter) RETURN c.n AS n"}"#.to_vec())
+            .await
+            .expect("counter should read");
+        let count: serde_json::Value = serde_json::from_slice(&count).expect("rows are JSON");
+        assert_eq!(count["rows"], serde_json::json!([[committed]]));
+        db.close().await.expect("DB should close");
+    }
+
     #[tokio::test]
     async fn sql_json_executes_and_explains_without_writing() {
         let db = HelixDB::open(HelixDbSource::InMemory {
