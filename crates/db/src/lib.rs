@@ -3156,6 +3156,46 @@ impl HelixDB {
         &self.inner.config
     }
 
+    /// Recover a lost create receipt without enqueuing DDL. A shared property
+    /// key alone is insufficient to identify a build after a schema change.
+    async fn get_index_build(
+        &self,
+        scope: DataScope,
+        spec: &ir::IndexDdlCreateSpec,
+    ) -> Result<index_lifecycle::IndexOperationStatus> {
+        use index_lifecycle::{repository::load_index_record, IndexStateV2};
+
+        let definition = runtime_catalog::dynamic_index_definition_from_create_spec(spec)?;
+        let identity = definition.identity();
+        let record = match self.storage() {
+            HelixStorage::Reader(reader) => {
+                load_index_record(reader.as_ref(), scope, &identity).await?
+            }
+            HelixStorage::Writer(writer) => {
+                let snapshot = writer.db().snapshot()?;
+                load_index_record(snapshot.as_ref(), scope, &identity).await?
+            }
+        };
+        let missing = || HelixDbError::IndexNotFound(format!("{identity:?}"));
+        let record = record
+            .filter(|index| index.definition() == &definition)
+            .ok_or_else(missing)?;
+        let id = match record.state() {
+            IndexStateV2::Building {
+                build_operation_id, ..
+            }
+            | IndexStateV2::Aborting {
+                build_operation_id, ..
+            } => *build_operation_id,
+            IndexStateV2::Active {
+                completed_build_operation_id,
+                ..
+            } => *completed_build_operation_id,
+            IndexStateV2::Dropping { .. } | IndexStateV2::Dropped { .. } => return Err(missing()),
+        };
+        self.get_index_operation(scope, id).await
+    }
+
     /// Reads one retained index operation in exactly `scope`.
     ///
     /// A wrong scope is intentionally indistinguishable from an unknown or
