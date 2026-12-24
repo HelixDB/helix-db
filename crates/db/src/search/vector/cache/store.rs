@@ -2181,4 +2181,31 @@ mod tests {
         drop(second_all);
         assert!(!pending.is_all_dirty());
     }
+
+    #[test]
+    fn test_pending_dirty_rows_are_reference_counted_until_guard_release() {
+        let pending_rows = Arc::new(VectorMemoryPendingDirtyRows::default());
+        let dirty_rows = VectorMemoryDirtyRows::default();
+        dirty_rows.mark_node_dirty(7);
+        dirty_rows.mark_upper_neighbors_dirty(2, 11);
+
+        let first_guard = pending_rows.acquire(&dirty_rows);
+        let second_guard = pending_rows.acquire(&dirty_rows);
+        assert!(pending_rows.is_node_dirty(7));
+        assert!(pending_rows.is_upper_neighbors_dirty(2, 11));
+
+        drop(first_guard);
+        assert!(
+            pending_rows.is_node_dirty(7),
+            "second guard should keep node dirty"
+        );
+        assert!(
+            pending_rows.is_upper_neighbors_dirty(2, 11),
+            "second guard should keep upper-neighbor row dirty"
+        );
+
+        drop(second_guard);
+        assert!(!pending_rows.is_node_dirty(7));
+        assert!(!pending_rows.is_upper_neighbors_dirty(2, 11));
+    }
 }
