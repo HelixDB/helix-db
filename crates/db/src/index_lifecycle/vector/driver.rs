@@ -65,6 +65,7 @@ use super::seam::VectorDriverSeam;
 #[cfg(test)]
 use super::vector_document;
 use super::VectorIndexedDocument;
+use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::outbox::{
     CleanupEnd, CommittedOperationStep, CommittedStepState, DriverPreparation,
     IndexOperationDriver, IndexOperationStepExecution, IndexOperationStepPermit,
@@ -2319,7 +2320,14 @@ async fn delete_physical_namespace(
                 .await?;
             Some(match delete {
                 PhysicalRows::All => scan,
-                PhysicalRows::NeverFiltered => scan.never_filtered(),
+                // Only the lanes no compaction filter may discard: a drop
+                // that leaves a dropped-generation entry deletes them itself.
+                PhysicalRows::NeverFiltered => {
+                    scan.retain_lanes(|lane| match RowOwner::of_vector_lane(lane) {
+                        RowOwner::Never => true,
+                        RowOwner::PhysicalIndex | RowOwner::Generation => false,
+                    })
+                }
             })
         }
         None => None,

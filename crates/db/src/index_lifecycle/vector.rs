@@ -29,16 +29,19 @@ use super::{
 };
 
 mod driver;
+pub(crate) mod generation;
 #[cfg(all(test, feature = "index-lifecycle-testing"))]
 pub(crate) use driver::publication_contract_tests::{
     hold_planning_sessions, planning_session_lock_holders,
 };
 pub(crate) mod publication;
 pub(crate) mod seam;
+mod targets;
 pub(crate) use driver::{
     BulkBuildCommit, OfferedVectorBuild, PreparedVectorStep, PublicationBacklog, VectorBuildCache,
     VectorBuildReports, VectorCleanupResume, VectorIndexDriver, MAX_RETAINED_PUBLICATIONS,
 };
+pub(crate) use targets::{active_vector_targets, hydrate_active_generations};
 
 /// Validated vector and its canonical physical-partition identity.
 #[derive(Debug, Clone, PartialEq)]

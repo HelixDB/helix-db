@@ -9,8 +9,12 @@ use std::num::NonZeroU64;
 
 use super::*;
 use crate::config::{SecondaryIndexDefinition, VectorIndexDefinition};
-use crate::index_lifecycle::{IndexStateTransition, VectorGenerationDescriptor};
+use crate::index_lifecycle::{
+    IndexElementKind, IndexGenerationId, IndexId, IndexRevision, IndexStateTransition,
+    ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalLayout,
+};
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::{VectorDimension, VectorDistanceMetric, VectorGenerationIdentity};
 
 /// Constructs one canonical vector building record and its physical authority.
 fn building_vector(

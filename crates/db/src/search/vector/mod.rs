@@ -136,8 +136,8 @@ pub use cache::benchmark::{
 };
 pub(crate) use cache::commit::{commit_fenced, VectorCacheWriteSet};
 pub(crate) use cache::hydration::{
-    active_vector_targets, hydrate_active_generations, VectorCacheHydrationBudget,
-    VectorCacheHydrationOutcome, VectorCacheSnapshotSource,
+    hydrate_targets, VectorCacheHydrationBudget, VectorCacheHydrationOutcome,
+    VectorCacheSnapshotSource,
 };
 pub(crate) use cache::part_warm::{warm_object_store_parts, VectorPartWarmSummary};
 pub(crate) use cache::reader_refresh::run_reader_refreshes;
@@ -156,7 +156,9 @@ pub(crate) use domain::ValidatedMetricVector;
 pub use domain::{VectorMagnitudeDomainError, VectorValidationError};
 pub(crate) use generation::ValidatedVectorCleanupAuthority;
 pub(crate) use generation::{ValidatedVectorBuildGenerationHandle, VectorGenerationIdentity};
-pub(crate) use generation::{ValidatedVectorGenerationHandle, VectorGenerationValidationError};
+pub(crate) use generation::{
+    ValidatedVectorGenerationHandle, VectorGenerationParts, VectorGenerationValidationError,
+};
 pub(crate) use hnsw::bulk::{BulkConstruction, BulkGraph, BulkParameters, BulkVectors, LinkChange};
 pub(crate) use hnsw::index::VectorIndex;
 pub(crate) use hnsw::model::Candidate;
