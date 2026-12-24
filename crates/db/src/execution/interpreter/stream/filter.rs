@@ -480,7 +480,7 @@ impl<'db> ExecutionContext<'db> {
     /// flight. A `$label` set reads at most `PARALLEL_INDEX_READS` label
     /// bitmaps at once and rejects every other node. Reads beyond one per set
     /// also draw on the request's shared budget (see
-    /// `access::SharedIndexReads`), so parallel steps cannot multiply them.
+    /// `shared_reads::SharedIndexReads`), so parallel steps cannot multiply them.
     ///
     /// A write transaction reads label rows without their dependency (see
     /// [`LabelDependency`]), and an `Evaluate` policy there reuses the label

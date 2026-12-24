@@ -40,6 +40,11 @@ pub(super) fn native_index_ddl_from_ast(
                 spec: index_ddl::index_ddl_drop_spec(spec)?,
             },
         ))),
+        AstNode::GetIndexBuild { spec } => Ok(NativeIndexDdlRoot::Root(
+            logical::RootIndexDdl::new(ir::IndexDdlPlan::GetBuild {
+                spec: index_ddl::index_ddl_create_spec(spec)?,
+            }),
+        )),
         AstNode::GetIndexOperation { operation_id } => Ok(NativeIndexDdlRoot::Root(
             logical::RootIndexDdl::new(ir::IndexDdlPlan::GetOperation {
                 operation_id: ir::IndexOperationId::try_new(operation_id.clone())?,
