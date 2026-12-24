@@ -1,6 +1,8 @@
 //! Bitmap ownership at the storage/execution boundary. Decoding reserves its
 //! structural bound first; consuming iteration retains that reservation. Only
-//! immutable bitmap access is exposed, so growth cannot bypass admission.
+//! immutable bitmap access is exposed, so growth cannot bypass admission. A
+//! [reads-only](Budget::reads_only) budget charges nothing, so a bitmap it
+//! admits holds no guard and is built as an unbudgeted one is.
 use super::{Budget, Reservation};
 use crate::encoding::v2::values::indexes::equality;
 use crate::error::Result;
@@ -77,6 +79,7 @@ impl Bitmap {
 
     pub(crate) fn empty(budget: Option<&Budget>) -> Result<Self> {
         let memory = budget
+            .filter(|budget| budget.is_metered())
             .map(|budget| budget.reserve(size_of::<Self>()))
             .transpose()?;
         Ok(Self {
@@ -88,7 +91,7 @@ impl Bitmap {
     /// A budgeted read reserves a structural bound before decoding; an
     /// unbudgeted native read decodes exactly as it always has.
     pub(crate) fn decode(bytes: &[u8], budget: Option<&Budget>) -> Result<Self> {
-        let Some(budget) = budget else {
+        let Some(budget) = budget.filter(|budget| budget.is_metered()) else {
             return Ok(Self {
                 ids: equality::SecondaryEqualityBitmapValue::decode(bytes)?.into_ids(),
                 memory: None,
@@ -101,7 +104,7 @@ impl Bitmap {
     /// Built-in index rows preserve the existing portable-prefix compatibility
     /// contract. Managed index rows use the stricter `decode` entry point.
     pub(crate) fn decode_builtin(bytes: &[u8], budget: Option<&Budget>) -> Result<Self> {
-        let Some(budget) = budget else {
+        let Some(budget) = budget.filter(|budget| budget.is_metered()) else {
             return Ok(Self {
                 ids: equality::SecondaryEqualityValue::decode(bytes)?.into_ids(),
                 memory: None,
@@ -129,7 +132,7 @@ impl Bitmap {
         ids: roaring::RoaringTreemap,
         budget: Option<&Budget>,
     ) -> Result<Self> {
-        let Some(budget) = budget else {
+        let Some(budget) = budget.filter(|budget| budget.is_metered()) else {
             return Ok(Self { ids, memory: None });
         };
         let memory = Some(budget.reserve(operation_bound(&ids))?);
@@ -162,7 +165,10 @@ impl Bitmap {
 
     pub(crate) fn singleton(id: u64, budget: Option<&Budget>) -> Result<Self> {
         // One tree node, one growing container vector and one short array.
-        let memory = budget.map(|budget| budget.reserve(2048)).transpose()?;
+        let memory = budget
+            .filter(|budget| budget.is_metered())
+            .map(|budget| budget.reserve(2048))
+            .transpose()?;
         Ok(Self {
             ids: [id].into_iter().collect(),
             memory,
@@ -563,6 +569,30 @@ mod tests {
         Bitmap::singleton(1, Some(&budget))
             .unwrap()
             .into_unbudgeted();
+    }
+
+    /// A reads-only budget charges nothing, so the bitmaps it admits hold no
+    /// guard, after set operations too, and the legacy adapter takes them.
+    #[test]
+    fn a_reads_only_budget_admits_bitmaps_without_a_guard() {
+        let budget = Budget::reads_only();
+        let decoded = Bitmap::decode(
+            &equality::SecondaryEqualityBitmapValue::new([3].into_iter().collect()).encode(),
+            Some(&budget),
+        )
+        .unwrap();
+        let (ids, memory) = [
+            Bitmap::singleton(1, Some(&budget)).unwrap(),
+            Bitmap::retain_legacy([2].into_iter().collect(), Some(&budget)).unwrap(),
+            decoded,
+            Bitmap::empty(Some(&budget)).unwrap(),
+        ]
+        .into_iter()
+        .reduce(|left, right| left.union(right).unwrap())
+        .unwrap()
+        .into_parts();
+        assert!(memory.is_none());
+        assert_eq!(ids.iter().collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 
     /// Splitting a bitmap hands its charge to the caller with its IDs: the

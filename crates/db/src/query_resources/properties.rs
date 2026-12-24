@@ -100,7 +100,8 @@ impl Decoded {
         selection: prepared::Selection<'_>,
         budget: Option<&Budget>,
     ) -> Result<Self> {
-        let Some(budget) = budget else {
+        // A reads-only budget charges nothing, so it decodes as no budget does.
+        let Some(budget) = budget.filter(|budget| budget.is_metered()) else {
             // Keep the native decoder's validation and errors, materializing
             // only the selected fields.
             let properties = property::view::decode_selected(
