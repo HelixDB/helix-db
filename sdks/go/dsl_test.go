@@ -2179,6 +2179,7 @@ func TestIndexAndTraversalPublicSurfaceSerializes(t *testing.T) {
 		{"aggregate", G().N(AllNodes()).AggregateBy(AggregateMean, "score")},
 		{"create index", G().CreateIndexIfNotExists(NodeEqualityIndex("User", "email"))},
 		{"drop index", G().DropIndex(NodeEqualityIndex("User", "email"))},
+		{"get build", G().GetIndexBuild(NodeEqualityIndex("User", "email"))},
 		{"get operation", G().GetIndexOperation(operationID)},
 		{"retry operation", G().RetryIndexOperation(operationID)},
 		{"abort operation", G().AbortIndexOperation(operationID)},

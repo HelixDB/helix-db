@@ -40,9 +40,6 @@ pub(super) struct RuleSchedule<'a> {
     access_equality_range_union_candidates: CandidateList,
     access_contradiction_candidates: CandidateList,
     access_source_candidates_by_kind: CandidateTable<logical::AccessSourceKind>,
-    root_control_flow_empty_candidates: CandidateList,
-    root_branch_implementation_candidates: CandidateList,
-    root_repeat_implementation_candidates: CandidateList,
 }
 
 impl<'a> RuleSchedule<'a> {
@@ -69,9 +66,6 @@ impl<'a> RuleSchedule<'a> {
             access_equality_range_union_candidates: CandidateList::default(),
             access_contradiction_candidates: CandidateList::default(),
             access_source_candidates_by_kind: CandidateTable::empty(),
-            root_control_flow_empty_candidates: CandidateList::default(),
-            root_branch_implementation_candidates: CandidateList::default(),
-            root_repeat_implementation_candidates: CandidateList::default(),
         };
         schedule.compile_applicability();
         schedule

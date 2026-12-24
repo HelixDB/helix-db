@@ -2471,6 +2471,10 @@ class Step:
         return cls.struct("DropIndex", {"spec": spec})
 
     @classmethod
+    def get_index_build(cls, spec: IndexSpec) -> "Step":
+        return cls.struct("GetIndexBuild", {"spec": spec})
+
+    @classmethod
     def get_index_operation(cls, operation_id: str) -> "Step":
         """Build the raw AST terminal for an exact-scope status lookup."""
 
@@ -2768,6 +2772,7 @@ class Step:
         if self.variant in {
             "CreateIndex",
             "DropIndex",
+            "GetIndexBuild",
             "GetIndexOperation",
             "RetryIndexOperation",
             "AbortIndexOperation",
@@ -2892,6 +2897,7 @@ class Traversal:
             "EdgeProperties",
             "CreateIndex",
             "DropIndex",
+            "GetIndexBuild",
             "GetIndexOperation",
             "RetryIndexOperation",
             "AbortIndexOperation",
@@ -3261,6 +3267,11 @@ class Traversal:
 
     def drop_index(self, spec: IndexSpec) -> "Traversal":
         return self._push(Step.drop_index(spec), "terminal", "write")
+
+    def get_index_build(self, spec: IndexSpec) -> "Traversal":
+        """Read the build for an exact index definition in the request's storage scope."""
+
+        return self._push(Step.get_index_build(spec), "terminal")
 
     def get_index_operation(self, operation_id: str) -> "Traversal":
         """Read one retained operation in the request's storage scope."""
@@ -4736,6 +4747,7 @@ def _install_aliases() -> None:
             "hybridSearch": "hybrid_search",
             "createIndexIfNotExists": "create_index_if_not_exists",
             "dropIndex": "drop_index",
+            "getIndexBuild": "get_index_build",
             "getIndexOperation": "get_index_operation",
             "retryIndexOperation": "retry_index_operation",
             "abortIndexOperation": "abort_index_operation",

@@ -1764,7 +1764,7 @@ func (s Step) ToAST(input any) (any, error) {
 			return nil, err
 		}
 		return unary("ProjectBindings", fields)
-	case "CreateIndex", "DropIndex", "GetIndexOperation", "RetryIndexOperation", "AbortIndexOperation":
+	case "CreateIndex", "DropIndex", "GetIndexBuild", "GetIndexOperation", "RetryIndexOperation", "AbortIndexOperation":
 		fields, err := jsonFields(s.value)
 		if err != nil {
 			return nil, err
@@ -2235,6 +2235,13 @@ func (t *Traversal) CreateIndexIfNotExists(spec IndexSpec) *Traversal {
 }
 func (t *Traversal) DropIndex(spec IndexSpec) *Traversal {
 	return t.addWrite(step("DropIndex", struct {
+		Spec IndexSpec `json:"spec"`
+	}{spec}))
+}
+
+// GetIndexBuild reads the build for an exact definition in the request storage scope.
+func (t *Traversal) GetIndexBuild(spec IndexSpec) *Traversal {
+	return t.addTerminal(step("GetIndexBuild", struct {
 		Spec IndexSpec `json:"spec"`
 	}{spec}))
 }

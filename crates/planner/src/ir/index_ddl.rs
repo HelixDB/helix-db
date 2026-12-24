@@ -146,12 +146,17 @@ pub enum IndexDdlPlan {
         /// Validated operation ID.
         operation_id: IndexOperationId,
     },
+    /// Read the current build for an exact definition in the execution scope.
+    GetBuild {
+        /// Index definition to match.
+        spec: IndexDdlCreateSpec,
+    },
 }
 
 impl IndexDdlPlan {
     /// CREATE/DROP/RETRY/ABORT own a catalog transaction and must not share an
-    /// open graph write. [`Self::GetOperation`] is a status read and stays on
-    /// the request transaction already open.
+    /// open graph write. Status reads by ID or definition can use the open
+    /// request transaction.
     ///
     /// ```
     /// use helix_planner::catalog::{IndexUniqueness, ScopedPropertyKey};
@@ -175,7 +180,7 @@ impl IndexDdlPlan {
     /// ```
     pub const fn requires_isolated_catalog_transaction(&self) -> bool {
         match self {
-            Self::GetOperation { .. } => false,
+            Self::GetOperation { .. } | Self::GetBuild { .. } => false,
             Self::Create { .. }
             | Self::Drop { .. }
             | Self::RetryOperation { .. }
