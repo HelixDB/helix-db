@@ -746,7 +746,7 @@ async fn assert_vector_search<D: crate::search::vector::Distance>(
         physical_id,
     )
     .expect("active vector generation validates");
-    let hits = crate::search::vector::VectorIndex::<D>::from_generation(&generation)
+    let hits = crate::search::vector::test_support::TestVectorIndex::<D>::new(generation)
         .search(
             db.inner_db().as_ref(),
             query,
@@ -2994,7 +2994,7 @@ async fn prepare_vector_recovery(recovery_stage: VectorRecoveryStage) -> Prepare
             crate::search::vector::test_support::upsert(
                 &crate::search::vector::VectorIndex::<
                     crate::search::vector::distance::Cosine,
-                >::from_generation(&current_generation),
+                >::from_generation(&current_generation, Arc::default()),
                 &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
                 77,
                 &[1.0, 0.0, 0.0],

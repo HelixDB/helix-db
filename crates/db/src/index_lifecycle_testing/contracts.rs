@@ -4271,7 +4271,7 @@ async fn run_active_vector_drop_snapshot_survival() {
         *physical_index_id,
     )
     .expect("snapshot vector generation validates");
-    let vector_index = VectorIndex::<Cosine>::from_generation(&generation);
+    let vector_index = VectorIndex::<Cosine>::from_generation(&generation, Arc::default());
     let snapshot = db
         .lifecycle_test_writer_db()
         .expect("snapshot vector fixture has writer storage")

@@ -19,7 +19,7 @@ use crate::encoding::v1::keys::{DataKeyKind, EdgePropertyByIdKey, Key, KeyPrefix
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::{IndexElementKind, ValidatedDynamicIndexDefinition};
 use crate::search;
-use crate::search::vector::{self, VectorIndex};
+use crate::search::vector;
 use crate::transaction::Mutation;
 
 use super::{
@@ -345,9 +345,12 @@ async fn materialize_properties(
         };
         let read = vector::distance::with_distance!(
             definition.metric(),
-            D => VectorIndex::<D>::for_legacy_migration(physical_name, scope)
-                .legacy_vector_for_migration(transaction, entity_id, definition)
-                .await
+            D => vector::VectorRows::new(
+                transaction,
+                &vector::VectorRowKeyspace::from_legacy_name(physical_name, scope),
+            )
+            .legacy_vector_for_migration::<D>(entity_id, definition)
+            .await
         );
         let read = match read {
             Err(HelixDbError::InvalidVectorItem(vector::VectorItemDecodeError::InvalidVector(

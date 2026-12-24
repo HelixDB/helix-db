@@ -354,15 +354,15 @@ impl<D: Distance> VectorIndex<D> {
     /// Validates and stages current-format metadata without changing its codec.
     ///
     /// Insert/delete recovery owns the surrounding measured transaction. This
-    /// boundary also binds the handle's write-once dimension before any row can
-    /// subsequently be decoded under the updated metadata.
+    /// boundary also refuses metadata of another dimension than the handle's,
+    /// so no row can subsequently be decoded under two dimensions.
     pub(in crate::search::vector) async fn update_metadata(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
         metadata: &VectorIndexMetadata,
     ) -> Result<(), HelixDbError> {
         metadata.validated_state()?;
-        self.remember_dimension(metadata.config.dimension)?;
+        self.require_dimension(metadata.config.dimension)?;
         VectorWriteRows::new(txn, self.row_keyspace()).put_metadata(metadata)
     }
 
@@ -645,7 +645,7 @@ impl<D: Distance> VectorIndex<D> {
             Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
         };
         let layer0_connections = layer0_connections.get().max(doubled_connections.get());
-        let identity = self.build_session_identity()?.clone();
+        let identity = self.build_session_identity().clone();
         let mut mutation_cache =
             session.take_cache(&identity, layer0_connections, upper_connections)?;
         mutation_cache.begin_entity();
@@ -1632,7 +1632,7 @@ impl<D: Distance> VectorIndex<D> {
             return Err(HelixDbError::IndexNotFound(self.name().to_string()));
         };
         let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
-        let identity = self.build_session_identity()?.clone();
+        let identity = self.build_session_identity().clone();
         let mut mutation_cache = session.take_cache(
             &identity,
             degree_limits.layer0.get(),
@@ -4825,8 +4825,10 @@ mod tests {
             crate::search::vector::distance::Cosine,
         >(identity)
         .unwrap();
-        let index =
-            VectorIndex::<crate::search::vector::distance::Cosine>::from_generation(&handle);
+        let index = VectorIndex::<crate::search::vector::distance::Cosine>::from_generation(
+            &handle,
+            Arc::default(),
+        );
         let db = session_test_db("vector-build-session-traversal-reuse").await;
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
@@ -4922,7 +4924,7 @@ mod tests {
             91,
         ))
         .unwrap();
-        let index = VectorIndex::<Euclidean>::from_generation(&handle);
+        let index = VectorIndex::<Euclidean>::from_generation(&handle, Arc::default());
         let db = session_test_db(name).await;
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);

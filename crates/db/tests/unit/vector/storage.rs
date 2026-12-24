@@ -93,12 +93,25 @@ fn legacy_validation_codec_contracts() {
 
     for (key, value) in rows {
         assert!(
-            validate_legacy_row::<distance::Cosine>(&key, &value, &config, dimension).is_ok(),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                &value,
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_ok(),
             "valid {key:?} value must decode"
         );
         assert!(
-            validate_legacy_row::<distance::Cosine>(&key, b"malformed", &config, dimension,)
-                .is_err(),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                b"malformed",
+                &definition,
+                physical_name,
+                dimension,
+            )
+            .is_err(),
             "malformed {key:?} value must fail closed"
         );
     }
@@ -106,13 +119,25 @@ fn legacy_validation_codec_contracts() {
     let zero_key = VectorKey::Vector(VectorItemKey::new(index_id, 0, 2));
     let zero_cosine = encode_item(&Item::<distance::Cosine>::new(vec![0.0, 0.0, 0.0]));
     assert_eq!(
-        validate_legacy_row::<distance::Cosine>(&zero_key, &zero_cosine, &config, dimension,),
+        validate_legacy_row::<distance::Cosine>(
+            &zero_key,
+            &zero_cosine,
+            &definition,
+            physical_name,
+            dimension,
+        ),
         Err("legacy cosine vector payload has zero norm".to_string())
     );
     let zero_euclidean = encode_item(&Item::<distance::Euclidean>::new(vec![0.0, 0.0, 0.0]));
     assert!(
-        validate_legacy_row::<distance::Euclidean>(&zero_key, &zero_euclidean, &config, dimension,)
-            .is_ok(),
+        validate_legacy_row::<distance::Euclidean>(
+            &zero_key,
+            &zero_euclidean,
+            &definition,
+            physical_name,
+            dimension,
+        )
+        .is_ok(),
         "zero norm remains valid for non-cosine metrics"
     );
 
@@ -123,7 +148,8 @@ fn legacy_validation_codec_contracts() {
         &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
             &mismatched,
         ),
-        &config,
+        &definition,
+        physical_name,
         dimension,
     )
     .is_err());
@@ -134,7 +160,8 @@ fn legacy_validation_codec_contracts() {
         &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
             &invalid_state,
         ),
-        &config,
+        &definition,
+        physical_name,
         dimension,
     )
     .is_err());
@@ -147,10 +174,281 @@ fn legacy_validation_codec_contracts() {
         VectorKey::ReverseEdgePrefix(VectorReverseEdgePrefixKey::new(index_id, 1)),
     ] {
         assert!(
-            validate_legacy_row::<distance::Cosine>(&prefix, &[], &config, dimension).is_err(),
+            validate_legacy_row::<distance::Cosine>(
+                &prefix,
+                &[],
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_err(),
             "persisted prefix {prefix:?} must fail closed"
         );
     }
+}
+
+/// Pins what every legacy-namespace check answers for metadata that is
+/// missing, of another contract, of another name, or of a contradictory state.
+#[tokio::test]
+async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
+    const DIFFERS: &str = "legacy vector metadata differs from its persisted definition";
+
+    enum Stored {
+        Missing,
+        Changed,
+        Renamed,
+        Contradictory,
+    }
+
+    let db = Db::open(
+        "production-legacy-namespace-contract-pins",
+        Arc::new(InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let definition = legacy_definition();
+    let physical_name = "production-legacy-namespace-contract";
+    let keyspace =
+        VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
+    let metadata_key = keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
+        keyspace.index_id(),
+    )));
+    let expected = VectorIndexConfig::from_v2_definition(&definition, physical_name);
+    let mut renamed = VectorIndexMetadata::new(expected.clone());
+    renamed.config.index_name = "another-legacy-namespace".to_string();
+    let mut contradictory = VectorIndexMetadata::new(expected.clone());
+    contradictory.max_layer = 1;
+    let fixtures = std::iter::once(("missing", Stored::Missing, None))
+        .chain(
+            crate::search::vector::test_support::CONTRACT_FIELD_CHANGES
+                .iter()
+                .map(|(field, change)| {
+                    let mut metadata = VectorIndexMetadata::new(expected.clone());
+                    change(&mut metadata.config);
+                    (*field, Stored::Changed, Some(metadata))
+                }),
+        )
+        .chain([
+            ("renamed", Stored::Renamed, Some(renamed)),
+            ("contradictory", Stored::Contradictory, Some(contradictory)),
+        ]);
+
+    for (label, stored, metadata) in fixtures {
+        for legacy_bytes in [true, false] {
+            match &metadata {
+                None => db.delete(metadata_key.clone()).await.unwrap(),
+                Some(metadata) if legacy_bytes => db
+                    .put(
+                        metadata_key.clone(),
+                        crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
+                            metadata,
+                        )
+                        .as_slice(),
+                    )
+                    .await
+                    .unwrap(),
+                Some(metadata) => db
+                    .put(metadata_key.clone(), encode_metadata(metadata).as_slice())
+                    .await
+                    .unwrap(),
+            };
+            let rows = VectorRows::new(&db, &keyspace);
+            let SimHashDirectoryValidationOutcome::Invalid { reason } = rows
+                .validate_simhash_directory::<distance::Cosine>(
+                    None,
+                    &definition,
+                    if legacy_bytes {
+                        SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint
+                    } else {
+                        SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint
+                    },
+                    usize::MAX,
+                    u64::MAX,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("{label}: the directory proof must refuse this metadata")
+            };
+            match stored {
+                Stored::Missing => assert_eq!(reason, "vector metadata row is missing", "{label}"),
+                Stored::Changed => assert_eq!(reason, DIFFERS, "{label}"),
+                Stored::Renamed => assert_eq!(
+                    reason, "vector metadata physical name differs from its namespace",
+                    "{label}"
+                ),
+                Stored::Contradictory => assert!(
+                    reason.starts_with("vector metadata state is invalid: "),
+                    "{label}: {reason}"
+                ),
+            }
+            if !legacy_bytes {
+                continue;
+            }
+
+            for lane in [VectorStorageLane::Core, VectorStorageLane::Hot] {
+                let LegacyVectorValidationOutcome::Invalid { reason } = rows
+                    .validate_legacy_physical::<distance::Cosine>(
+                        lane,
+                        None,
+                        &definition,
+                        LegacyVectorValidationMode::ReadOnly,
+                        usize::MAX,
+                        u64::MAX,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("{label}: the {lane:?} lane proof must refuse this metadata")
+                };
+                match (&stored, lane) {
+                    (Stored::Missing, _) => {
+                        assert_eq!(reason, "legacy vector metadata row is missing", "{label}")
+                    }
+                    (Stored::Changed, _) | (Stored::Renamed, VectorStorageLane::Core) => {
+                        assert_eq!(reason, DIFFERS, "{label}")
+                    }
+                    (Stored::Renamed, _) => assert!(
+                        reason.starts_with(
+                            "legacy vector metadata is invalid: Configuration error: Vector index id collision"
+                        ),
+                        "{label}: {reason}"
+                    ),
+                    (Stored::Contradictory, VectorStorageLane::Core) => assert!(
+                        reason.starts_with("legacy vector metadata state is invalid: "),
+                        "{label}: {reason}"
+                    ),
+                    (Stored::Contradictory, _) => assert!(
+                        reason.starts_with("legacy vector metadata is invalid: "),
+                        "{label}: {reason}"
+                    ),
+                }
+            }
+
+            let migration_read = rows
+                .legacy_vector_for_migration::<distance::Cosine>(1, &definition)
+                .await;
+            let opened = rows.open(&definition, VectorMetadataEncoding::Legacy).await;
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+            let transcoded = VectorRows::new(&transaction, &keyspace)
+                .transcode_legacy_metadata(&definition, "canonical-namespace")
+                .await;
+            transaction.rollback();
+            match stored {
+                Stored::Missing => {
+                    assert!(
+                        matches!(
+                            migration_read,
+                            Ok(LegacyVectorMigrationRead::Absent { input_bytes })
+                                if input_bytes == metadata_key.len() as u64
+                        ),
+                        "{label}"
+                    );
+                    assert!(
+                        matches!(&opened, Ok(VectorMetadataOpen::Missing)),
+                        "{label}: {opened:?}"
+                    );
+                    assert!(
+                        matches!(
+                            &transcoded,
+                            Err(HelixDbError::InvariantViolation(message))
+                                if message == "legacy vector metadata disappeared before adoption activation"
+                        ),
+                        "{label}: {transcoded:?}"
+                    );
+                }
+                Stored::Changed => {
+                    assert!(
+                        matches!(
+                            &migration_read,
+                            Err(HelixDbError::IndexCatalogCorruption(message))
+                                if *message == format!(
+                                    "legacy vector metadata for '{physical_name}' conflicts with its persisted definition"
+                                )
+                        ),
+                        "{label}: {migration_read:?}"
+                    );
+                    assert!(
+                        matches!(&opened, Ok(VectorMetadataOpen::AnotherContract { .. })),
+                        "{label}: {opened:?}"
+                    );
+                    assert!(
+                        matches!(
+                            &transcoded,
+                            Err(HelixDbError::InvariantViolation(message))
+                                if message == "legacy vector metadata changed before adoption activation"
+                        ),
+                        "{label}: {transcoded:?}"
+                    );
+                }
+                Stored::Renamed => {
+                    assert!(
+                        matches!(
+                            &migration_read,
+                            Err(HelixDbError::IndexCatalogCorruption(message))
+                                if message.ends_with("conflicts with its persisted definition")
+                        ),
+                        "{label}: {migration_read:?}"
+                    );
+                    for (site, error) in [("open", opened.err()), ("transcode", transcoded.err())] {
+                        assert!(
+                            matches!(
+                                &error,
+                                Some(HelixDbError::Config(message))
+                                    if message.starts_with("Vector index id collision")
+                            ),
+                            "{label} {site}: {error:?}"
+                        );
+                    }
+                }
+                Stored::Contradictory => {
+                    assert!(
+                        matches!(migration_read, Err(HelixDbError::InvalidVectorConfig(_))),
+                        "{label}"
+                    );
+                    for (site, error) in [("open", opened.err()), ("transcode", transcoded.err())] {
+                        assert!(
+                            matches!(&error, Some(HelixDbError::InvalidVectorConfig(_))),
+                            "{label} {site}: {error:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Metadata of the namespace's own contract passes every check, and the
+    // transcode rewrites only the name and the encoding.
+    let mut own = VectorIndexMetadata::new(expected.clone());
+    db.put(
+        metadata_key.clone(),
+        crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(&own)
+            .as_slice(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        VectorRows::new(&db, &keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Proven(_)
+    ));
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let measurement = VectorRows::new(&transaction, &keyspace)
+        .transcode_legacy_metadata(&definition, "canonical-namespace")
+        .await
+        .unwrap();
+    own.config.index_name = "canonical-namespace".to_string();
+    let transcoded = transaction.get(&metadata_key).await.unwrap().unwrap();
+    assert_eq!(transcoded.as_ref(), encode_metadata(&own).as_slice());
+    assert_eq!(
+        (measurement.operations(), measurement.encoded_bytes()),
+        (1, (metadata_key.len() + transcoded.len()) as u64)
+    );
+    transaction.rollback();
+
+    db.close().await.unwrap();
 }
 
 /// Exercises exact migration-read absence, corruption, and payload outcomes.

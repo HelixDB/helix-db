@@ -163,6 +163,7 @@ fn identity(dimension: usize) -> VectorGenerationIdentity {
 fn index<D: Distance>(dimension: usize) -> VectorIndex<D> {
     VectorIndex::from_generation(
         &ValidatedVectorGenerationHandle::create_current::<D>(identity(dimension)).unwrap(),
+        Arc::default(),
     )
 }
 
@@ -457,11 +458,18 @@ async fn concurrent_build_is_symmetric_linked_and_searchable() {
 
     let queries = self::source(8, 200, dimension, config.ml);
     let params = SearchParams::new(10).unwrap();
+    let searchable = crate::search::vector::test_support::TestVectorIndex::<Euclidean>::new(
+        crate::search::vector::test_support::configured_like::<Euclidean>(
+            ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
+                .unwrap(),
+            &config,
+        ),
+    );
     let mut found = [0_usize; 2];
     for (_, query, _) in &queries {
         let exact = exact_top(&source, query, 10);
         for (database, found) in [&bulk, &serial].into_iter().zip(found.iter_mut()) {
-            *found += index
+            *found += searchable
                 .search(database.as_ref(), query, &params)
                 .await
                 .unwrap()
@@ -745,6 +753,13 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
         .with_simhash_mode(vector::SimHashMode::Off)
         .with_pre_simhash_sampling_ratio(1.0)
         .unwrap();
+    let searchable = crate::search::vector::test_support::TestVectorIndex::<Euclidean>::new(
+        crate::search::vector::test_support::configured_like::<Euclidean>(
+            ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
+                .unwrap(),
+            &config,
+        ),
+    );
     for (name, db) in [("bulk", &bulk), ("serial", &serial)] {
         let rows = VectorRows::new(db.as_ref(), index.row_keyspace());
         let entry = rows.metadata().await.unwrap().unwrap().entry_point.unwrap();
@@ -765,7 +780,10 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
 
         let mut missed = Vec::new();
         for (entity, vector, _) in &source {
-            let results = index.search(db.as_ref(), vector, &params).await.unwrap();
+            let results = searchable
+                .search(db.as_ref(), vector, &params)
+                .await
+                .unwrap();
             if results.first().map(|result| result.entity_id()) != Some(*entity) {
                 missed.push(*entity);
             }
@@ -1591,7 +1609,7 @@ async fn write_serially<D: Distance>(
 /// Entities of `live` a search for their own vector returns among ten.
 async fn found_by_own_vector<D: Distance>(
     db: &slatedb::Db,
-    index: &VectorIndex<D>,
+    index: &crate::search::vector::test_support::TestVectorIndex<D>,
     live: &Live,
 ) -> usize {
     let params = SearchParams::new(10).unwrap();
@@ -1704,12 +1722,19 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     let gone = gone.into_iter().collect::<Vec<_>>();
     assert!(deleted.len() > 400 && gone.len() < deleted.len());
 
+    let searchable = crate::search::vector::test_support::TestVectorIndex::<Euclidean>::new(
+        crate::search::vector::test_support::configured_like::<Euclidean>(
+            ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
+                .unwrap(),
+            &config,
+        ),
+    );
     let mut found = [0_usize; 2];
     for (database, found) in [&bulk, &serial].into_iter().zip(found.iter_mut()) {
         write_serially(database, &index, &writes).await;
         assert_stored_graph_contract(database, &index, &config, &live, &gone, Links::Repaired)
             .await;
-        *found = found_by_own_vector(database, &index, &live).await;
+        *found = found_by_own_vector(database, &searchable, &live).await;
     }
     let [bulk_found, serial_found] = found;
     assert!(

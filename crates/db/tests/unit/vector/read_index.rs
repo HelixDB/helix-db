@@ -57,12 +57,11 @@ async fn managed_reads_guard_generations() {
     )
     .unwrap();
     assert!(exact._cache_read_guard.is_some());
-    assert!(exact.get_metadata(read).await.unwrap().is_none());
+    // The facade searches only a proven row, so a missing row stops at the
+    // handle's open.
     assert!(matches!(
-        exact
-            .search(read, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
-            .await,
-        Err(HelixDbError::IndexNotFound(_))
+        handle.open(read).await.unwrap(),
+        crate::search::vector::VectorMetadataOpen::Missing
     ));
 
     let stale = ValidatedVectorReadIndex::<Cosine>::managed(

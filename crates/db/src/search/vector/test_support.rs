@@ -7,6 +7,8 @@
 
 use std::num::NonZeroU64;
 
+use slatedb::DbReadOps;
+
 use crate::encoding::keys::scope::DataScope;
 use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::NodeId;
@@ -14,24 +16,61 @@ use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
+use crate::search::vector::hnsw::restricted::{
+    effective_filtered_beam_percent, RestrictedSearchStats,
+};
+use crate::search::vector::hnsw::search::{SearchObserver, SearchSession};
 use crate::search::vector::{
-    generation, MeasuredVectorTransaction, VectorBuildSession, VectorDimension,
-    VectorGenerationIdentity, VectorIndex,
+    generation, MeasuredVectorTransaction, ProvenVectorMetadata, RestrictedVectorCandidates,
+    SearchParams, SearchResult, SearchStats, ValidatedVectorGenerationHandle, VectorBuildSession,
+    VectorDimension, VectorGenerationIdentity, VectorIndex, VectorIndexConfig, VectorMetadataOpen,
 };
 
 /// Retained bytes no test graph reaches, so a session never evicts.
 const SESSION_BYTES: NonZeroU64 = NonZeroU64::new(1 << 34).unwrap();
 
-/// Opens the namespace `name` hashes to as an adopted generation of
-/// `dimension` components, which keeps no SimHash directory.
+/// A stored configuration field and one change to it.
+pub(crate) type ContractFieldChange = (&'static str, fn(&mut VectorIndexConfig));
+
+/// One change to each stored configuration field other than the index name.
 ///
-/// A build session plans only in a generation's namespace. The handle
-/// addresses the rows `VectorIndex::new(name)` addresses, so handles made
-/// there read what this one writes.
-pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> VectorIndex<D> {
+/// Applied to a configuration with the default parameters, each change
+/// leaves it valid and makes it another physical contract, so a site that
+/// compares stored metadata with its definition must refuse every one. The
+/// index name is left out because a metadata read refuses a foreign name
+/// before any comparison.
+pub(crate) const CONTRACT_FIELD_CHANGES: [ContractFieldChange; 10] = [
+    ("property_name", |config| {
+        config.property_name.push_str("_other")
+    }),
+    ("dimension", |config| config.dimension += 1),
+    ("m", |config| config.m -= 1),
+    ("m0", |config| config.m0 += 1),
+    ("ef_construction", |config| config.ef_construction += 1),
+    ("ml", |config| {
+        config.ml = f32::from_bits(config.ml.to_bits() + 1)
+    }),
+    ("simhash_threshold", |config| config.simhash_threshold -= 1),
+    ("sampling_ratio", |config| config.sampling_ratio /= 2.0),
+    ("adaptive_enabled", |config| {
+        config.adaptive_enabled = !config.adaptive_enabled
+    }),
+    ("adaptive_failure_prob", |config| {
+        config.adaptive_failure_prob /= 2.0
+    }),
+];
+
+/// Makes the capability of an adopted generation of `dimension` components
+/// in the namespace `name` hashes to within `scope`. It keeps no SimHash
+/// directory.
+pub(crate) fn handle<D: Distance>(
+    name: impl Into<String>,
+    scope: DataScope,
+    dimension: usize,
+) -> ValidatedVectorGenerationHandle {
     let name = name.into();
     let identity = VectorGenerationIdentity::try_new(
-        DataScope::LegacyUnscoped,
+        scope,
         1,
         name.clone(),
         index_id_from_name(&name),
@@ -41,7 +80,201 @@ pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> V
         VectorDimension::try_new(dimension).expect("test index dimension is valid"),
     )
     .expect("test generation identity is valid");
-    VectorIndex::from_generation(&generation::test_support::adopted::<D>(identity))
+    generation::test_support::adopted::<D>(identity)
+}
+
+/// Opens the unscoped namespace `name` hashes to as an adopted generation of
+/// `dimension` components, with a projection registry of its own.
+///
+/// A build session plans only in a generation's namespace. Every handle made
+/// for one name addresses the same rows, so each reads what another writes.
+pub(crate) fn index<D: Distance>(name: impl Into<String>, dimension: usize) -> VectorIndex<D> {
+    VectorIndex::from_generation(
+        &handle::<D>(name, DataScope::LegacyUnscoped, dimension),
+        Default::default(),
+    )
+}
+
+/// [`index`], kept together with its handle so a test can search it.
+pub(crate) fn searchable_index<D: Distance>(
+    name: impl Into<String>,
+    dimension: usize,
+) -> TestVectorIndex<D> {
+    TestVectorIndex::new(handle::<D>(name, DataScope::LegacyUnscoped, dimension))
+}
+
+/// Gives `handle` the definition `configure` makes of the default one, for a
+/// test that stores metadata with other settings.
+pub(crate) fn configured<D: Distance>(
+    handle: ValidatedVectorGenerationHandle,
+    configure: impl FnOnce(
+        crate::config::VectorIndexDefinition,
+    ) -> crate::config::ConfigResult<crate::config::VectorIndexDefinition>,
+) -> ValidatedVectorGenerationHandle {
+    assert_eq!(
+        handle.identity().entity_kind(),
+        IndexElementKind::Node,
+        "configured test definitions are made for node generations"
+    );
+    let definition = crate::config::VectorIndexDefinition::new_node(
+        "TestVector",
+        "embedding",
+        handle.dimension().get(),
+        D::SEMANTICS.metric(),
+    )
+    .and_then(configure)
+    .expect("test vector settings are valid");
+    generation::test_support::with_definition(
+        handle,
+        crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(&definition)
+            .expect("test vector settings satisfy V2 validation"),
+    )
+}
+
+/// [`configured`] with every HNSW setting of `config`, for a test that stores
+/// the metadata row `config` describes.
+pub(crate) fn configured_like<D: Distance>(
+    handle: ValidatedVectorGenerationHandle,
+    config: &VectorIndexConfig,
+) -> ValidatedVectorGenerationHandle {
+    assert_eq!(
+        config.index_name,
+        handle.physical_name(),
+        "a test row names its own generation"
+    );
+    configured::<D>(handle, |definition| {
+        definition
+            .with_m(config.m)?
+            .with_m0(config.m0)?
+            .with_ef_construction(config.ef_construction)?
+            .with_ml(config.ml)?
+            .with_simhash_threshold(config.simhash_threshold)?
+            .with_sampling_ratio(config.sampling_ratio)?
+            .with_adaptive_enabled(config.adaptive_enabled)
+            .with_adaptive_failure_prob(config.adaptive_failure_prob)
+    })
+}
+
+/// A test index together with the generation handle it was made from.
+///
+/// It dereferences to the index. Its searches open the generation's metadata
+/// row through the handle, the one path that proves a row against its
+/// generation's definition, and then run the production search against that
+/// proof, exactly as request execution does. A row the handle's definition
+/// does not describe is refused, so a test that stores other HNSW settings
+/// gives its handle a definition carrying them
+/// ([`generation::test_support::with_definition`]).
+pub(crate) struct TestVectorIndex<D: Distance> {
+    handle: ValidatedVectorGenerationHandle,
+    index: VectorIndex<D>,
+}
+
+impl<D: Distance> std::ops::Deref for TestVectorIndex<D> {
+    type Target = VectorIndex<D>;
+
+    fn deref(&self) -> &VectorIndex<D> {
+        &self.index
+    }
+}
+
+impl<D: Distance> TestVectorIndex<D> {
+    /// Makes the index of `handle`, with a projection registry of its own.
+    pub(crate) fn new(handle: ValidatedVectorGenerationHandle) -> Self {
+        let index = VectorIndex::from_generation(&handle, Default::default());
+        Self { handle, index }
+    }
+
+    /// Applies an option that consumes the index, such as a scripted layer
+    /// policy or a read cache.
+    pub(crate) fn map(self, option: impl FnOnce(VectorIndex<D>) -> VectorIndex<D>) -> Self {
+        Self {
+            index: option(self.index),
+            handle: self.handle,
+        }
+    }
+
+    /// Opens the metadata row through `read` as a search does. A missing
+    /// row is `IndexNotFound`.
+    pub(crate) async fn open(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+    ) -> Result<ProvenVectorMetadata, HelixDbError> {
+        match self.handle.open(read).await? {
+            VectorMetadataOpen::Proven(metadata) => Ok(metadata),
+            VectorMetadataOpen::Missing => Err(HelixDbError::IndexNotFound(
+                self.handle.physical_name().to_string(),
+            )),
+            VectorMetadataOpen::AnotherContract { .. } => Err(HelixDbError::InvariantViolation(
+                "test vector metadata stores another contract than its handle's definition"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Opens the row and runs [`VectorIndex::search_proven`].
+    pub(crate) async fn search(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+    ) -> Result<Vec<SearchResult>, HelixDbError> {
+        let metadata = self.open(read).await?;
+        self.index
+            .search_proven(read, &metadata, query, params)
+            .await
+    }
+
+    /// Opens the row and runs the production traversal while collecting its
+    /// diagnostics.
+    pub(crate) async fn search_with_stats(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+    ) -> Result<(Vec<SearchResult>, SearchStats), HelixDbError> {
+        let metadata = self.open(read).await?;
+        let mut stats = SearchStats::default();
+        let results = SearchSession::new(&self.index, read, SearchObserver::collecting(&mut stats))
+            .run_proven(&metadata, query, params)
+            .await?;
+        Ok((results, stats))
+    }
+
+    /// Opens the row and runs [`VectorIndex::search_restricted_proven`].
+    pub(crate) async fn search_restricted(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+        allowed: &RestrictedVectorCandidates,
+    ) -> Result<Vec<SearchResult>, HelixDbError> {
+        let metadata = self.open(read).await?;
+        self.index
+            .search_restricted_proven(read, &metadata, query, params, allowed)
+            .await
+    }
+
+    /// Opens the row and runs the production restricted search at a
+    /// request's beam, returning the statistics it gathered.
+    pub(crate) async fn search_restricted_with_stats(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        params: &SearchParams,
+        allowed: &RestrictedVectorCandidates,
+    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
+        let metadata = self.open(read).await?;
+        self.index
+            .search_restricted_proven_with_beam_percent(
+                read,
+                &metadata,
+                query,
+                params,
+                allowed,
+                effective_filtered_beam_percent(),
+            )
+            .await
+    }
 }
 
 /// Plans one upsert of `node_id` as one entity. Without a `layer` the index

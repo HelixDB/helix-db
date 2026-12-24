@@ -32,7 +32,7 @@ use crate::index_lifecycle::{
     LegacyVectorPhysicalReservation, ValidatedDynamicIndexDefinition,
     ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
 };
-use crate::search::vector::VectorIndexConfig;
+use crate::search::vector::VectorMetadataContractError;
 use crate::transaction::Mutation;
 
 use super::{
@@ -318,16 +318,19 @@ pub(super) async fn fence_sources_batch(
                         "legacy vector source name hashes to another reservation".to_string(),
                     ));
                 }
-                let source = catalog.source_for_name(&metadata.config.index_name)?;
-                let expected = VectorIndexConfig::from_v2_definition(
-                    &source.owner.definition,
-                    &metadata.config.index_name,
-                );
-                if !metadata.config.has_same_physical_contract(&expected) {
-                    return Err(HelixDbError::IndexCatalogCorruption(
-                        "legacy vector source metadata conflicts with its active definition"
-                            .to_string(),
-                    ));
+                let physical_name = metadata.config.index_name.clone();
+                let source = catalog.source_for_name(&physical_name)?;
+                match metadata.prove_contract(&source.owner.definition, &physical_name) {
+                    Ok(_) => {}
+                    Err(VectorMetadataContractError::InvalidState(error)) => {
+                        return Err(error.into());
+                    }
+                    Err(VectorMetadataContractError::AnotherContract { .. }) => {
+                        return Err(HelixDbError::IndexCatalogCorruption(
+                            "legacy vector source metadata conflicts with its active definition"
+                                .to_string(),
+                        ));
+                    }
                 }
                 let Some(retiring) =
                     reservation.begin_retirement(source.owner.index_id, source.owner.generation)
@@ -1338,6 +1341,131 @@ mod tests {
             ),
         ))
         .is_err());
+    }
+
+    /// Pins what fencing answers for a source whose metadata is missing, of
+    /// another contract, of another name, or of a contradictory state.
+    #[tokio::test]
+    async fn fencing_proves_the_metadata_contract_of_each_source() {
+        use crate::search::vector::{VectorIndexConfig, VectorIndexMetadata};
+
+        let db = database("fence-contract").await;
+        let scope = DataScope::LegacyUnscoped;
+        let physical_name = "fenced-legacy-source";
+        let physical_id = VectorPhysicalIndexId::new(
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(physical_name),
+        )
+        .unwrap();
+        let index_id = IndexId::new(7).unwrap();
+        let generation = IndexGenerationId::new(3).unwrap();
+        let definition = vector_definition();
+        let catalog = LegacyVectorRetirementCatalog {
+            active: BTreeMap::from([((index_id, generation), definition.clone())]),
+            sources: vec![LegacyVectorRetirementSource {
+                owner: ActiveVectorOwner {
+                    index_id,
+                    generation,
+                    definition: definition.clone(),
+                },
+                exact_name: Some(physical_name.to_string()),
+                tenant_prefix: None,
+            }],
+        };
+        db.put(
+            reservation_key(physical_id),
+            encoded_reservation(LegacyVectorPhysicalReservation::LegacySource),
+        )
+        .await
+        .unwrap();
+        let job = running_job(MigrationStage::FenceLegacyVectorSources);
+        let expected = VectorIndexConfig::from_v2_definition(&definition, physical_name);
+        let fence = async |metadata: Option<&VectorIndexMetadata>| {
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+            if let Some(metadata) = metadata {
+                transaction
+                    .put(
+                        core_key(scope, physical_id, true),
+                        crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
+                            metadata,
+                        )
+                        .as_slice(),
+                    )
+                    .unwrap();
+            }
+            let outcome = fence_sources_batch(
+                &transaction,
+                scope,
+                config::MigrationTuning::default(),
+                &job,
+                &catalog,
+            )
+            .await;
+            let reservation = transaction
+                .get(reservation_key(physical_id))
+                .await
+                .unwrap()
+                .map(|value| decode_reservation(&value).unwrap());
+            transaction.rollback();
+            (outcome, reservation)
+        };
+
+        let (missing, _) = fence(None).await;
+        assert!(
+            matches!(
+                &missing,
+                Err(HelixDbError::MigrationRequired { reason })
+                    if *reason == format!(
+                        "legacy vector source {} lost metadata before it was fenced",
+                        physical_id.get()
+                    )
+            ),
+            "{missing:?}"
+        );
+        for (field, change) in crate::search::vector::test_support::CONTRACT_FIELD_CHANGES {
+            let mut metadata = VectorIndexMetadata::new(expected.clone());
+            change(&mut metadata.config);
+            let (changed, _) = fence(Some(&metadata)).await;
+            assert!(
+                matches!(
+                    &changed,
+                    Err(HelixDbError::IndexCatalogCorruption(message))
+                        if message == "legacy vector source metadata conflicts with its active definition"
+                ),
+                "{field}: {changed:?}"
+            );
+        }
+        let mut renamed = VectorIndexMetadata::new(expected.clone());
+        renamed.config.index_name = "another-legacy-source".to_string();
+        let (renamed, _) = fence(Some(&renamed)).await;
+        assert!(
+            matches!(
+                &renamed,
+                Err(HelixDbError::IndexCatalogCorruption(message))
+                    if message == "legacy vector source name hashes to another reservation"
+            ),
+            "{renamed:?}"
+        );
+        let mut contradictory = VectorIndexMetadata::new(expected.clone());
+        contradictory.max_layer = 1;
+        let (contradictory, _) = fence(Some(&contradictory)).await;
+        assert!(
+            matches!(contradictory, Err(HelixDbError::InvalidVectorConfig(_))),
+            "a contradictory state is refused before the contract"
+        );
+
+        let (fenced, reservation) = fence(Some(&VectorIndexMetadata::new(expected))).await;
+        assert!(
+            matches!(fenced, Ok(MigrationBatch::Advanced { rows: 1, .. })),
+            "{fenced:?}"
+        );
+        assert_eq!(
+            reservation,
+            Some(LegacyVectorPhysicalReservation::RetiringSource {
+                index_id,
+                generation,
+            })
+        );
+        db.close().await.unwrap();
     }
 
     #[tokio::test]

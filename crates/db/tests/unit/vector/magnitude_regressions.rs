@@ -38,11 +38,11 @@ fn definition(metric: VectorDistanceMetric) -> ValidatedVectorIndexDefinition {
     definition
 }
 
-async fn create_index<D: Distance>(name: &str) -> (Db, VectorIndex<D>) {
+async fn create_index<D: Distance>(name: &str) -> (Db, test_support::TestVectorIndex<D>) {
     let db = Db::open(name, Arc::new(InMemory::new()))
         .await
         .expect("magnitude fixture database opens");
-    let index = test_support::index::<D>(format!("{name}-index"), DIMENSION);
+    let index = test_support::searchable_index::<D>(format!("{name}-index"), DIMENSION);
     let transaction = db
         .begin(IsolationLevel::Snapshot)
         .expect("magnitude fixture create transaction opens");
@@ -426,7 +426,7 @@ async fn exercise_mutation_rejection<D: Distance>(
     let outside = magnitude_oracle::next_up(limit);
     insert_committed(&db, &base_index, 99, &[limit, -limit]).await;
     let before = namespace_rows(&db, base_index.row_keyspace()).await;
-    let index = VectorIndex::<D>::new(base_index.name());
+    let index = test_support::index::<D>(base_index.name(), DIMENSION);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let result = test_support::upsert(
         &index,
@@ -461,7 +461,7 @@ async fn exercise_mutation_rejection<D: Distance>(
 
     insert_committed(&db, &base_index, 2, &[0.25, -0.25]).await;
     let before = namespace_rows(&db, base_index.row_keyspace()).await;
-    let index = VectorIndex::<D>::new(base_index.name());
+    let index = test_support::index::<D>(base_index.name(), DIMENSION);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let result = test_support::upsert(&index, &measured, 2, &[outside, 0.0], Some(0)).await;

@@ -377,7 +377,7 @@ pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vect
         physical_index_id,
     )
     .expect("test distance matches the canonical vector definition");
-    let index = search::vector::VectorIndex::<D>::from_generation(&generation);
+    let index = search::vector::VectorIndex::<D>::from_generation(&generation, Arc::default());
     index
         .stage_create(
             &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
