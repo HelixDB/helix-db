@@ -996,6 +996,50 @@ mod tests {
     use proptest::prelude::*;
     use slatedb::IsolationLevel;
 
+    /// A physical vector index name is stored in the index's metadata row,
+    /// and its xxh3-64 is the index id in every key of a legacy vector index.
+    #[test]
+    fn vector_physical_names_and_index_ids_are_frozen() {
+        let node = vector_index_name(VectorElementType::Node, "Document", "embedding");
+        let edge = vector_index_name(VectorElementType::Edge, "Document", "embedding");
+        let tenant = vector_tenant_index_name(
+            VectorElementType::Node,
+            "Document",
+            "embedding",
+            "tenant",
+            &PropertyValue::String("acme".to_string()),
+        );
+        let prefix = vector_tenant_index_name_prefix(
+            VectorElementType::Node,
+            "Document",
+            "embedding",
+            "tenant",
+        );
+        assert_eq!(
+            [
+                node.as_str(),
+                edge.as_str(),
+                tenant.as_str(),
+                prefix.as_str()
+            ],
+            [
+                "vec:n:6eed39d58ed1b9e7:b37be1bb84a85e61",
+                "vec:e:6eed39d58ed1b9e7:b37be1bb84a85e61",
+                "vecmt:n:6eed39d58ed1b9e7:b37be1bb84a85e61:b20d60a585b67697:2501cdcfce0da113",
+                "vecmt:n:6eed39d58ed1b9e7:b37be1bb84a85e61:b20d60a585b67697:",
+            ]
+        );
+        assert_eq!(
+            [&node, &edge, &tenant]
+                .map(|name| format!("{:#018x}", vector::index_id_from_name(name))),
+            [
+                "0x3fd3f312701d8ca1",
+                "0xc36b5f2e1b089cbd",
+                "0xf9e1e4dc07f8aff1"
+            ]
+        );
+    }
+
     fn current_range_bytes(direction: RangeIndexDirection, value: &PropertyValue) -> Vec<u8> {
         let crate::encoding::v2::values::property::range_index_value::RangeValueProjection::Indexed(
             value,
