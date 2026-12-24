@@ -13,9 +13,11 @@
 //!   first `n` input rows therefore pulls fewer than `2n` and reads their
 //!   records in about `log2 n` round trips, and a long read reaches full
 //!   batches after eight.
-//! - Under a row-memory budget every batch holds one row, so the cursor holds
-//!   one record at a time, as per-row evaluation does, and never fails a
-//!   budget that per-row evaluation fits.
+//! - Under a row-memory budget that charges memory every batch holds one row,
+//!   so the cursor holds one record at a time, as per-row evaluation does,
+//!   and never fails a budget that per-row evaluation fits. A
+//!   [reads-only](crate::query_resources::Budget::reads_only) budget batches
+//!   as no budget does.
 //! - Errors keep their per-row order: rows kept before the first failing row
 //!   of a batch, or before an input error, are emitted first, and the error
 //!   is raised only when the consumer asks for the next row. A consumer that
@@ -101,7 +103,9 @@ impl<'a> Retain<'a> {
                 (Ok(()), Ok(false)) => After::Done,
             };
             self.kept = kept.into_iter();
-            self.batch_rows = match ctx.row_memory {
+            // A reads-only budget charges nothing, so it batches as no budget
+            // does.
+            self.batch_rows = match ctx.row_memory.as_ref().filter(|budget| budget.is_metered()) {
                 Some(_) => 1,
                 None => self.batch_rows.saturating_mul(2).min(RECORD_BATCH_ROWS),
             };
