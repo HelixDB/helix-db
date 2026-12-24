@@ -150,40 +150,6 @@ impl<'a> RuleSchedule<'a> {
                 };
                 (CandidateSlice::empty(), FeatureCandidates::one(noop))
             }
-            logical::LogicalExpr::RootBranch(branch) => {
-                let empty = rules::root_branch_has_empty_input(branch);
-                let empty_candidate = if empty {
-                    self.root_control_flow_empty_candidates.as_slice()
-                } else {
-                    CandidateSlice::empty()
-                };
-                let implementation = if empty {
-                    CandidateSlice::empty()
-                } else {
-                    self.root_branch_implementation_candidates.as_slice()
-                };
-                (
-                    CandidateSlice::empty(),
-                    FeatureCandidates::two(empty_candidate, implementation),
-                )
-            }
-            logical::LogicalExpr::RootRepeat(repeat) => {
-                let empty = rules::root_repeat_has_empty_input(repeat);
-                let empty_candidate = if empty {
-                    self.root_control_flow_empty_candidates.as_slice()
-                } else {
-                    CandidateSlice::empty()
-                };
-                let implementation = if empty {
-                    CandidateSlice::empty()
-                } else {
-                    self.root_repeat_implementation_candidates.as_slice()
-                };
-                (
-                    CandidateSlice::empty(),
-                    FeatureCandidates::two(empty_candidate, implementation),
-                )
-            }
             _ => (CandidateSlice::empty(), FeatureCandidates::empty()),
         };
         RuleCandidates::new(self.rules.as_slice(), broad, narrow, features)

@@ -105,27 +105,6 @@ impl RuleApplicability {
                 }
                 _ => false,
             },
-            Self::RootControlFlowEmptyInputCandidate => match expr {
-                logical::LogicalExpr::RootBranch(branch) => {
-                    candidates::root_branch_has_empty_input(branch)
-                }
-                logical::LogicalExpr::RootRepeat(repeat) => {
-                    candidates::root_repeat_has_empty_input(repeat)
-                }
-                _ => false,
-            },
-            Self::RootBranchImplementationCandidate => match expr {
-                logical::LogicalExpr::RootBranch(branch) => {
-                    !candidates::root_branch_has_empty_input(branch)
-                }
-                _ => false,
-            },
-            Self::RootRepeatImplementationCandidate => match expr {
-                logical::LogicalExpr::RootRepeat(repeat) => {
-                    !candidates::root_repeat_has_empty_input(repeat)
-                }
-                _ => false,
-            },
             Self::AccessSourceKinds(kinds) => match expr {
                 logical::LogicalExpr::AccessPath(access) => kinds.contains(access.source_kind()),
                 _ => false,
@@ -193,9 +172,6 @@ mod tests {
         assert!(!RuleApplicability::access_equality_range_intersection_candidate().matches(&pure));
         assert!(!RuleApplicability::access_equality_range_union_candidate().matches(&pure));
         assert!(!RuleApplicability::access_contradiction_candidate().matches(&pure));
-        assert!(!RuleApplicability::root_control_flow_empty_input_candidate().matches(&pure));
-        assert!(!RuleApplicability::root_branch_implementation_candidate().matches(&pure));
-        assert!(!RuleApplicability::root_repeat_implementation_candidate().matches(&pure));
         assert!(!RuleApplicability::only(logical::LogicalExprKind::AccessPipeline).matches(&pure));
         assert!(RuleApplicability::any().matches(&pure));
 

@@ -50,6 +50,15 @@ impl Builder {
         Ok(())
     }
 
+    /// Add every member of `ids`, which stays admitted until they are added.
+    pub(crate) fn union(&mut self, ids: Bitmap) -> Result<()> {
+        if self.bitmap.memory.is_none() {
+            self.bitmap.ids |= &*ids;
+            return Ok(());
+        }
+        ids.into_iter().try_for_each(|id| self.insert(id))
+    }
+
     /// Borrow the admitted members, for iteration and rank lookups, without
     /// cloning or permitting uncharged growth.
     pub(crate) fn treemap(&self) -> &roaring::RoaringTreemap {
