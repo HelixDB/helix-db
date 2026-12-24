@@ -144,7 +144,7 @@ impl Distance for Cosine {
         metric: VectorDistanceMetric::Cosine,
         codec: vector_values::ActiveVectorCodec::F32V1,
         score: vector_values::ActiveScoreSemantic::CosineHalfF32V1,
-        cosine_norm: Some(vector_values::CosineNormPolicyId::RejectZeroScaledL2V1),
+        cosine_norm: vector_values::CosineNormPolicyId::RejectZeroScaledL2V1,
     };
 
     fn new_header(vector: &UnalignedVector) -> Self::Header {

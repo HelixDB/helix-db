@@ -19,7 +19,7 @@ pub struct ActiveVectorSemantics {
     pub(super) metric: VectorDistanceMetric,
     pub(super) codec: ActiveVectorCodec,
     pub(super) score: ActiveScoreSemantic,
-    pub(super) cosine_norm: Option<CosineNormPolicyId>,
+    pub(super) cosine_norm: CosineNormPolicyId,
 }
 
 impl ActiveVectorSemantics {
@@ -38,8 +38,8 @@ impl ActiveVectorSemantics {
         self.score
     }
 
-    /// Return the metric-specific cosine norm policy, when applicable.
-    pub(crate) const fn cosine_norm(self) -> Option<CosineNormPolicyId> {
+    /// Return the cosine norm policy.
+    pub(crate) const fn cosine_norm(self) -> CosineNormPolicyId {
         self.cosine_norm
     }
 }
@@ -57,7 +57,7 @@ mod tests {
         assert_eq!(cosine.score(), ActiveScoreSemantic::CosineHalfF32V1);
         assert_eq!(
             cosine.cosine_norm(),
-            Some(CosineNormPolicyId::RejectZeroScaledL2V1)
+            CosineNormPolicyId::RejectZeroScaledL2V1
         );
 
         let euclidean = Euclidean::SEMANTICS;
@@ -67,12 +67,12 @@ mod tests {
             euclidean.score(),
             ActiveScoreSemantic::SquaredEuclideanF32V1
         );
-        assert_eq!(euclidean.cosine_norm(), None);
+        assert_eq!(euclidean.cosine_norm(), CosineNormPolicyId::NotApplicable);
 
         let manhattan = Manhattan::SEMANTICS;
         assert_eq!(manhattan.metric(), VectorDistanceMetric::Manhattan);
         assert_eq!(manhattan.codec(), ActiveVectorCodec::F32V1);
         assert_eq!(manhattan.score(), ActiveScoreSemantic::ManhattanF32V1);
-        assert_eq!(manhattan.cosine_norm(), None);
+        assert_eq!(manhattan.cosine_norm(), CosineNormPolicyId::NotApplicable);
     }
 }

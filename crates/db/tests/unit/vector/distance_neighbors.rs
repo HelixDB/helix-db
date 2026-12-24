@@ -24,7 +24,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     assert_eq!(cosine.score(), ActiveScoreSemantic::CosineHalfF32V1);
     assert_eq!(
         cosine.cosine_norm(),
-        Some(CosineNormPolicyId::RejectZeroScaledL2V1)
+        CosineNormPolicyId::RejectZeroScaledL2V1
     );
     let euclidean = distance::Euclidean::SEMANTICS;
     assert_eq!(euclidean.metric(), VectorDistanceMetric::Euclidean);
@@ -33,12 +33,12 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         euclidean.score(),
         ActiveScoreSemantic::SquaredEuclideanF32V1
     );
-    assert_eq!(euclidean.cosine_norm(), None);
+    assert_eq!(euclidean.cosine_norm(), CosineNormPolicyId::NotApplicable);
     let manhattan = distance::Manhattan::SEMANTICS;
     assert_eq!(manhattan.metric(), VectorDistanceMetric::Manhattan);
     assert_eq!(manhattan.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(manhattan.score(), ActiveScoreSemantic::ManhattanF32V1);
-    assert_eq!(manhattan.cosine_norm(), None);
+    assert_eq!(manhattan.cosine_norm(), CosineNormPolicyId::NotApplicable);
 
     let cosine_left = item::Item::<distance::Cosine>::new(vec![1.0, 0.0]);
     let cosine_right = item::Item::<distance::Cosine>::new(vec![0.0, 1.0]);

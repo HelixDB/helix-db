@@ -558,70 +558,19 @@ impl TryFrom<SecondaryIndexDefinition> for ValidatedSecondaryIndexDefinition {
     }
 }
 
-/// Only vector payload codec assigned a V2 production discriminant.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ActiveVectorCodecV2 {
-    /// Current byte-compatible f32 payload codec.
-    F32V1 = 0x01,
-}
-
-/// Exact stable score meaning of an active V2 vector generation.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VectorScoreSemanticV2 {
-    /// `(1 - cosine) / 2` over f32 vectors.
-    CosineHalfF32V1 = 0x01,
-    /// Squared Euclidean distance over f32 vectors.
-    SquaredEuclideanF32V1 = 0x02,
-    /// Manhattan distance over f32 vectors.
-    ManhattanF32V1 = 0x03,
-}
-
-impl From<vector_values::ActiveScoreSemantic> for VectorScoreSemanticV2 {
-    fn from(score: vector_values::ActiveScoreSemantic) -> Self {
-        match score {
-            vector_values::ActiveScoreSemantic::CosineHalfF32V1 => Self::CosineHalfF32V1,
-            vector_values::ActiveScoreSemantic::SquaredEuclideanF32V1 => {
-                Self::SquaredEuclideanF32V1
-            }
-            vector_values::ActiveScoreSemantic::ManhattanF32V1 => Self::ManhattanF32V1,
-        }
-    }
-}
-
-/// Metric-specific zero-norm handling contract.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CosineNormPolicyV2 {
-    /// The metric does not consume a cosine norm.
-    NotApplicable = 0x00,
-    /// Reject a zero scaled-L2 norm at the public boundary.
-    RejectZeroScaledL2V1 = 0x01,
-}
-
-impl From<Option<vector_values::CosineNormPolicyId>> for CosineNormPolicyV2 {
-    fn from(policy: Option<vector_values::CosineNormPolicyId>) -> Self {
-        match policy {
-            Some(vector_values::CosineNormPolicyId::RejectZeroScaledL2V1) => {
-                Self::RejectZeroScaledL2V1
-            }
-            None => Self::NotApplicable,
-        }
-    }
-}
-
 /// Predicate-agnostic routing rows available to one vector generation.
 ///
 /// This is generation metadata rather than a best-effort row probe: a search
 /// may use the directory only when the complete generation was built with it.
-#[repr(u8)]
+///
+/// It is stored as the tag of the vector physical generation, which
+/// `encoding::v2::values::codec` writes and reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VectorRoutingLayoutV2 {
     /// Historical and adopted physical generations contain no routing directory.
-    LegacyHnsw = 0x00,
+    LegacyHnsw,
     /// Every canonical vector row has one SimHash-ordered directory marker.
-    SimHashDirectoryV1 = 0x01,
+    SimHashDirectoryV1,
 }
 
 /// Strict canonical V2 vector-index definition.
@@ -633,7 +582,7 @@ pub struct ValidatedVectorIndexDefinition {
     tenant_property: Option<IndexComponent>,
     dimension: NonZeroU32,
     metric: VectorDistanceMetric,
-    codec: ActiveVectorCodecV2,
+    codec: vector_values::ActiveVectorCodec,
     m: NonZeroU32,
     m0: NonZeroU32,
     ef_construction: NonZeroU32,
@@ -759,7 +708,7 @@ impl ValidatedVectorIndexDefinition {
                 .transpose()?,
             dimension,
             metric,
-            codec: ActiveVectorCodecV2::F32V1,
+            codec: vector_values::ActiveVectorCodec::F32V1,
             m,
             m0,
             ef_construction,
@@ -812,7 +761,7 @@ impl ValidatedVectorIndexDefinition {
     }
 
     /// Returns the only active production codec.
-    pub const fn codec(&self) -> ActiveVectorCodecV2 {
+    pub const fn codec(&self) -> vector_values::ActiveVectorCodec {
         self.codec
     }
 
@@ -1223,9 +1172,9 @@ pub enum IndexDefinitionFamily {
 pub struct VectorGenerationDescriptor {
     dimension: NonZeroU32,
     metric: VectorDistanceMetric,
-    codec: ActiveVectorCodecV2,
-    score_semantic: VectorScoreSemanticV2,
-    cosine_norm_policy: CosineNormPolicyV2,
+    codec: vector_values::ActiveVectorCodec,
+    score_semantic: vector_values::ActiveScoreSemantic,
+    cosine_norm_policy: vector_values::CosineNormPolicyId,
     routing_layout: VectorRoutingLayoutV2,
 }
 
@@ -1240,8 +1189,8 @@ impl VectorGenerationDescriptor {
             dimension: definition.dimension,
             metric: definition.metric(),
             codec: definition.codec(),
-            score_semantic: semantics.score().into(),
-            cosine_norm_policy: semantics.cosine_norm().into(),
+            score_semantic: semantics.score(),
+            cosine_norm_policy: semantics.cosine_norm(),
             routing_layout: VectorRoutingLayoutV2::SimHashDirectoryV1,
         }
     }
@@ -1258,9 +1207,9 @@ impl VectorGenerationDescriptor {
     pub fn try_new(
         dimension: u32,
         metric: VectorDistanceMetric,
-        codec: ActiveVectorCodecV2,
-        score_semantic: VectorScoreSemanticV2,
-        cosine_norm_policy: CosineNormPolicyV2,
+        codec: vector_values::ActiveVectorCodec,
+        score_semantic: vector_values::ActiveScoreSemantic,
+        cosine_norm_policy: vector_values::CosineNormPolicyId,
     ) -> Result<Self, IndexV2ModelError> {
         Self::try_new_with_routing(
             dimension,
@@ -1276,9 +1225,9 @@ impl VectorGenerationDescriptor {
     pub fn try_new_with_routing(
         dimension: u32,
         metric: VectorDistanceMetric,
-        codec: ActiveVectorCodecV2,
-        score_semantic: VectorScoreSemanticV2,
-        cosine_norm_policy: CosineNormPolicyV2,
+        codec: vector_values::ActiveVectorCodec,
+        score_semantic: vector_values::ActiveScoreSemantic,
+        cosine_norm_policy: vector_values::CosineNormPolicyId,
         routing_layout: VectorRoutingLayoutV2,
     ) -> Result<Self, IndexV2ModelError> {
         let dimension =
@@ -1287,9 +1236,7 @@ impl VectorGenerationDescriptor {
                 reason: "must be non-zero",
             })?;
         let semantics = distance::with_distance!(metric, D => D::SEMANTICS);
-        if score_semantic != VectorScoreSemanticV2::from(semantics.score())
-            || cosine_norm_policy != CosineNormPolicyV2::from(semantics.cosine_norm())
-        {
+        if score_semantic != semantics.score() || cosine_norm_policy != semantics.cosine_norm() {
             return Err(IndexV2ModelError::VectorDescriptorMismatch);
         }
         Ok(Self {
@@ -1313,17 +1260,17 @@ impl VectorGenerationDescriptor {
     }
 
     /// Returns the codec.
-    pub const fn codec(self) -> ActiveVectorCodecV2 {
+    pub const fn codec(self) -> vector_values::ActiveVectorCodec {
         self.codec
     }
 
     /// Returns the stable score meaning.
-    pub const fn score_semantic(self) -> VectorScoreSemanticV2 {
+    pub const fn score_semantic(self) -> vector_values::ActiveScoreSemantic {
         self.score_semantic
     }
 
     /// Returns the cosine norm policy.
-    pub const fn cosine_norm_policy(self) -> CosineNormPolicyV2 {
+    pub const fn cosine_norm_policy(self) -> vector_values::CosineNormPolicyId {
         self.cosine_norm_policy
     }
 
@@ -1910,18 +1857,18 @@ mod tests {
         assert!(VectorGenerationDescriptor::try_new(
             3,
             VectorDistanceMetric::Cosine,
-            ActiveVectorCodecV2::F32V1,
-            VectorScoreSemanticV2::CosineHalfF32V1,
-            CosineNormPolicyV2::RejectZeroScaledL2V1,
+            vector_values::ActiveVectorCodec::F32V1,
+            vector_values::ActiveScoreSemantic::CosineHalfF32V1,
+            vector_values::CosineNormPolicyId::RejectZeroScaledL2V1,
         )
         .is_ok());
         assert!(matches!(
             VectorGenerationDescriptor::try_new(
                 3,
                 VectorDistanceMetric::Cosine,
-                ActiveVectorCodecV2::F32V1,
-                VectorScoreSemanticV2::CosineHalfF32V1,
-                CosineNormPolicyV2::NotApplicable,
+                vector_values::ActiveVectorCodec::F32V1,
+                vector_values::ActiveScoreSemantic::CosineHalfF32V1,
+                vector_values::CosineNormPolicyId::NotApplicable,
             ),
             Err(IndexV2ModelError::VectorDescriptorMismatch)
         ));
@@ -1962,18 +1909,18 @@ mod tests {
         let frozen = [
             (
                 VectorDistanceMetric::Cosine,
-                VectorScoreSemanticV2::CosineHalfF32V1,
-                CosineNormPolicyV2::RejectZeroScaledL2V1,
+                vector_values::ActiveScoreSemantic::CosineHalfF32V1,
+                vector_values::CosineNormPolicyId::RejectZeroScaledL2V1,
             ),
             (
                 VectorDistanceMetric::Euclidean,
-                VectorScoreSemanticV2::SquaredEuclideanF32V1,
-                CosineNormPolicyV2::NotApplicable,
+                vector_values::ActiveScoreSemantic::SquaredEuclideanF32V1,
+                vector_values::CosineNormPolicyId::NotApplicable,
             ),
             (
                 VectorDistanceMetric::Manhattan,
-                VectorScoreSemanticV2::ManhattanF32V1,
-                CosineNormPolicyV2::NotApplicable,
+                vector_values::ActiveScoreSemantic::ManhattanF32V1,
+                vector_values::CosineNormPolicyId::NotApplicable,
             ),
         ];
         for (metric, score, norm) in frozen {
@@ -2007,13 +1954,13 @@ mod tests {
         for (metric, _, _) in frozen {
             for (_, score, _) in frozen {
                 for norm in [
-                    CosineNormPolicyV2::NotApplicable,
-                    CosineNormPolicyV2::RejectZeroScaledL2V1,
+                    vector_values::CosineNormPolicyId::NotApplicable,
+                    vector_values::CosineNormPolicyId::RejectZeroScaledL2V1,
                 ] {
                     let decoded = VectorGenerationDescriptor::try_new(
                         3,
                         metric,
-                        ActiveVectorCodecV2::F32V1,
+                        vector_values::ActiveVectorCodec::F32V1,
                         score,
                         norm,
                     );
@@ -2382,9 +2329,9 @@ mod tests {
             VectorGenerationDescriptor::try_new(
                 0,
                 VectorDistanceMetric::Cosine,
-                ActiveVectorCodecV2::F32V1,
-                VectorScoreSemanticV2::CosineHalfF32V1,
-                CosineNormPolicyV2::RejectZeroScaledL2V1,
+                vector_values::ActiveVectorCodec::F32V1,
+                vector_values::ActiveScoreSemantic::CosineHalfF32V1,
+                vector_values::CosineNormPolicyId::RejectZeroScaledL2V1,
             ),
             Err(IndexV2ModelError::InvalidVectorSetting { .. })
         ));
@@ -2483,9 +2430,9 @@ mod tests {
                     descriptor: VectorGenerationDescriptor::try_new(
                         3,
                         VectorDistanceMetric::Euclidean,
-                        ActiveVectorCodecV2::F32V1,
-                        VectorScoreSemanticV2::SquaredEuclideanF32V1,
-                        CosineNormPolicyV2::NotApplicable,
+                        vector_values::ActiveVectorCodec::F32V1,
+                        vector_values::ActiveScoreSemantic::SquaredEuclideanF32V1,
+                        vector_values::CosineNormPolicyId::NotApplicable,
                     )
                     .unwrap(),
                 },

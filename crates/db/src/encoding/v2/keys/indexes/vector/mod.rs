@@ -49,9 +49,6 @@ pub(crate) const VECTOR_ORDERED_KEY_LEN: usize =
 pub(crate) const VECTOR_REVERSE_EDGE_KEY_LEN: usize =
     VECTOR_KIND_PREFIX_LEN + NODE_ID_LEN + LAYER_LEN + NODE_ID_LEN;
 
-/// Exhaustive physical keyspace lanes owned by one vector index ID.
-///
-/// Collision checks and cleanup must inspect all three lanes because metadata
 mod entry_candidates;
 mod items;
 mod layer0;
@@ -68,6 +65,7 @@ pub(crate) use layer0::*;
 pub(crate) use metadata::*;
 pub(crate) use reverse_edges::*;
 pub(crate) use simhash::*;
+pub use storage_prefixes::VectorStorageLane;
 pub(crate) use storage_prefixes::*;
 pub(crate) use upper_layers::*;
 

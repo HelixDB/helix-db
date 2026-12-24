@@ -14,6 +14,7 @@ pub(super) use super::super::codec::{
     take_u8, ENCODING_TYPE_LEN, U32_LEN, U64_LEN,
 };
 pub(crate) use generation::*;
+pub use generation::{ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId};
 pub(crate) use layer0::encoded_layer0_neighbors_len;
 pub use layer0::{
     decode_layer0_neighbors, decode_layer0_neighbors_and_simhash, encode_layer0_neighbors,
