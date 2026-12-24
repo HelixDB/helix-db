@@ -8,6 +8,7 @@ on:
       - "Cargo.lock"
       - "crates/cli/**"
       - "crates/metrics/**"
+      - "tools/neo4j-migrate/**"
       - "sdks/typescript/**"
       - "docs/database/helix-db/start-here/quickstart.mdx"
   push:
@@ -18,6 +19,7 @@ on:
       - "Cargo.lock"
       - "crates/cli/**"
       - "crates/metrics/**"
+      - "tools/neo4j-migrate/**"
       - "sdks/typescript/**"
       - "docs/database/helix-db/start-here/quickstart.mdx"
   schedule:
@@ -61,6 +63,9 @@ jobs:
         working-directory: sdks/typescript
       - name: Validate locked workspace metadata
         run: cargo metadata --locked --format-version 1 --no-deps
+      - name: Check the Neo4j migrator on Windows
+        if: runner.os == 'Windows'
+        run: cargo check --locked -p helix-neo4j-migrate --bin helix-neo4j-migrate
       - name: Unit and binary integration tests
         run: cargo test --locked -p helix-metrics -p helix-cli --all-targets
 
