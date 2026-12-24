@@ -74,6 +74,8 @@ enum State {
     Rows(Items),
     /// Verified rows of a substring filter.
     Substring(Box<access::SubstringRows>),
+    /// Verified rows of an ordered range scan including missing-property rows.
+    OrderedRange(Box<access::OrderedRangeRows>),
     Done,
 }
 
@@ -406,6 +408,17 @@ impl<'a> Source<'a> {
                     Box::pin(ctx.open_substring_rows(plan)).await?,
                 )))
             }
+            Plan::Access(
+                plan @ (A::Node(N::OrderedRange { .. }) | A::Edge(E::OrderedRange { .. })),
+            ) => {
+                let demand = match self.remaining {
+                    Demand::Take(remaining) => Some(remaining.get()),
+                    Demand::All | Demand::Done => None,
+                };
+                Ok(State::OrderedRange(Box::new(
+                    Box::pin(ctx.open_ordered_range_rows(plan, demand)).await?,
+                )))
+            }
             Plan::Access(A::Node(
                 N::SecondarySet { .. }
                 | N::VectorSearch { .. }
@@ -590,6 +603,18 @@ impl<'a> Source<'a> {
                     return Ok(item);
                 }
                 State::Substring(rows) => {
+                    let demand = match self.remaining {
+                        Demand::Take(remaining) => Some(remaining.get()),
+                        Demand::All | Demand::Done => None,
+                    };
+                    let Some(row) = Box::pin(rows.next(ctx, demand)).await? else {
+                        self.state = State::Done;
+                        continue;
+                    };
+                    self.remaining.consume();
+                    return Ok(Some(ExecutionValue::Stream(vec![row])));
+                }
+                State::OrderedRange(rows) => {
                     let demand = match self.remaining {
                         Demand::Take(remaining) => Some(remaining.get()),
                         Demand::All | Demand::Done => None,

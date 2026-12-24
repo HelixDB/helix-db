@@ -4736,6 +4736,66 @@ pub(crate) async fn unindexed_label_rows(
     Ok(candidates)
 }
 
+/// Every entity one Active range generation holds, from one sequential scan of
+/// its lane's keys, checking `deadline` before every entry.
+pub(crate) async fn range_lane_owners(
+    reader: &(impl DbReadOps + Sync),
+    handle: &ActiveIndexHandle,
+    deadline: &(impl Fn() -> Result<()> + Sync),
+) -> Result<roaring::RoaringTreemap> {
+    let Some(
+        definition @ (ValidatedSecondaryIndexDefinition::NodeRange { .. }
+        | ValidatedSecondaryIndexDefinition::EdgeRange { .. }),
+    ) = handle.secondary_definition()
+    else {
+        return Err(corruption(
+            "range lane scan requires an Active range definition",
+        ));
+    };
+    let scope = handle.scope();
+    let lane = definition_lane(definition);
+    let prefix = IndexKey::data_prefix(
+        scope,
+        ScopedKey::secondary_lane_prefix(handle.index_id(), handle.generation(), lane),
+    );
+    let mut held = roaring::RoaringTreemap::new();
+    let mut rows = reader.scan_prefix(&prefix, ..).await?;
+    loop {
+        deadline()?;
+        let Some(row) = rows.next().await? else {
+            break;
+        };
+        let IndexKey::Data {
+            kind: ScopedKey::SecondaryEntry(entry),
+            ..
+        } = IndexKey::parse_from_slice(scope, &row.key)?
+        else {
+            return Err(corruption(
+                "secondary range lane prefix yielded another key kind",
+            ));
+        };
+        if entry.index_id() != handle.index_id()
+            || entry.generation() != handle.generation()
+            || entry.lane() != lane
+        {
+            return Err(corruption(
+                "secondary range entry escaped its exact serving prefix",
+            ));
+        }
+        let Some(owner) = entry.entity_id() else {
+            return Err(corruption("secondary range entry omitted its owner"));
+        };
+        let value_owner =
+            decode_secondary_entry_value(handle.index_id(), handle.generation(), lane, &row.value)?;
+        if owner != value_owner {
+            return Err(corruption(
+                "secondary range entry key/value owners disagree",
+            ));
+        }
+        held.insert(owner.get());
+    }
+    Ok(held)
+}
 /// The `candidates` whose record carries `label.label` and whose
 /// `label.property` (`None` when missing) passes `accept`.
 ///

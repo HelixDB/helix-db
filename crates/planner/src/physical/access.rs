@@ -25,6 +25,9 @@ pub enum PhysicalAccess {
     LabelScan,
     /// Range-index scan.
     RangeIndex,
+    /// Label-scoped rows ordered by a range index, including rows missing the
+    /// indexed property.
+    OrderedRange,
     /// Vector search.
     VectorSearch,
     /// Text search.

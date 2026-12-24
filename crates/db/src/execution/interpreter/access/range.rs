@@ -119,6 +119,138 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
+    pub(in crate::execution::interpreter) async fn range_lane_owners(
+        &self,
+        element: crate::index_lifecycle::IndexElementKind,
+        key: &catalog::ScopedPropertyDirectionKey,
+    ) -> Result<roaring::RoaringTreemap> {
+        self.row_memory.iter().for_each(|budget| {
+            budget.record_reads(crate::cypher::StorageReadUsage {
+                scans: 1,
+                ..Default::default()
+            })
+        });
+        let identity =
+            secondary_range_identity(element, key.label.as_ref(), key.property.as_ref())?;
+        let direction = storage_range_direction(key.direction);
+        let deadline = || self.check_execution_deadline();
+        if let Some(active) = self.active_write_tx() {
+            let handle =
+                active_range_handle_in_view(self, &active.txn, &identity, direction).await?;
+            return crate::index_lifecycle::secondary::range_lane_owners(
+                &active.txn,
+                &handle,
+                &deadline,
+            )
+            .await;
+        }
+        if let Some(view) = self.request_read_view() {
+            let handle = active_range_handle_in_view(self, view, &identity, direction).await?;
+            return crate::index_lifecycle::secondary::range_lane_owners(view, &handle, &deadline)
+                .await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        let handle =
+                            active_range_handle_in_view(self, reader.as_ref(), &identity, direction)
+                                .await?;
+                        crate::index_lifecycle::secondary::range_lane_owners(
+                            reader.as_ref(),
+                            &handle,
+                            &deadline,
+                        )
+                        .await
+                    }
+                    HelixStorage::Writer(writer) => {
+                        let handle =
+                            active_range_handle_in_view(self, writer.db(), &identity, direction)
+                                .await?;
+                        crate::index_lifecycle::secondary::range_lane_owners(
+                            writer.db(),
+                            &handle,
+                            &deadline,
+                        )
+                        .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "range lane scan escaped request read view".into(),
+            )),
+        )
+    }
+
+    pub(in crate::execution::interpreter) async fn verify_missing_property_candidates(
+        &self,
+        element: crate::index_lifecycle::IndexElementKind,
+        key: &catalog::ScopedPropertyDirectionKey,
+        candidates: roaring::RoaringTreemap,
+    ) -> Result<crate::query_resources::bitmap::Bitmap> {
+        let label = crate::index_lifecycle::secondary::UnindexedLabel {
+            scope: self.tenant_scope,
+            kind: element,
+            label: key.label.as_ref(),
+            property: key.property.as_ref(),
+        };
+        let deadline = || self.check_execution_deadline();
+        let budget = self.row_memory.as_ref();
+        if let Some(active) = self.active_write_tx() {
+            return crate::index_lifecycle::secondary::verified_unindexed_rows(
+                &active.txn,
+                label,
+                candidates,
+                |value| value.is_none(),
+                &deadline,
+                budget,
+            )
+            .await;
+        }
+        if let Some(view) = self.request_read_view() {
+            return crate::index_lifecycle::secondary::verified_unindexed_rows(
+                view,
+                label,
+                candidates,
+                |value| value.is_none(),
+                &deadline,
+                budget,
+            )
+            .await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        crate::index_lifecycle::secondary::verified_unindexed_rows(
+                            reader.as_ref(),
+                            label,
+                            candidates,
+                            |value| value.is_none(),
+                            &deadline,
+                            budget,
+                        )
+                        .await
+                    }
+                    HelixStorage::Writer(writer) => {
+                        crate::index_lifecycle::secondary::verified_unindexed_rows(
+                            writer.db(),
+                            label,
+                            candidates,
+                            |value| value.is_none(),
+                            &deadline,
+                            budget,
+                        )
+                        .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "missing-property verification escaped request read view".into(),
+            )),
+        )
+    }
+
     pub(in crate::execution::interpreter) async fn node_range_index_count_with_membership(
         &self,
         key: &catalog::ScopedPropertyDirectionKey,

@@ -44,6 +44,7 @@ pub(super) fn selected_edge_access_match(
         )
         | (ir::EdgeAccessPlan::LabelScan { .. }, physical::PhysicalAccess::LabelScan)
         | (ir::EdgeAccessPlan::RangeIndex { .. }, physical::PhysicalAccess::RangeIndex)
+        | (ir::EdgeAccessPlan::OrderedRange { .. }, physical::PhysicalAccess::OrderedRange)
         | (ir::EdgeAccessPlan::VectorSearch { .. }, physical::PhysicalAccess::VectorSearch)
         | (ir::EdgeAccessPlan::TextSearch { .. }, physical::PhysicalAccess::TextSearch)
         | (ir::EdgeAccessPlan::HybridSearch { .. }, physical::PhysicalAccess::HybridSearch) => {
@@ -85,6 +86,7 @@ pub(super) fn selected_edge_access_match(
             | ir::EdgeAccessPlan::LabelScan { .. }
             | ir::EdgeAccessPlan::EqualityIndex { .. }
             | ir::EdgeAccessPlan::RangeIndex { .. }
+            | ir::EdgeAccessPlan::OrderedRange { .. }
             | ir::EdgeAccessPlan::VectorSearch { .. }
             | ir::EdgeAccessPlan::TextSearch { .. }
             | ir::EdgeAccessPlan::HybridSearch { .. }

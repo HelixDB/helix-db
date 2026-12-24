@@ -83,6 +83,13 @@ pub(in crate::exec) fn node_access_cost(
         ir::NodeAccessPlan::LabelScan { .. } => {
             profile.label_scan(profile.default_unknown_scan_rows)
         }
+        ir::NodeAccessPlan::OrderedRange { iteration, .. } => {
+            let rows = profile.default_range_index_rows;
+            profile
+                .ordered_range_scan(rows, *iteration)
+                .serial(profile.authoritative_verification(rows))
+                .serial(profile.secondary_row_materialization(rows))
+        }
         ir::NodeAccessPlan::FromParam { .. }
         | ir::NodeAccessPlan::FromVar { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
@@ -147,6 +154,13 @@ pub(in crate::exec) fn edge_access_cost(
         ir::EdgeAccessPlan::AllScan => profile.element_scan(profile.default_unknown_scan_rows),
         ir::EdgeAccessPlan::LabelScan { .. } => {
             profile.label_scan(profile.default_unknown_scan_rows)
+        }
+        ir::EdgeAccessPlan::OrderedRange { iteration, .. } => {
+            let rows = profile.default_range_index_rows;
+            profile
+                .ordered_range_scan(rows, *iteration)
+                .serial(profile.authoritative_verification(rows))
+                .serial(profile.secondary_row_materialization(rows))
         }
         ir::EdgeAccessPlan::FromParam { .. }
         | ir::EdgeAccessPlan::FromVar { .. }

@@ -38,6 +38,9 @@ fn node_source_is_duplicate_free(source: &ir::NodeAccessPlan) -> bool {
         ir::NodeAccessPlan::Intersect(plans) => plans
             .iter()
             .any(|plan| node_source_is_duplicate_free(plan.as_ref())),
+        ir::NodeAccessPlan::OrderedRange { scope, .. } => {
+            node_source_is_duplicate_free(scope.as_ref())
+        }
         ir::NodeAccessPlan::FromParam { .. }
         | ir::NodeAccessPlan::FromVar { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
@@ -69,6 +72,9 @@ fn edge_source_is_duplicate_free(source: &ir::EdgeAccessPlan) -> bool {
         ir::EdgeAccessPlan::Intersect(plans) => plans
             .iter()
             .any(|plan| edge_source_is_duplicate_free(plan.as_ref())),
+        ir::EdgeAccessPlan::OrderedRange { scope, .. } => {
+            edge_source_is_duplicate_free(scope.as_ref())
+        }
         ir::EdgeAccessPlan::FromParam { .. }
         | ir::EdgeAccessPlan::FromVar { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }

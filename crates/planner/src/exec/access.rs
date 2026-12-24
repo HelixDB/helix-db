@@ -15,14 +15,14 @@ pub(crate) use ordering::{
 
 pub(in crate::exec) use edge::exact_edge_equality;
 pub use edge::{
-    ExecEdgeAccessPlan, ExecEdgeSecondaryRangePlan, ExecEdgeSecondarySetPlan,
-    ExecEdgeSubstringScope,
+    ExecEdgeAccessPlan, ExecEdgeOrderedRangeScope, ExecEdgeSecondaryRangePlan,
+    ExecEdgeSecondarySetPlan, ExecEdgeSubstringScope,
 };
 pub use limited::{ExecAccessLimit, ExecAccessPlan, ExecAccessReadLimit, ExecLimitedAccessPlan};
 pub(in crate::exec) use node::exact_node_equality;
 pub use node::{
-    ExecNodeAccessPlan, ExecNodeCursor, ExecNodeSecondaryRangePlan, ExecNodeSecondarySetPlan,
-    ExecNodeSubstringScope,
+    ExecNodeAccessPlan, ExecNodeCursor, ExecNodeOrderedRangeScope, ExecNodeSecondaryRangePlan,
+    ExecNodeSecondarySetPlan, ExecNodeSubstringScope,
 };
 
 /// How an ordered intersection reads one of its range filters; see

@@ -561,6 +561,9 @@ fn node_count_plans(
                 window,
             })
         }
+        ir::NodeAccessPlan::OrderedRange { scope, .. } => {
+            return node_count_plans(scope.as_ref(), window, rule);
+        }
         // Each branch counts its own index set, filtered by its residual;
         // the union counts a row several branches accept once.
         ir::NodeAccessPlan::BranchResidualUnion(branches) => {
@@ -691,6 +694,9 @@ fn edge_count_plans(
                 },
                 window,
             })
+        }
+        ir::EdgeAccessPlan::OrderedRange { scope, .. } => {
+            return edge_count_plans(scope.as_ref(), window, rule);
         }
         // Each branch counts its own index set, filtered by its residual;
         // the union counts a row several branches accept once.
@@ -1432,7 +1438,8 @@ fn node_bitmap_expr(
         | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => Ok(None),
+        | ir::NodeAccessPlan::BranchResidualUnion(_)
+        | ir::NodeAccessPlan::OrderedRange { .. } => Ok(None),
     }
 }
 
@@ -1498,7 +1505,8 @@ fn edge_bitmap_expr(
         | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
-        | ir::EdgeAccessPlan::BranchResidualUnion(_) => Ok(None),
+        | ir::EdgeAccessPlan::BranchResidualUnion(_)
+        | ir::EdgeAccessPlan::OrderedRange { .. } => Ok(None),
     }
 }
 

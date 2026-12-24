@@ -22,7 +22,8 @@ pub(super) fn simplify(
         | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => {
+        | ir::NodeAccessPlan::BranchResidualUnion(_)
+        | ir::NodeAccessPlan::OrderedRange { .. } => {
             normalization::SourceSetSimplification::NotASet
         }
     }
@@ -76,7 +77,8 @@ fn nested_union(
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::Intersect(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
+        | ir::NodeAccessPlan::BranchResidualUnion(_)
+        | ir::NodeAccessPlan::OrderedRange { .. } => None,
     }
 }
 
@@ -99,6 +101,7 @@ fn nested_intersection(
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
         | ir::NodeAccessPlan::Union(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
+        | ir::NodeAccessPlan::BranchResidualUnion(_)
+        | ir::NodeAccessPlan::OrderedRange { .. } => None,
     }
 }

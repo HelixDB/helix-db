@@ -67,7 +67,20 @@ pub(crate) fn access_filter_has_index_candidate(filter: &logical::AccessFilter) 
         return true;
     }
     access_filter_has_usable_label(filter.access().common_label(), &label)
-        && analysis::predicate_has_index_atom_candidate(&predicate)
+        && (analysis::predicate_has_index_atom_candidate(&predicate)
+            || predicate_has_range_presence_candidate(&predicate))
+}
+
+fn predicate_has_range_presence_candidate(predicate: &helix_ast::expr::Predicate) -> bool {
+    match predicate {
+        helix_ast::expr::Predicate::IsNotNull { .. }
+        | helix_ast::expr::Predicate::HasKey { .. } => true,
+        helix_ast::expr::Predicate::And { predicates }
+        | helix_ast::expr::Predicate::Or { predicates } => predicates
+            .iter()
+            .any(predicate_has_range_presence_candidate),
+        _ => false,
+    }
 }
 
 fn access_filter_has_usable_label(
