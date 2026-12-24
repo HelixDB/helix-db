@@ -6322,9 +6322,16 @@ mod tests {
                 vec![20]
             );
             assert_eq!(
-                count_active_range_generation_with_membership(&db, &handle, None, None, &[])
-                    .await
-                    .expect("exact range count succeeds without owner materialization"),
+                count_active_range_generation_with_membership(
+                    &db,
+                    &handle,
+                    None,
+                    None,
+                    &[],
+                    &exact::UnobservedRangeScan
+                )
+                .await
+                .expect("exact range count succeeds without owner materialization"),
                 expected_all.len()
             );
             assert_eq!(
@@ -6334,21 +6341,36 @@ mod tests {
                     None,
                     None,
                     &[&membership, &second_filter],
+                    &exact::UnobservedRangeScan,
                 )
                 .await
                 .expect("exact range count applies membership in encoded order"),
                 1
             );
             assert_eq!(
-                count_active_range_generation_with_membership(&db, &handle, None, Some(0), &[],)
-                    .await
-                    .expect("zero accepted-match threshold performs an empty count"),
+                count_active_range_generation_with_membership(
+                    &db,
+                    &handle,
+                    None,
+                    Some(0),
+                    &[],
+                    &exact::UnobservedRangeScan
+                )
+                .await
+                .expect("zero accepted-match threshold performs an empty count"),
                 0
             );
             assert_eq!(
-                count_active_range_generation_with_membership(&db, &handle, None, Some(2), &[],)
-                    .await
-                    .expect("bounded exact range count stops at its threshold"),
+                count_active_range_generation_with_membership(
+                    &db,
+                    &handle,
+                    None,
+                    Some(2),
+                    &[],
+                    &exact::UnobservedRangeScan
+                )
+                .await
+                .expect("bounded exact range count stops at its threshold"),
                 expected_all.len().min(2)
             );
             assert_eq!(
