@@ -17,7 +17,7 @@ use crate::encoding::v2::values::indexes::vector::simhash::{
 };
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::storage::transaction::MeasuredVectorTransaction;
+use crate::search::vector::MeasuredVectorTransaction;
 use crate::transaction::Mutation;
 
 use self::registry::SimHasherRegistryError;

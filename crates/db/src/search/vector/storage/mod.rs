@@ -7,8 +7,6 @@
 //! logical serialization to the canonical `encoding::v2` key types and therefore
 //! does not change persisted key bytes or row codecs.
 
-pub(super) mod transaction;
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 use std::ops::Bound;
@@ -18,6 +16,7 @@ use slatedb::config::ScanOptions;
 use slatedb::{DbReadOps, DbTransaction};
 
 use crate::batch_reads::BatchReads;
+use crate::transaction::recording;
 
 use crate::encoding::error::EncodingError;
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
@@ -53,7 +52,7 @@ use super::configuration::{ProvenVectorMetadata, VectorIndexState, VectorMetadat
 use super::VectorIndexConfig;
 use super::{
     decode_item_borrowed, Distance, MeasuredVectorTransaction, SimHash, VectorDimension,
-    VectorIndexMetadata, VectorWriteMeasurement,
+    VectorIndexMetadata,
 };
 
 /// Bytes one [`VectorRows::warm_object_store_parts`] pass charged: each
@@ -421,7 +420,7 @@ pub(crate) enum LegacyVectorValidationOutcome {
         /// Opaque canonical-row tokens admitted for directory writes.
         directory_entries: Vec<CanonicalVectorRowKey>,
         /// Exact typed marker-write measurement predicted for these tokens.
-        predicted_directory_writes: VectorWriteMeasurement,
+        predicted_directory_writes: recording::WriteMeasurement,
     },
     /// One physical row exceeds the configured atomic input bound.
     Oversized {
@@ -504,7 +503,7 @@ pub(crate) enum CanonicalVectorDirectoryBackfillOutcome {
         /// Missing-marker tokens admitted for measured writes.
         directory_entries: Vec<CanonicalVectorRowKey>,
         /// Exact typed marker-write measurement predicted for these tokens.
-        predicted_directory_writes: VectorWriteMeasurement,
+        predicted_directory_writes: recording::WriteMeasurement,
         /// Whether the canonical-vector prefix is complete.
         exhausted: bool,
     },
@@ -842,7 +841,7 @@ impl VectorRows<'_, DbTransaction> {
         &self,
         definition: &ValidatedVectorIndexDefinition,
         canonical_physical_name: &str,
-    ) -> Result<VectorWriteMeasurement, HelixDbError> {
+    ) -> Result<recording::WriteMeasurement, HelixDbError> {
         let mut metadata = match self
             .open(definition, VectorMetadataEncoding::Legacy)
             .await?
@@ -1338,7 +1337,7 @@ where
             input_bytes,
             exhausted,
             directory_entries,
-            predicted_directory_writes: VectorWriteMeasurement::from_exact_parts(
+            predicted_directory_writes: recording::WriteMeasurement::from_exact_parts(
                 predicted_directory_operations,
                 predicted_directory_bytes,
             ),
@@ -1859,7 +1858,7 @@ where
             existing_markers,
             input_bytes,
             directory_entries,
-            predicted_directory_writes: VectorWriteMeasurement::from_exact_parts(
+            predicted_directory_writes: recording::WriteMeasurement::from_exact_parts(
                 predicted_operations,
                 predicted_bytes,
             ),

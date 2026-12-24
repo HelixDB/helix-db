@@ -691,7 +691,7 @@ async fn run_row_contracts(db: &Db) {
 
     // A failed SimHash batch read crosses the cached resolver unchanged.
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
+    let measured = MeasuredVectorTransaction::with_hooks(
         &txn,
         crate::search::vector::seam::VectorSeam::armed(),
     );
@@ -816,7 +816,7 @@ where
         .with_m0(2)
         .with_ef_construction(8);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
+    let measured = MeasuredVectorTransaction::with_hooks(
         &txn,
         crate::search::vector::seam::VectorSeam::armed(),
     );
@@ -830,7 +830,7 @@ where
         .with_m0(4)
         .with_ef_construction(8);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
+    let measured = MeasuredVectorTransaction::with_hooks(
         &txn,
         crate::search::vector::seam::VectorSeam::armed(),
     );

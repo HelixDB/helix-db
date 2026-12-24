@@ -250,12 +250,9 @@ pub(super) async fn enqueue(
             operations,
         )
         .unwrap();
-    crate::index_lifecycle::queue::shared::commit_recorded(
-        transaction,
-        queues.shared().begin_commit(changes),
-    )
-    .await
-    .unwrap();
+    crate::transaction::applied::commit(transaction, queues.shared().begin_commit(changes))
+        .await
+        .unwrap();
 }
 
 /// Acknowledges the first `count` operations of `target`'s queue.
@@ -272,12 +269,9 @@ async fn acknowledge(db: &Db, queues: &QueueStore, target: QueueTarget, count: u
     queues
         .stage_acknowledge(&transaction, &ledger(), &mut changes, target, &stored, &ids)
         .unwrap();
-    crate::index_lifecycle::queue::shared::commit_recorded(
-        transaction,
-        queues.shared().begin_commit(changes),
-    )
-    .await
-    .unwrap();
+    crate::transaction::applied::commit(transaction, queues.shared().begin_commit(changes))
+        .await
+        .unwrap();
 }
 
 /// Writes keys of `scope` that sort just below and just above its queue

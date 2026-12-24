@@ -35,6 +35,7 @@ use crate::migrations::startup::bootstrap_writer;
 use crate::search::vector::{
     SimHasherRegistry, ValidatedVectorGenerationHandle, VectorCacheRegistry, VectorDistanceMetric,
 };
+use crate::transaction::recording;
 
 pub(super) const NOW_MILLIS: u64 = 1;
 
@@ -1915,14 +1916,14 @@ async fn typed_row_decoders_and_batch_accounting_fail_closed() {
         limits,
     );
     accounting
-        .admit(1, VectorWriteMeasurement::zero(), 0, 1, 1)
+        .admit(1, recording::WriteMeasurement::zero(), 0, 1, 1)
         .unwrap();
     assert!(accounting.finish().is_err());
 
     let mut planning_accounting = VectorBatchAccounting::new(OperationCounters::default(), limits);
     planning_accounting.record_planning();
     planning_accounting
-        .admit(1, VectorWriteMeasurement::zero(), 30, 0, 0)
+        .admit(1, recording::WriteMeasurement::zero(), 30, 0, 0)
         .unwrap();
     let planning = planning_accounting.planning_usage(VectorBuildSessionStats::default());
     assert_eq!(planning.planning_executions, 1);

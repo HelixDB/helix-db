@@ -620,12 +620,12 @@ mod tests {
             .entries()
             .iter()
             .filter_map(|write| registry.prepare_commit(write))
-            .collect::<Vec<_>>();
+            .collect::<super::super::commit::VectorCacheFences>();
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         transaction
             .put(upper_vector(2), Bytes::from_static(b"second"))
             .unwrap();
-        super::super::commit::commit_fenced(transaction, fences, |_| {})
+        crate::transaction::applied::commit(transaction, fences)
             .await
             .unwrap();
         hydrate().await.unwrap();

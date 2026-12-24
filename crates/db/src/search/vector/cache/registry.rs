@@ -622,7 +622,8 @@ impl Drop for VectorCachePendingCommit {
     /// were granted before this commit was prepared, so their snapshots precede
     /// it. This covers a commit dropped before [`Self::resolve`] and a resolve
     /// cancelled while it waits for the publication lock. Production commits
-    /// resolve through `commit_fenced`, whose detached task the caller cannot
+    /// resolve their [`super::commit::VectorCacheFences`] on the detached task
+    /// of `crate::transaction::applied::commit`, which the caller cannot
     /// cancel, so this path follows only a panic or runtime shutdown.
     fn drop(&mut self) {
         if !self.resolved {

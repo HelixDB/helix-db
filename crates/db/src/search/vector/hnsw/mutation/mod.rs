@@ -5127,7 +5127,7 @@ mod tests {
 
         let db = session_test_db("vector-build-session-flush-failure").await;
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &transaction,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -5318,7 +5318,7 @@ mod tests {
         let built = footprint(&session);
         let mut cold = replay_session();
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &transaction,
             crate::search::vector::seam::VectorSeam::armed(),
         );

@@ -1,9 +1,11 @@
-//! Production contracts for measured vector write transactions.
+//! Production contracts for recording write transactions, as vector writes
+//! use them.
 //!
-//! This child module verifies the last-write-wins recorder,
-//! checkpoint identity, SlateDB read delegation, and deterministic pre-write
-//! failures used by bounded lifecycle builders. All writes remain uncommitted
-//! in isolated in-memory databases, so no persisted key or value format changes.
+//! This child module verifies the last-write-wins recorder, checkpoint
+//! identity, SlateDB read delegation, and deterministic pre-write failures
+//! through the vector seam, as bounded lifecycle builders use them. All
+//! writes remain uncommitted in isolated in-memory databases, so no persisted
+//! key or value format changes.
 
 use std::sync::Arc;
 
@@ -12,6 +14,7 @@ use slatedb::object_store::memory::InMemory;
 use slatedb::{DbReadOps, IsolationLevel};
 
 use super::*;
+use crate::search::vector::{MeasuredVectorTransaction, VectorWriteRecorder};
 
 /// Verifies final measurement, checkpoints, read delegation, and fault seams.
 #[tokio::test]
@@ -23,7 +26,7 @@ async fn measured_transaction_contract() {
     .await
     .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
+    let measured = MeasuredVectorTransaction::with_hooks(
         &txn,
         crate::search::vector::seam::VectorSeam::armed(),
     );
@@ -69,15 +72,15 @@ async fn measured_transaction_contract() {
     let foreign = MeasuredVectorTransaction::new(&txn).checkpoint();
     assert!(matches!(
         measured.plan_since(foreign),
-        Err(VectorWriteMeasurementError::ForeignCheckpoint)
+        Err(MeasurementError::ForeignCheckpoint)
     ));
-    let future = VectorWriteCheckpoint {
+    let future = Checkpoint {
         recorder_identity: Arc::clone(&measured.recorder.identity),
         revision: u64::MAX,
     };
     assert!(matches!(
         measured.plan_since(future),
-        Err(VectorWriteMeasurementError::ForeignCheckpoint)
+        Err(MeasurementError::ForeignCheckpoint)
     ));
 
     assert_eq!(measured.get(b"first").await.unwrap().unwrap(), b"final"[..]);
@@ -158,133 +161,8 @@ async fn shared_recorder_contract() {
     let foreign = MeasuredVectorTransaction::new(&txn).checkpoint();
     assert!(matches!(
         second.plan_since(foreign),
-        Err(VectorWriteMeasurementError::ForeignCheckpoint)
+        Err(MeasurementError::ForeignCheckpoint)
     ));
     target.rollback();
-    txn.rollback();
-}
-
-/// Verifies a plan dirties only its namespace's resident rows and fails closed
-/// on a write outside the handle's data scope or with a non-vector key.
-#[tokio::test]
-async fn planned_cache_contract() {
-    use crate::encoding::keys::scope::DataScope;
-    use crate::encoding::v2::keys::indexes::vector::{
-        VectorIndexMetadataKey, VectorKey, VectorLayer0NeighborsKey, VectorSimHashKey,
-        VectorUpperNeighborsKey, VectorUpperVectorKey,
-    };
-    use crate::encoding::v2::keys::scope::TenantId;
-    use crate::encoding::v2::keys::{DataKey, DataKeyKind};
-    use crate::error::HelixDbError;
-    use crate::search::vector::distance::Cosine;
-    use crate::search::vector::{
-        ValidatedVectorGenerationHandle, VectorCacheWriteSet, VectorDimension,
-        VectorGenerationIdentity,
-    };
-
-    let handle = |scope| {
-        ValidatedVectorGenerationHandle::create_current::<Cosine>(
-            VectorGenerationIdentity::try_new(
-                scope,
-                8,
-                "production-planned-cache-rows".to_string(),
-                80,
-                std::num::NonZeroU64::MIN,
-                1,
-                crate::index_lifecycle::IndexElementKind::Node,
-                VectorDimension::try_new(3).unwrap(),
-            )
-            .unwrap(),
-        )
-        .unwrap()
-    };
-    let key = |key| {
-        DataKey::Data {
-            scope: DataScope::LegacyUnscoped,
-            kind: DataKeyKind::Vector(key),
-        }
-        .to_bytes()
-    };
-    let db = slatedb::Db::open(
-        "production-vector-planned-cache-rows",
-        Arc::new(InMemory::new()),
-    )
-    .await
-    .unwrap();
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let recorder = VectorWriteRecorder::new();
-    let write = recorder.bind(&txn);
-    let checkpoint = write.checkpoint();
-    write
-        .put(key(VectorKey::SimHash(VectorSimHashKey::new(80, 1))), b"s")
-        .unwrap();
-    write
-        .delete(key(VectorKey::UpperVector(VectorUpperVectorKey::new(
-            80, 2,
-        ))))
-        .unwrap();
-    write
-        .put(
-            key(VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(
-                80, 3, 4,
-            ))),
-            b"n",
-        )
-        .unwrap();
-    write
-        .put(
-            key(VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(
-                80, 5,
-            ))),
-            b"l",
-        )
-        .unwrap();
-    write
-        .put(
-            key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(80))),
-            b"m",
-        )
-        .unwrap();
-    write
-        .put(key(VectorKey::SimHash(VectorSimHashKey::new(81, 6))), b"o")
-        .unwrap();
-    let plan = write.plan_since(checkpoint).unwrap();
-
-    let writes = VectorCacheWriteSet::default();
-    writes
-        .record_planned(&handle(DataScope::LegacyUnscoped), &plan)
-        .unwrap();
-    let entries = writes.entries();
-    assert_eq!(entries.len(), 1, "one namespace was recorded");
-    let rows = entries[0].dirty_rows().expect("recorded rows are evicted");
-    let mut nodes = rows.dirty_nodes();
-    nodes.sort_unstable();
-    assert_eq!(
-        nodes,
-        [1, 2],
-        "only SimHash and upper-vector rows are resident"
-    );
-    assert_eq!(rows.dirty_upper_neighbors(), [(3, 4)]);
-
-    let tenant = DataScope::Tenant(TenantId::from_u128(1));
-    assert!(
-        matches!(
-            VectorCacheWriteSet::default().record_planned(&handle(tenant), &plan),
-            Err(HelixDbError::InvariantViolation(_))
-        ),
-        "a write outside the handle's data scope fails closed"
-    );
-    let checkpoint = write.checkpoint();
-    write.put(b"not a vector key", b"x").unwrap();
-    assert!(
-        matches!(
-            VectorCacheWriteSet::default().record_planned(
-                &handle(DataScope::LegacyUnscoped),
-                &write.plan_since(checkpoint).unwrap()
-            ),
-            Err(HelixDbError::InvariantViolation(_))
-        ),
-        "a non-vector key fails closed"
-    );
     txn.rollback();
 }

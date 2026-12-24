@@ -119,7 +119,7 @@ async fn transaction_contracts() {
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
+    let measured = MeasuredVectorTransaction::with_hooks(
         &txn,
         crate::search::vector::seam::VectorSeam::armed(),
     );
