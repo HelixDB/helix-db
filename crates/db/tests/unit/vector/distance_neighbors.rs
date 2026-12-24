@@ -16,7 +16,7 @@ use crate::encoding::v2::values::indexes::vector::{
 #[test]
 fn distance_neighbors_exercise_metric_and_graph_invariants() {
     #[cfg(feature = "force-vector-scalar-kernel")]
-    assert!(spaces::simple::is_forced_scalar_kernel());
+    assert!(kernel::is_forced_scalar_kernel());
 
     let cosine = distance::Cosine::SEMANTICS;
     assert_eq!(cosine.metric(), VectorDistanceMetric::Cosine);
@@ -99,23 +99,17 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
 
     let short_left = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0, 3.0]);
     let short_right = unaligned_vector::UnalignedVector::from_slice(&[3.0, 2.0, 1.0]);
-    assert_eq!(spaces::simple::dot_product(&short_left, &short_right), 10.0);
+    assert_eq!(kernel::dot_product(&short_left, &short_right), 10.0);
     assert_eq!(
-        spaces::simple::dot_product_non_optimized(&short_left, &short_right),
+        kernel::dot_product_non_optimized(&short_left, &short_right),
         10.0
     );
+    assert_eq!(kernel::euclidean_distance(&short_left, &short_right), 8.0);
     assert_eq!(
-        spaces::simple::euclidean_distance(&short_left, &short_right),
+        kernel::euclidean_distance_non_optimized(&short_left, &short_right),
         8.0
     );
-    assert_eq!(
-        spaces::simple::euclidean_distance_non_optimized(&short_left, &short_right),
-        8.0
-    );
-    assert_eq!(
-        spaces::simple::manhattan_distance(&short_left, &short_right),
-        4.0
-    );
+    assert_eq!(kernel::manhattan_distance(&short_left, &short_right), 4.0);
     let empty = unaligned_vector::UnalignedVector::from_slice(&[]);
     assert!(matches!(
         dimension::SameDimensionPair::try_new(&empty, &empty),
@@ -127,12 +121,11 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     let long_right = unaligned_vector::UnalignedVector::from_vec(
         (0..33).rev().map(|value| value as f32).collect(),
     );
-    let optimized_dot = spaces::simple::dot_product(&long_left, &long_right);
-    let scalar_dot = spaces::simple::dot_product_non_optimized(&long_left, &long_right);
+    let optimized_dot = kernel::dot_product(&long_left, &long_right);
+    let scalar_dot = kernel::dot_product_non_optimized(&long_left, &long_right);
     assert!((optimized_dot - scalar_dot).abs() <= scalar_dot.abs() * 1e-5);
-    let optimized_euclidean = spaces::simple::euclidean_distance(&long_left, &long_right);
-    let scalar_euclidean =
-        spaces::simple::euclidean_distance_non_optimized(&long_left, &long_right);
+    let optimized_euclidean = kernel::euclidean_distance(&long_left, &long_right);
+    let scalar_euclidean = kernel::euclidean_distance_non_optimized(&long_left, &long_right);
     assert!((optimized_euclidean - scalar_euclidean).abs() <= scalar_euclidean.abs() * 1e-5);
 
     let long_pair = dimension::SameDimensionPair::try_new(&long_left, &long_right).unwrap();
@@ -141,8 +134,8 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         // SAFETY: SSE is part of the x86_64 baseline and is checked at runtime
         // on x86; `long_pair` proves both input ranges have equal length.
         if std::arch::is_x86_feature_detected!("sse") {
-            let sse_dot = unsafe { spaces::simple_sse::dot_similarity_sse(long_pair) };
-            let sse_euclidean = unsafe { spaces::simple_sse::euclid_similarity_sse(long_pair) };
+            let sse_dot = unsafe { kernel::sse::dot_similarity_sse(long_pair) };
+            let sse_euclidean = unsafe { kernel::sse::euclid_similarity_sse(long_pair) };
             assert!((sse_dot - scalar_dot).abs() <= scalar_dot.abs() * 1e-5);
             assert!((sse_euclidean - scalar_euclidean).abs() <= scalar_euclidean.abs() * 1e-5);
         }
@@ -152,15 +145,15 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         // SAFETY: Each direct kernel call is guarded by its required CPU
         // feature, and `long_pair` proves both input ranges have equal length.
         if std::arch::is_x86_feature_detected!("avx") {
-            let avx_dot = unsafe { spaces::simple_avx::dot_similarity_avx(long_pair) };
-            let avx_euclidean = unsafe { spaces::simple_avx::euclid_similarity_avx(long_pair) };
+            let avx_dot = unsafe { kernel::avx::dot_similarity_avx(long_pair) };
+            let avx_euclidean = unsafe { kernel::avx::euclid_similarity_avx(long_pair) };
             assert!((avx_dot - scalar_dot).abs() <= scalar_dot.abs() * 1e-5);
             assert!((avx_euclidean - scalar_euclidean).abs() <= scalar_euclidean.abs() * 1e-5);
         }
         if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma")
         {
-            let fma_dot = unsafe { spaces::simple_avx::dot_similarity_avx_fma(long_pair) };
-            let fma_euclidean = unsafe { spaces::simple_avx::euclid_similarity_avx_fma(long_pair) };
+            let fma_dot = unsafe { kernel::avx::dot_similarity_avx_fma(long_pair) };
+            let fma_euclidean = unsafe { kernel::avx::euclid_similarity_avx_fma(long_pair) };
             assert!((fma_dot - scalar_dot).abs() <= scalar_dot.abs() * 1e-5);
             assert!((fma_euclidean - scalar_euclidean).abs() <= scalar_euclidean.abs() * 1e-5);
         }
@@ -170,8 +163,8 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         // SAFETY: AArch64 NEON availability is checked at runtime and
         // `long_pair` proves both input ranges have equal length.
         if std::arch::is_aarch64_feature_detected!("neon") {
-            let neon_dot = unsafe { spaces::simple_neon::dot_similarity_neon(long_pair) };
-            let neon_euclidean = unsafe { spaces::simple_neon::euclid_similarity_neon(long_pair) };
+            let neon_dot = unsafe { kernel::neon::dot_similarity_neon(long_pair) };
+            let neon_euclidean = unsafe { kernel::neon::euclid_similarity_neon(long_pair) };
             assert!((neon_dot - scalar_dot).abs() <= scalar_dot.abs() * 1e-5);
             assert!((neon_euclidean - scalar_euclidean).abs() <= scalar_euclidean.abs() * 1e-5);
         }
@@ -181,25 +174,25 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     // dispatched and every direct f64 sum-of-squares kernel must match exactly
     // across the 16 and 32 wide main loops and their one-component tails.
     let squared_norm = f64::from((0..33_u32).map(|value| value * value).sum::<u32>());
-    assert_eq!(spaces::simple::squared_l2_norm(&long_left), squared_norm);
+    assert_eq!(kernel::squared_l2_norm(&long_left), squared_norm);
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is part of the x86_64 baseline, AVX and FMA are checked
         // at runtime, and each kernel reads only `long_left`'s components.
         assert_eq!(
-            unsafe { spaces::simple_sse::squared_norm_sse2(&long_left) },
+            unsafe { kernel::sse::squared_norm_sse2(&long_left) },
             squared_norm
         );
         if std::arch::is_x86_feature_detected!("avx") {
             assert_eq!(
-                unsafe { spaces::simple_avx::squared_norm_avx(&long_left) },
+                unsafe { kernel::avx::squared_norm_avx(&long_left) },
                 squared_norm
             );
         }
         if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma")
         {
             assert_eq!(
-                unsafe { spaces::simple_avx::squared_norm_avx_fma(&long_left) },
+                unsafe { kernel::avx::squared_norm_avx_fma(&long_left) },
                 squared_norm
             );
         }
@@ -210,7 +203,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         // kernel reads only `long_left`'s components.
         if std::arch::is_aarch64_feature_detected!("neon") {
             assert_eq!(
-                unsafe { spaces::simple_neon::squared_norm_neon(&long_left) },
+                unsafe { kernel::neon::squared_norm_neon(&long_left) },
                 squared_norm
             );
         }
@@ -230,15 +223,13 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
 
     let mismatched = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0]);
     for rejected in [
-        std::panic::catch_unwind(|| spaces::simple::dot_product(&short_left, &mismatched)),
+        std::panic::catch_unwind(|| kernel::dot_product(&short_left, &mismatched)),
+        std::panic::catch_unwind(|| kernel::dot_product_non_optimized(&short_left, &mismatched)),
+        std::panic::catch_unwind(|| kernel::euclidean_distance(&short_left, &mismatched)),
         std::panic::catch_unwind(|| {
-            spaces::simple::dot_product_non_optimized(&short_left, &mismatched)
+            kernel::euclidean_distance_non_optimized(&short_left, &mismatched)
         }),
-        std::panic::catch_unwind(|| spaces::simple::euclidean_distance(&short_left, &mismatched)),
-        std::panic::catch_unwind(|| {
-            spaces::simple::euclidean_distance_non_optimized(&short_left, &mismatched)
-        }),
-        std::panic::catch_unwind(|| spaces::simple::manhattan_distance(&short_left, &mismatched)),
+        std::panic::catch_unwind(|| kernel::manhattan_distance(&short_left, &mismatched)),
     ] {
         assert!(rejected.is_err());
     }

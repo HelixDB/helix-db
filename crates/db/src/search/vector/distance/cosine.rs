@@ -6,7 +6,7 @@ use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
     distance::{ActiveVectorSemantics, Distance},
     item::Item,
-    spaces::simple,
+    kernel,
     unaligned_vector::UnalignedVector,
     VectorDistanceMetric,
 };
@@ -88,7 +88,7 @@ fn scaled_l2_norm(vector: &UnalignedVector) -> f64 {
 /// reference's `+0.0`.
 fn fast_norm(vector: &UnalignedVector) -> Option<f32> {
     let clamp_to_f32 = |norm: f64| norm.min(f64::from(f32::MAX)) as f32;
-    let fast = simple::squared_l2_norm(vector).sqrt();
+    let fast = kernel::squared_l2_norm(vector).sqrt();
     let tolerance = fast * (vector.len() as f64 + 1.0) * NORM_TOLERANCE_PER_COMPONENT;
     let low = clamp_to_f32(fast - tolerance);
     let high = clamp_to_f32(fast + tolerance);
@@ -161,7 +161,7 @@ impl Distance for Cosine {
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32 {
         let pn = p.header.norm;
         let qn = q.header.norm;
-        let pq = simple::dot_product(&p.vector, &q.vector);
+        let pq = kernel::dot_product(&p.vector, &q.vector);
         let pnqn = pn * qn;
         if pn > 0.0
             && qn > 0.0
@@ -206,7 +206,7 @@ impl Distance for Cosine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::vector::spaces::kernel_agreement::TestRng;
+    use crate::search::vector::kernel::agreement::TestRng;
     use proptest::prelude::*;
 
     /// The pre-vectorisation norm, whose bits every stored header holds.
@@ -294,7 +294,7 @@ mod tests {
             let scale = 2.0_f64.powi(exponent);
             let scaled = values.map(|value| (f64::from(value) * scale) as f32);
             let vector = UnalignedVector::from_slice(&scaled);
-            let unguarded = simple::squared_l2_norm(&vector).sqrt() as f32;
+            let unguarded = kernel::squared_l2_norm(&vector).sqrt() as f32;
             assert_eq!(f64::from(unguarded) / scale, 16_777_218.0, "2^{exponent}");
             assert_eq!(
                 f64::from(reference_norm(&vector)) / scale,

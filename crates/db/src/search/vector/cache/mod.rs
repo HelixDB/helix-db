@@ -1,7 +1,5 @@
 //! Resident vector-cache ownership, hydration, and commit effects.
 
-#[cfg(any(test, feature = "bench-internals"))]
-pub(super) mod benchmark;
 pub(super) mod commit;
 pub(super) mod hydration;
 pub(super) mod part_warm;

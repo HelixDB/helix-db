@@ -1,27 +1,44 @@
-//! Checked active-f32 scalar and architecture-dispatched arithmetic.
+//! Architecture-dispatched vector arithmetic kernels.
 //!
-//! Every entrypoint first proves equal non-zero dimensions, then selects the
-//! best available kernel for the current architecture. Scalar reference paths
-//! remain available for equivalence tests. The `force-vector-scalar-kernel`
-//! feature selects that reference path without disabling mandatory CPU features
-//! for unrelated dependencies.
+//! Every entrypoint first proves equal non-zero dimensions, then runs the
+//! kernel `float_simd` picked once for this process: the one selection point.
+//! The scalar reference kernels in `scalar` stay available for equivalence
+//! tests. The `sse`, `avx` and `neon` kernels are private dispatch targets and
+//! do not define persistence or descriptor identity. The
+//! `force-vector-scalar-kernel` feature selects the reference path without
+//! disabling mandatory CPU features for unrelated dependencies.
+
+mod scalar;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(super) mod sse;
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod avx;
+
+#[cfg(target_arch = "aarch64")]
+pub(super) mod neon;
+
+#[cfg(test)]
+pub(super) mod agreement;
 
 use crate::search::vector::{dimension::SameDimensionPair, unaligned_vector::UnalignedVector};
+use scalar::{dot_product_scalar, euclidean_distance_scalar, squared_l2_norm_scalar};
 use std::sync::OnceLock;
 
 #[cfg(all(target_arch = "x86_64", not(feature = "force-vector-scalar-kernel")))]
-use super::simple_avx::*;
+use avx::*;
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "neon",
     not(feature = "force-vector-scalar-kernel")
 ))]
-use super::simple_neon::*;
+use neon::*;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     not(feature = "force-vector-scalar-kernel")
 ))]
-use super::simple_sse::*;
+use sse::*;
 
 #[cfg(all(target_arch = "x86_64", not(feature = "force-vector-scalar-kernel")))]
 const MIN_DIM_SIZE_AVX: usize = 32;
@@ -186,7 +203,7 @@ pub fn dot_product_non_optimized(u: &UnalignedVector, v: &UnalignedVector) -> f3
 /// the cosine norm does. An empty vector sums to `+0.0`.
 ///
 /// ```
-/// use db::search::vector::spaces::simple::squared_l2_norm;
+/// use db::search::vector::kernel::squared_l2_norm;
 /// use db::search::vector::unaligned_vector::UnalignedVector;
 ///
 /// let vector = UnalignedVector::from_slice(&[3.0_f32, -4.0]);
@@ -220,17 +237,6 @@ pub fn squared_l2_norm(vector: &UnalignedVector) -> f64 {
     }
 }
 
-/// Scalar reference for [`squared_l2_norm`]: sequential f64 accumulation.
-///
-/// Folds from `+0.0` rather than using `Sum`, which starts from `-0.0`, so an
-/// empty vector yields `+0.0` like the SIMD kernels.
-pub(super) fn squared_l2_norm_scalar(vector: &UnalignedVector) -> f64 {
-    vector.iter().fold(0.0, |sum, component| {
-        let component = f64::from(component);
-        sum + component * component
-    })
-}
-
 /// Return the Manhattan distance after proving both inputs have one non-zero dimension.
 pub(crate) fn manhattan_distance(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
     let pair = SameDimensionPair::try_new(u, v)
@@ -250,45 +256,13 @@ pub(crate) fn manhattan_distance(u: &UnalignedVector, v: &UnalignedVector) -> f3
     distance
 }
 
-fn euclidean_distance_scalar(pair: SameDimensionPair<'_>) -> f32 {
-    let mut left = pair.left().values().iter();
-    let mut right = pair.right().values().iter();
-    let mut distance = 0.0;
-    for _ in 0..pair.dimension().get() {
-        let left = left
-            .next()
-            .expect("checked left vector has exact dimension");
-        let right = right
-            .next()
-            .expect("checked right vector has exact dimension");
-        distance += (left - right) * (left - right);
-    }
-    distance
-}
-
-fn dot_product_scalar(pair: SameDimensionPair<'_>) -> f32 {
-    let mut left = pair.left().values().iter();
-    let mut right = pair.right().values().iter();
-    let mut product = 0.0;
-    for _ in 0..pair.dimension().get() {
-        let left = left
-            .next()
-            .expect("checked left vector has exact dimension");
-        let right = right
-            .next()
-            .expect("checked right vector has exact dimension");
-        product += left * right;
-    }
-    product
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn squared_l2_norm_dispatch_agrees_with_scalar_reference() {
-        use crate::search::vector::spaces::kernel_agreement::assert_squared_norm_kernel;
+        use crate::search::vector::kernel::agreement::assert_squared_norm_kernel;
 
         assert_squared_norm_kernel(squared_l2_norm, "dispatched squared norm");
         assert_eq!(
@@ -310,6 +284,118 @@ mod tests {
             squared_l2_norm(&UnalignedVector::from_slice(&[subnormal; 33])),
             33.0 * f64::from(subnormal) * f64::from(subnormal)
         );
+    }
+
+    /// Pins which kernel each entry point runs on this CPU, by result bits.
+    ///
+    /// x86_64 runs AVX with FMA, else AVX, from 32 dimensions when the CPU has
+    /// AVX, and SSE (SSE2 for the norm) from 16 dimensions only when it has
+    /// none; NEON runs from 16 dimensions; everything else, and every build
+    /// that forces it, runs the scalar reference. The inputs are not exactly
+    /// representable, so kernels that sum in a different order give different
+    /// bits.
+    #[test]
+    fn dispatch_runs_the_kernel_this_cpu_selects() {
+        for dimension in (1..=70).chain([384, 1536]) {
+            let left = (0..dimension)
+                .map(|index| (index as f32 * 0.618_034).fract() - 0.5)
+                .collect::<Vec<_>>();
+            let right = (0..dimension)
+                .map(|index| (index as f32 * 0.414_214).fract() - 0.5)
+                .collect::<Vec<_>>();
+            let left = UnalignedVector::from_slice(&left);
+            let right = UnalignedVector::from_slice(&right);
+            let pair = SameDimensionPair::try_new(&left, &right).unwrap();
+            let scalar = (
+                dot_product_scalar(pair),
+                euclidean_distance_scalar(pair),
+                squared_l2_norm_scalar(&left),
+            );
+
+            #[cfg(feature = "force-vector-scalar-kernel")]
+            let expected = scalar;
+            // SAFETY: every kernel call below is guarded by the CPU feature it
+            // enables, and `pair` proves both inputs have `dimension` values.
+            #[cfg(all(target_arch = "x86_64", not(feature = "force-vector-scalar-kernel")))]
+            let expected = {
+                let avx = std::arch::is_x86_feature_detected!("avx");
+                let fma = std::arch::is_x86_feature_detected!("fma");
+                let sse = std::arch::is_x86_feature_detected!("sse");
+                match (avx, fma, sse) {
+                    (true, true, _) if dimension >= 32 => unsafe {
+                        (
+                            dot_similarity_avx_fma(pair),
+                            euclid_similarity_avx_fma(pair),
+                            squared_norm_avx_fma(&left),
+                        )
+                    },
+                    (true, false, _) if dimension >= 32 => unsafe {
+                        (
+                            dot_similarity_avx(pair),
+                            euclid_similarity_avx(pair),
+                            squared_norm_avx(&left),
+                        )
+                    },
+                    (false, _, true) if dimension >= 16 => unsafe {
+                        (
+                            dot_similarity_sse(pair),
+                            euclid_similarity_sse(pair),
+                            squared_norm_sse2(&left),
+                        )
+                    },
+                    _ => scalar,
+                }
+            };
+            #[cfg(all(target_arch = "x86", not(feature = "force-vector-scalar-kernel")))]
+            let expected = if std::arch::is_x86_feature_detected!("sse") && dimension >= 16 {
+                unsafe {
+                    (
+                        dot_similarity_sse(pair),
+                        euclid_similarity_sse(pair),
+                        scalar.2,
+                    )
+                }
+            } else {
+                scalar
+            };
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                not(feature = "force-vector-scalar-kernel")
+            ))]
+            let expected = if std::arch::is_aarch64_feature_detected!("neon") && dimension >= 16 {
+                unsafe {
+                    (
+                        dot_similarity_neon(pair),
+                        euclid_similarity_neon(pair),
+                        squared_norm_neon(&left),
+                    )
+                }
+            } else {
+                scalar
+            };
+            #[cfg(not(any(
+                feature = "force-vector-scalar-kernel",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "neon")
+            )))]
+            let expected = scalar;
+
+            assert_eq!(
+                (
+                    dot_product(&left, &right).to_bits(),
+                    euclidean_distance(&left, &right).to_bits(),
+                    squared_l2_norm(&left).to_bits(),
+                ),
+                (
+                    expected.0.to_bits(),
+                    expected.1.to_bits(),
+                    expected.2.to_bits(),
+                ),
+                "dot product, Euclidean distance and squared norm at {dimension} dimensions"
+            );
+        }
     }
 
     #[test]
