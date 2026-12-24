@@ -42,6 +42,7 @@ fn validate_write_root(root: &AstNode) -> Result<(), error::PlannerError> {
         | AstNode::HybridSearchEdges { .. }
         | AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
+        | AstNode::GetIndexBuild { .. }
         | AstNode::GetIndexOperation { .. }
         | AstNode::RetryIndexOperation { .. }
         | AstNode::AbortIndexOperation { .. }
