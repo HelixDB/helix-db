@@ -438,6 +438,26 @@ mod tests {
         assert_eq!(decoded.seed(), StableSeed::new(8));
     }
 
+    /// The fuzz target returns early on input `from_json` rejects, so a seed
+    /// that stops parsing would silently stop covering lifecycle validation.
+    #[test]
+    fn fuzz_seeds_keep_reaching_the_validation_they_cover() {
+        let lifecycle = ReplayTrace::from_json(include_bytes!(
+            "../fuzz/corpus/stateful_action_trace/index_lifecycle.json"
+        ))
+        .unwrap();
+        assert_eq!(lifecycle.requests().len(), 6);
+
+        let error = ReplayTrace::from_json(include_bytes!(
+            "../fuzz/corpus/stateful_action_trace/unsupported_schema.json"
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(&error, TestkitError::TraceViolation(message) if message == "unsupported trace schema 4"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn validation_rejects_duplicate_ids_bad_clocks_and_failed_commits() {
         let first = RequestTrace {

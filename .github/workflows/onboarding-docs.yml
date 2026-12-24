@@ -11,6 +11,7 @@ on:
       - "crates/cli/tests/install.ps1"
       - "crates/cli/src/commands/init.rs"
       - "crates/cli/src/commands/chef.rs"
+      - "crates/server/src/http.rs"
       - "docs/**"
       - "sdks/go/go.mod"
       - "sdks/python/pyproject.toml"
@@ -27,6 +28,7 @@ on:
       - "crates/cli/tests/install.ps1"
       - "crates/cli/src/commands/init.rs"
       - "crates/cli/src/commands/chef.rs"
+      - "crates/server/src/http.rs"
       - "docs/**"
       - "sdks/go/go.mod"
       - "sdks/python/pyproject.toml"
@@ -54,6 +56,8 @@ jobs:
           node-version: "24"
       - name: Validate documentation contracts
         run: node docs/scripts/check-docs.mjs
+      - name: Validate the OpenAPI spec against the server routes
+        run: node docs/scripts/check-openapi.mjs
       - name: Validate generated documentation indexes
         run: |
           node docs/scripts/generate-llms.mjs --check

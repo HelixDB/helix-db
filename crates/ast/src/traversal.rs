@@ -780,6 +780,11 @@ pub enum AstNode {
         /// Maximum traversal depth.
         max_depth: usize,
     },
+    /// Read the build for an exact index definition in the request scope.
+    GetIndexBuild {
+        /// All settings, including uniqueness, dimensions and metric.
+        spec: IndexSpec,
+    },
 }
 
 impl AstNode {
@@ -798,6 +803,7 @@ impl AstNode {
             | Self::TextSearchNodes { .. }
             | Self::VectorSearchEdges { .. }
             | Self::TextSearchEdges { .. }
+            | Self::GetIndexBuild { .. }
             | Self::HybridSearchNodes { .. }
             | Self::HybridSearchEdges { .. }
             | Self::GetIndexOperation { .. }
@@ -913,6 +919,7 @@ impl AstNode {
                 | Self::EdgeProperties { .. }
                 | Self::CreateIndex { .. }
                 | Self::DropIndex { .. }
+                | Self::GetIndexBuild { .. }
                 | Self::GetIndexOperation { .. }
                 | Self::RetryIndexOperation { .. }
                 | Self::AbortIndexOperation { .. }
@@ -939,6 +946,7 @@ impl ArenaAstNode<'_> {
             | Self::TextSearchNodes { .. }
             | Self::VectorSearchEdges { .. }
             | Self::TextSearchEdges { .. }
+            | Self::GetIndexBuild { .. }
             | Self::HybridSearchNodes { .. }
             | Self::HybridSearchEdges { .. }
             | Self::GetIndexOperation { .. }
@@ -2114,6 +2122,12 @@ impl Traversal<Empty, ReadOnly> {
     /// Drop an index.
     pub fn drop_index(self, spec: IndexSpec) -> Traversal<Terminal, WriteEnabled> {
         self.mutation_source(AstNode::DropIndex { spec })
+    }
+
+    /// Look up the build for this exact index, including abort cleanup.
+    /// Returns index_not_found if absent, dropped or configured differently.
+    pub fn get_index_build(self, spec: IndexSpec) -> Traversal<Terminal> {
+        self.source(AstNode::GetIndexBuild { spec })
     }
 
     /// Read one retained index operation in this request's storage scope.
