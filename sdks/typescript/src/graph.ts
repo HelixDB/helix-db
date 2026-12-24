@@ -366,13 +366,12 @@ export async function loadGraph(client: GraphLoadingClient, selection: GraphSele
 }
 
 const DEFAULT_NATIVE_PACKAGE = "@helix-db/helix-db-embedded";
-const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<NativeGraphModule>;
 
 async function loadNativeGraphModule(): Promise<NativeGraphModule> {
   const packageName = process.env.HELIXDB_EMBEDDED_NODE_PACKAGE ?? process.env.HELIXDB_UNIFFI_NODE_PACKAGE ?? DEFAULT_NATIVE_PACKAGE;
   let native: NativeGraphModule;
   try {
-    native = await dynamicImport(packageName);
+    native = await import(/* webpackIgnore: true */ /* @vite-ignore */ packageName);
   } catch (error) {
     throw new NativeGraphUnavailable(`native graph bindings unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }

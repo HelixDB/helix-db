@@ -1,6 +1,8 @@
 //! Bounded node batches from production-selected access primitives. The cursor
 //! owns its bitmap or storage iterator; projection/aggregation owns downstream
 //! state. It never reopens a scan to simulate pagination.
+use std::num::NonZeroUsize;
+
 use super::{memory, ExecutionContext, Limits, Result, RowBuffer};
 use crate::encoding::v2::keys;
 use crate::query_resources::bitmap;
@@ -226,8 +228,9 @@ impl NodeCursor {
                     }
                 }
                 NodeCursor::Range(cursor) => {
-                    while ids.len() < batch_rows {
-                        let Some(id) = context.next_range_cursor(cursor).await? else {
+                    while let Some(demand) = NonZeroUsize::new(batch_rows - ids.len()) {
+                        let Some(id) = context.next_range_cursor(cursor, Some(demand)).await?
+                        else {
                             break;
                         };
                         ids.push(id);
