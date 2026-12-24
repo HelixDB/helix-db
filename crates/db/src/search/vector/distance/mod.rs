@@ -20,9 +20,9 @@ pub use euclidean::Euclidean;
 pub use manhattan::Manhattan;
 pub(crate) use semantics::ActiveVectorSemantics;
 
-/// Prevents external distance implementations from bypassing the durable
-/// metric, score, and numeric-safety contracts.
-pub(crate) mod sealed {
+/// Prevents distance implementations outside this module from bypassing the
+/// durable metric, score, and numeric-safety contracts.
+mod sealed {
     /// Marker implemented only for kernels reviewed by this crate.
     pub trait Sealed {}
 }
@@ -41,7 +41,11 @@ pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 
     /// A header structure with informations related to the
     type Header: Pod + Zeroable + fmt::Debug + Send + Sync;
 
-    /// The name of the distance, used to identify it in errors.
+    /// The durable metric, payload codec, score semantic, and cosine norm
+    /// policy this kernel is persisted under.
+    const SEMANTICS: ActiveVectorSemantics;
+
+    /// The name of the distance.
     fn name() -> &'static str;
 
     fn new_header(vector: &UnalignedVector) -> Self::Header;

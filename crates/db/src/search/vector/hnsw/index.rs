@@ -66,7 +66,7 @@ use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::cache::store::{
     SimHashReadStats, VectorMemoryAccess, VectorMemoryPendingDirtyRows, VectorMemoryStore,
 };
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
 use crate::search::vector::storage::{
@@ -666,12 +666,6 @@ impl<D: Distance> VectorIndex<D> {
         config: VectorIndexConfig,
     ) -> Result<(), HelixDbError> {
         config.validate()?;
-        let Some(_semantics) = ActiveVectorSemantics::for_distance::<D>() else {
-            return Err(HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            )));
-        };
         if config.index_name != self.name() {
             return Err(HelixDbError::Config(format!(
                 "Vector index name mismatch: handle='{}', config='{}'",
@@ -1414,7 +1408,6 @@ mod tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
-    use bytemuck::{Pod, Zeroable};
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
@@ -1423,35 +1416,6 @@ mod tests {
     use crate::search::vector::distance::{Cosine, Euclidean};
     use crate::search::vector::test_support;
     use crate::search::vector::{SimHash, VectorConfigError, VectorDimensionError};
-
-    #[derive(Debug, Clone)]
-    enum CustomDistance {}
-
-    #[repr(transparent)]
-    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-    struct CustomHeader(f32);
-
-    impl Distance for CustomDistance {
-        type Header = CustomHeader;
-
-        fn name() -> &'static str {
-            "custom"
-        }
-
-        fn new_header(_vector: &UnalignedVector) -> Self::Header {
-            CustomHeader(0.0)
-        }
-
-        fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-            0.0
-        }
-
-        fn norm_no_header(_v: &UnalignedVector) -> f32 {
-            0.0
-        }
-    }
-
-    impl crate::search::vector::distance::sealed::Sealed for CustomDistance {}
 
     async fn test_inner_db(name: &str) -> Arc<slatedb::Db> {
         let object_store = Arc::new(InMemory::new());
@@ -1561,23 +1525,6 @@ mod tests {
             Err(HelixDbError::InvariantViolation(message))
                 if message.contains("dimension changed within one handle")
         ));
-    }
-
-    #[tokio::test]
-    async fn create_rejects_distance_without_stable_durable_semantics() {
-        let db = test_inner_db("create_rejects_unbound_vector_distance").await;
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let index = VectorIndex::<CustomDistance>::new("custom");
-        let error = index
-            .stage_create(
-                &MeasuredVectorTransaction::new(&txn),
-                VectorIndexConfig::new("custom", "embedding", 2),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, HelixDbError::Config(message) if message.contains("no stable durable semantic identity"))
-        );
     }
 
     #[tokio::test]

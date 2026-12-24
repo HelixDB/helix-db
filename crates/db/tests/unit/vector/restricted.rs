@@ -38,30 +38,6 @@ use crate::search::vector::{
     VectorIndexMetadata,
 };
 
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundRestrictedDistance {}
-
-impl Distance for UnboundRestrictedDistance {
-    type Header = ();
-
-    fn name() -> &'static str {
-        "production-unbound-restricted-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundRestrictedDistance {}
-
 #[derive(Debug, Default)]
 #[cfg(test)]
 struct CountingObjectStore {
@@ -776,42 +752,6 @@ async fn empty_candidates_short_circuit_before_index_metadata_io() {
     let observed = observed.expect("task-local restricted observation is recorded");
     assert!(observed.strategy.is_none());
     assert_eq!(observed.distance_computations, 0);
-}
-
-#[tokio::test]
-async fn unbound_metric_rejects_after_metadata_without_vector_reads() {
-    let db = Arc::new(
-        slatedb::Db::open("restricted-unbound-metric", Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
-    );
-    let index_name = "restricted-unbound-metric-index";
-    let bound = VectorIndex::<Cosine>::new(index_name);
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    bound
-        .stage_create(
-            &MeasuredVectorTransaction::new(&txn),
-            VectorIndexConfig::new(index_name, "embedding", 2),
-        )
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let unbound = VectorIndex::<UnboundRestrictedDistance>::new(index_name);
-    let candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
-    assert!(matches!(
-        unbound
-            .search_restricted_with_stats(
-                &txn,
-                &[1.0, 0.0],
-                &SearchParams::new(1).unwrap(),
-                &candidates,
-            )
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
-    txn.rollback();
 }
 
 async fn assert_exact_metric<D: Distance>(name: &str) {

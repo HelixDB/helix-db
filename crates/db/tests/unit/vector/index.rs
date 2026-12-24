@@ -24,35 +24,10 @@ use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::generation::{CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support;
-use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
     encode_item, Item, LegacyVectorValidationMode, SimHashIdentity, SimHashMode, SimHasherRegistry,
     SimHasherRegistryLimits, VectorConfigError, VectorDimensionError, VectorDistanceMetric,
 };
-
-/// Distance type without reviewed durable semantics, used to prove DDL rejection.
-#[derive(Debug, Clone)]
-enum UnboundDistance {}
-
-impl Distance for UnboundDistance {
-    type Header = ();
-
-    fn name() -> &'static str {
-        "production-unbound-index-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
-
-    fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundDistance {}
 
 /// Verifies handle identity, managed projection binding, and dimension proof.
 #[test]
@@ -148,16 +123,6 @@ async fn run_ddl_contracts(db: &Db) {
             )
             .await,
         Err(HelixDbError::InvalidVectorConfig(_))
-    ));
-    txn.rollback();
-
-    let unsupported = VectorIndex::<UnboundDistance>::new("production-vector-index-unbound");
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    assert!(matches!(
-        unsupported.stage_create(&MeasuredVectorTransaction::new(&txn), VectorIndexConfig::new(unsupported.name(), "embedding", 3))
-            .await,
-        Err(HelixDbError::Config(message))
-            if message.contains("no stable durable semantic identity")
     ));
     txn.rollback();
 

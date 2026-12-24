@@ -4,8 +4,12 @@ use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
-    distance::Distance, item::Item, spaces::simple, unaligned_vector::UnalignedVector,
+    distance::{ActiveVectorSemantics, Distance},
+    item::Item,
+    spaces::simple,
+    unaligned_vector::UnalignedVector,
 };
 
 /// Relative half-width per component of the interval [`fast_norm`] proves
@@ -137,6 +141,13 @@ impl fmt::Debug for NodeHeaderCosine {
 
 impl Distance for Cosine {
     type Header = NodeHeaderCosine;
+
+    const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
+        metric: vector_values::ActiveMetricKind::Cosine,
+        codec: vector_values::ActiveVectorCodec::F32V1,
+        score: vector_values::ActiveScoreSemantic::CosineHalfF32V1,
+        cosine_norm: Some(vector_values::CosineNormPolicyId::RejectZeroScaledL2V1),
+    };
 
     fn name() -> &'static str {
         "cosine"

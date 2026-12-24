@@ -28,7 +28,7 @@ use crate::error::HelixDbError;
 use super::index::VectorIndex;
 use super::model::Candidate;
 use crate::search::vector::configuration::VectorIndexState;
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::{CanonicalVectorRowKey, SimHashDirectoryEntry, VectorRows};
 use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -815,15 +815,9 @@ impl<D: Distance> VectorIndex<D> {
             .ok_or_else(|| HelixDbError::IndexNotFound(self.name().to_string()))?;
         let dimension = VectorDimension::try_new(metadata.config.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
         let query_vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(query),
-            semantics.distance_metric(),
+            D::SEMANTICS.distance_metric(),
             dimension,
         )
         .map_err(HelixDbError::from)?;

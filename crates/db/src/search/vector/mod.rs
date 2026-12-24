@@ -812,21 +812,10 @@ pub(crate) fn decode_item_borrowed<'a, D: Distance>(
             actual: vector.len(),
         });
     }
-    let vector = match distance::ActiveVectorSemantics::for_distance::<D>() {
-        Some(semantics) => {
-            ValidatedMetricVector::try_new(vector, semantics.distance_metric(), expected_dimension)
-                .map_err(VectorItemDecodeError::from)?
-                .into_values()
-        }
-        None => {
-            for (index, value) in vector.iter().take(expected_dimension.get()).enumerate() {
-                if !value.is_finite() {
-                    return Err(VectorItemDecodeError::NonFiniteComponent { index });
-                }
-            }
-            vector
-        }
-    };
+    let vector =
+        ValidatedMetricVector::try_new(vector, D::SEMANTICS.distance_metric(), expected_dimension)
+            .map_err(VectorItemDecodeError::from)?
+            .into_values();
 
     let expected_header = D::new_header(&vector);
     if bytemuck::bytes_of(&header) != bytemuck::bytes_of(&expected_header) {
