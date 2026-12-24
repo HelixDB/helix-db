@@ -84,9 +84,10 @@ impl From<HelixDbError> for HelixError {
     /// distinguishes caller-correctable failures (invalid input, missing
     /// elements, a duplicate unique value, active-text admission) from invalid
     /// stored vector rows, which indicate an internal invariant violation
-    /// rather than malformed foreign-language API usage. Retryable
-    /// request-view changes remain transaction failures so foreign callers can
-    /// apply the same retry policy as a storage transaction conflict.
+    /// rather than malformed foreign-language API usage. A write that loses a
+    /// commit conflict arrives as a storage error and is a transaction failure
+    /// here. Retryable request-view changes are too, so foreign callers can
+    /// apply one retry policy to both.
     fn from(error: HelixDbError) -> Self {
         let error_code = error.error_code().to_string();
         let msg = error.to_string();
@@ -142,6 +143,10 @@ impl From<HelixDbError> for HelixError {
             | HelixDbError::RequestReadViewChanged
             | HelixDbError::StaleIndexGeneration { .. }
             | HelixDbError::IndexBackpressure { .. } => Self::Transaction {
+                error: error_code,
+                msg,
+            },
+            HelixDbError::Storage(_) if error.is_transaction_conflict() => Self::Transaction {
                 error: error_code,
                 msg,
             },
