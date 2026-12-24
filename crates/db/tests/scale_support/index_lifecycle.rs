@@ -10,8 +10,10 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use rand::{RngExt, SeedableRng};
 use slatedb::IsolationLevel;
 
 use crate::config::{
@@ -45,28 +47,39 @@ const TRAVERSAL_ENTITY_COUNT: usize = 50_000;
 const TRAVERSAL_PREFILTER_COUNT: usize = 1_000;
 const TRAVERSAL_1M_ENTITY_COUNT: usize = 1_000_000;
 const SEED_BATCH_ROWS: usize = 512;
+/// Centers the vector fixtures' points cluster around; see [`vector`].
+///
+/// Uniform random 128D vectors have no structure for the graph to follow,
+/// so their recall falls as the index grows (0.44 at 100k, even with every
+/// layer-0 neighbour scored) and no floor could tell a regression from noise.
+/// Clustered vectors, like real embeddings, keep recall near 1.
+const VECTOR_CLUSTERS: usize = 256;
+/// Standard deviation of each component around its cluster center. A point
+/// sits about 6.8 from its center and centers about 9.2 apart, so clusters
+/// stay apart while the points within one are hard to rank.
+const VECTOR_CLUSTER_SPREAD: f64 = 0.6;
 /// Queries the vector contract compares with an exact scan.
 const VECTOR_RECALL_QUERIES: usize = 100;
 /// Neighbors each vector contract query asks for.
 const VECTOR_RECALL_K: usize = 10;
-/// Lowest mean recall@10 the 8k vector contract accepts (measured 0.819 on
-/// 2026-12-18). Uniform random 128D vectors have no structure for the graph
-/// to follow, so recall here is far below that of real embeddings.
-const VECTOR_RECALL_FLOOR_8K: f64 = 0.75;
-/// Lowest mean recall@10 the 100k vector contract accepts (measured 0.246 on
-/// 2026-12-18); see [`VECTOR_RECALL_FLOOR_8K`].
-const VECTOR_RECALL_FLOOR_100K: f64 = 0.20;
+/// Lowest mean recall@10 the 8k vector contract accepts (measured 1.000 on
+/// 2026-12-22, also with three other data seeds).
+const VECTOR_RECALL_FLOOR_8K: f64 = 0.98;
+/// Lowest mean recall@10 the 100k vector contract accepts. Measured 0.96 on
+/// 2026-12-22, the same on two runs; three other data seeds gave 0.97, 0.98
+/// and 0.98, so the floor sits just below the lowest of them.
+const VECTOR_RECALL_FLOOR_100K: f64 = 0.95;
 /// Stored vectors, spread evenly over the IDs from 0, that the vector
 /// contract searches for at k = 1 and expects back as the top hit.
 const VECTOR_SELF_HIT_SAMPLES: u64 = 100;
 /// Share of sampled stored vectors the 8k contract must find first: every
-/// one (measured 100 of 100 on 2026-12-18).
+/// one (measured 100 of 100 on 2026-12-22, also with three other data seeds).
 const VECTOR_SELF_HIT_FLOOR_8K: f64 = 1.0;
 /// Share of sampled stored vectors the 100k contract must find first.
-/// Measured 85 of 100 on 2026-12-18: some stored vectors miss themselves in
-/// a 100k index (the "vector self-search misses" bug candidate, to be filed,
-/// not fixed here). Raise to 1.0 once that is fixed.
-const VECTOR_SELF_HIT_FLOOR_100K: f64 = 0.80;
+/// Measured 98 of 100 on 2026-12-22 on two runs (99, 96 and 98 with three
+/// other data seeds): the search is approximate, so a few stored vectors
+/// still miss themselves in a 100k index.
+const VECTOR_SELF_HIT_FLOOR_100K: f64 = 0.95;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const TRAVERSAL_OPERATION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const TRAVERSAL_1M_OPERATION_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -435,17 +448,34 @@ fn adjacency_key(scope: DataScope, entity_id: u64) -> bytes::Bytes {
 }
 
 /// Returns the deterministic 128D source vector for one entity.
+///
+/// Each vector is one of [`VECTOR_CLUSTERS`] fixed centers, drawn uniformly
+/// from [-1, 1) per component, plus Gaussian noise of standard deviation
+/// [`VECTOR_CLUSTER_SPREAD`] per component. An RNG seeded with the entity ID
+/// picks the center and the noise, so a vector depends on its ID alone.
 fn vector(entity_id: u64) -> Vec<f32> {
-    let mut state = entity_id.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut vector = Vec::with_capacity(VECTOR_DIMENSION);
-    for _ in 0..VECTOR_DIMENSION {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let centered = i32::from((state & 0xffff) as u16) - 32_768;
-        vector.push(centered as f32 / 32_768.0);
-    }
-    vector
+    static CENTERS: LazyLock<Vec<Vec<f32>>> = LazyLock::new(|| {
+        // No entity ID reaches this seed.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(u64::MAX);
+        (0..VECTOR_CLUSTERS)
+            .map(|_| {
+                (0..VECTOR_DIMENSION)
+                    .map(|_| rng.random_range(-1.0_f32..1.0))
+                    .collect()
+            })
+            .collect()
+    });
+    let mut rng = rand::rngs::StdRng::seed_from_u64(entity_id);
+    let center = &CENTERS[rng.random_range(0..VECTOR_CLUSTERS)];
+    center
+        .iter()
+        .map(|component| {
+            // Box-Muller: two uniform draws give one standard normal draw.
+            let radius = (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt();
+            let angle = std::f64::consts::TAU * rng.random::<f64>();
+            component + (VECTOR_CLUSTER_SPREAD * radius * angle.cos()) as f32
+        })
+        .collect()
 }
 
 /// One validated fixed-shape DBpedia vector fixture.
