@@ -164,8 +164,6 @@ pub use benchmarks::{
 pub use cache::benchmark::{
     VectorMemoryBenchmarkFixture, VectorMemoryBenchmarkShape, VectorMemoryBenchmarkStore,
 };
-#[cfg(test)]
-pub(crate) use cache::commit::gated_wal;
 pub(crate) use cache::commit::{commit_fenced, VectorCacheWriteSet};
 pub(crate) use cache::hydration::{
     active_vector_targets, hydrate_active_generations, VectorCacheHydrationBudget,

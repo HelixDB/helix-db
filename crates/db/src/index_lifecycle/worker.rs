@@ -1229,6 +1229,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use helix_db_testkit::gated_wal::GatedWalStore;
     use slatedb::object_store::memory::InMemory;
     use slatedb::{Db, DbTransaction};
 
@@ -1242,7 +1243,6 @@ mod tests {
         NoCursorProgress, OperationCounters, PhysicalGeneration, SecondaryBuildProgress,
         SecondaryBuildStage, ValidatedDynamicIndexDefinition,
     };
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 
     /// A driver for a task whose claim is lost before any step.
     struct NeverSteps;
@@ -1810,7 +1810,7 @@ mod tests {
             {
                 return;
             }
-            self.store.uploads.send_replace(WalUploads::Held);
+            self.store.hold();
             let current = outbox::read_operation(self.db.as_ref(), scope, operation.operation_id())
                 .await
                 .unwrap()
@@ -1852,7 +1852,7 @@ mod tests {
     /// than one slice ahead of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_superseded_slice_still_uploads_its_progressed_steps() {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = Arc::new(
             Db::builder(
                 "worker-superseded-slice",
@@ -1876,22 +1876,15 @@ mod tests {
             };
             async move { run_task(&db, &operation, driver, watch::channel(false).1).await }
         });
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            store
-                .uploads
-                .subscribe()
-                .wait_for(|uploads| *uploads == WalUploads::Held),
-        )
-        .await
-        .expect("the build reaches the superseding step")
-        .expect("the gate outlives its store");
+        tokio::time::timeout(Duration::from_secs(10), store.wait_held())
+            .await
+            .expect("the build reaches the superseding step");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             !task.is_finished(),
             "the superseded slice waits for the upload of its progressed steps"
         );
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         let superseded = tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("the slice ends once its upload lands")

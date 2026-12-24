@@ -2390,14 +2390,6 @@ impl CacheSequence {
     pub(in crate::search::vector) const fn initial() -> Self {
         Self(0)
     }
-
-    /// Advances recency or reports that bounded renumbering is required.
-    pub(in crate::search::vector) const fn checked_next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(next) => Some(Self(next)),
-            None => None,
-        }
-    }
 }
 
 /// Authoritative decoded value of one loaded neighbor row.
@@ -2574,8 +2566,8 @@ impl Touched for CachedNeighbor {
 ///
 /// The order is settled lazily. `order` lists `(touch, key)` sorted, as of
 /// the last time it was rebuilt from the values, and `horizon` is the newest
-/// entry it then held. A touch past the horizon, which is every touch unless
-/// another namespace renumbered the shared sequence, only stamps its value:
+/// entry it then held. A touch past the horizon, as every touch is while the
+/// sequence only grows, only stamps its value:
 /// the value's earlier entry goes stale, an entry being current exactly while
 /// its value still records `touch`, and its new place is implied, since every
 /// current entry outside `order` sorts after the horizon. The front of
@@ -2704,14 +2696,6 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         }
     }
 
-    /// Restamps every value with `renumbered`, which must keep their order.
-    fn renumber(&mut self, mut renumbered: impl FnMut(&K) -> CacheSequence) {
-        for (key, value) in &mut self.values {
-            value.set_last_touch(renumbered(key));
-        }
-        self.rebuild();
-    }
-
     /// Returns whether giving a value the recency `entry` leaves `order`
     /// short of its invariants: the entry sorts within it, or the entry's key
     /// leads it, or it lists nothing.
@@ -2725,8 +2709,8 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
 
     /// Orders the value that now records `entry`, which unsettled the order.
     fn record(&mut self, entry: (CacheSequence, K)) {
-        // Only after another namespace of the session renumbered the shared
-        // sequence does a touch sort within the settled entries.
+        // A session's sequence only grows, so only a map stamped out of order
+        // sorts a touch within the settled entries.
         if self.horizon.is_some_and(|horizon| entry <= horizon) {
             let position = self.order.partition_point(|settled| *settled < entry);
             // A stale entry of the same touch is current again as it stands.
@@ -2789,14 +2773,6 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         self.order.make_contiguous().sort_unstable();
         self.horizon = self.order.back().copied();
     }
-}
-
-/// Entry whose recency one cache renumbering rewrites.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MutationCacheTouchTarget {
-    Item { layer: u16, node_id: NodeId },
-    Neighbor(NeighborRowId),
-    SimHash(NodeId),
 }
 
 /// Operation-local canonical neighbor and item state for one HNSW mutation.
@@ -3405,68 +3381,21 @@ impl<D: Distance> MutationOpCache<D> {
         self.dirty_neighbor_recency.first().map(|(_, row)| *row)
     }
 
-    /// Allocates the next recency value, renumbering the bounded cache on overflow.
+    /// Allocates the next recency value.
+    ///
+    /// # Panics
+    ///
+    /// When the sequence is exhausted, which takes 2^64 touches in one
+    /// session.
     fn take_touch(&mut self) -> CacheSequence {
         let current = self.next_touch;
-        let Some(next) = current.checked_next() else {
-            self.renumber_touches();
-            let renumbered = self.next_touch;
-            self.next_touch = renumbered
-                .checked_next()
-                .expect("bounded cache renumbering leaves sequence capacity");
-            return renumbered;
-        };
-        self.next_touch = next;
-        current
-    }
-
-    /// Compacts recency values without changing oldest-entry ordering.
-    fn renumber_touches(&mut self) {
-        let mut entries = self
-            .items
-            .iter()
-            .map(|(&(layer, node_id), cached)| {
-                (
-                    cached.last_touch,
-                    MutationCacheTouchTarget::Item { layer, node_id },
-                )
-            })
-            .chain(self.neighbor_rows.iter().map(|(row, cached)| {
-                (
-                    cached.last_touch(),
-                    MutationCacheTouchTarget::Neighbor(*row),
-                )
-            }))
-            .chain(self.simhashes.iter().map(|(node_id, cached)| {
-                (
-                    cached.last_touch,
-                    MutationCacheTouchTarget::SimHash(*node_id),
-                )
-            }))
-            .collect::<Vec<_>>();
-        entries.sort_unstable();
-        let renumbered = (0_u64..)
-            .map(CacheSequence)
-            .zip(entries)
-            .map(|(touch, (_, target))| (target, touch))
-            .collect::<BTreeMap<_, _>>();
-        self.items.renumber(|&(layer, node_id)| {
-            renumbered[&MutationCacheTouchTarget::Item { layer, node_id }]
-        });
-        self.neighbor_rows
-            .renumber(|row| renumbered[&MutationCacheTouchTarget::Neighbor(*row)]);
-        self.simhashes
-            .renumber(|node_id| renumbered[&MutationCacheTouchTarget::SimHash(*node_id)]);
-        self.dirty_neighbor_recency = self
-            .neighbor_rows
-            .iter()
-            .filter(|(_, cached)| cached.is_dirty())
-            .map(|(row, cached)| (cached.last_touch(), *row))
-            .collect();
         self.next_touch = CacheSequence(
-            u64::try_from(renumbered.len())
-                .expect("bounded vector mutation cache length fits in u64"),
+            current
+                .0
+                .checked_add(1)
+                .expect("a vector build session takes fewer than 2^64 cache touches"),
         );
+        current
     }
 }
 
@@ -4635,21 +4564,15 @@ mod tests {
     }
 
     #[test]
-    fn row_identity_and_sequence_preserve_closed_components() {
+    fn row_identity_preserves_closed_components() {
         let row = NeighborRowId::new(HnswLayer::from_deployed(3), VectorEntityId::Node(42));
         assert_eq!(row.layer().number(), 3);
         assert_eq!(row.entity(), VectorEntityId::Node(42));
-
-        let first = CacheSequence::initial();
-        assert!(first < first.checked_next().unwrap());
-        assert_eq!(CacheSequence(u64::MAX).checked_next(), None);
     }
 
     #[test]
     fn staging_and_flushing_preserve_the_first_original() {
-        let first = CacheSequence::initial();
-        let second = first.checked_next().unwrap();
-        let third = second.checked_next().unwrap();
+        let (first, second, third) = (CacheSequence(0), CacheSequence(1), CacheSequence(2));
         let original = neighbors(1, vec![2]);
         let restaged = neighbors(1, vec![3, 4]);
         let mut cached = CachedNeighbor::clean(original.clone(), first);
@@ -4697,27 +4620,18 @@ mod tests {
         assert_eq!(cache.oldest_dirty_neighbor(), Some(first));
     }
 
+    /// The touch sequence never wraps: at its end the cache stops rather than
+    /// reorder recency.
     #[test]
-    fn sequence_rollover_renumbers_without_reversing_recency() {
+    #[should_panic(expected = "a vector build session takes fewer than 2^64 cache touches")]
+    fn an_exhausted_touch_sequence_panics_instead_of_wrapping() {
         let mut cache = MutationOpCache::<crate::search::vector::distance::Cosine>::default();
-        let first = MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, 1);
-        let second = MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, 2);
-        cache.install_loaded_neighbor(first, neighbors(1, vec![3]));
-        cache.install_loaded_neighbor(second, neighbors(2, vec![3]));
-        cache.next_touch = CacheSequence(u64::MAX);
-
-        cache
-            .stage_loaded_neighbor(first, neighbors(1, vec![4]))
-            .unwrap();
-        cache
-            .stage_loaded_neighbor(second, neighbors(2, vec![4]))
-            .unwrap();
-
-        assert_eq!(cache.oldest_dirty_neighbor(), Some(first));
-        assert!(
-            cache.neighbor(first).unwrap().last_touch()
-                < cache.neighbor(second).unwrap().last_touch()
-        );
+        cache.put_simhash(1, None);
+        cache.next_touch = CacheSequence(u64::MAX - 1);
+        cache.put_simhash(2, None);
+        assert_eq!(cache.next_touch, CacheSequence(u64::MAX));
+        assert_eq!(cache.simhashes.oldest(), Some((CacheSequence(0), 1)));
+        cache.put_simhash(3, None);
     }
 
     #[test]
@@ -6188,16 +6102,13 @@ mod tests {
         Insert(NodeId),
         /// Touches a key, if cached, at a touch newer than every other.
         Touch(NodeId),
-        /// Caches a key at a touch older than every earlier one, as after
-        /// another namespace renumbered the session's sequence.
+        /// Caches a key at a touch older than every earlier one.
         Older(NodeId),
-        /// Stamps a key, cached or not, with a touch of the small range that
-        /// renumbering also assigns, so that touches tie across keys, repeat
-        /// stale entries, sort anywhere among the settled ones, and equal the
-        /// horizon.
+        /// Stamps a key, cached or not, with a touch of a small range, so
+        /// that touches tie across keys, repeat stale entries, sort anywhere
+        /// among the settled ones, and equal the horizon.
         At(NodeId, u64),
         Remove(NodeId),
-        Renumber,
         /// Changes a cached key's value in place, restamping it newer than
         /// every other, as staging a neighbor row does.
         Restamp(NodeId),
@@ -6231,7 +6142,6 @@ mod tests {
             (0_u64..24).prop_map(RecencyOp::Older),
             (0_u64..24, 0_u64..32).prop_map(|(key, touch)| RecencyOp::At(key, touch)),
             (0_u64..24).prop_map(RecencyOp::Remove),
-            Just(RecencyOp::Renumber),
             (0_u64..24).prop_map(RecencyOp::Restamp),
             (0_u64..24).prop_map(RecencyOp::Rewrite),
         ]
@@ -6283,19 +6193,6 @@ mod tests {
                     RecencyOp::Remove(key) => {
                         prop_assert_eq!(map.remove(&key).is_some(), model.remove(&key).is_some());
                     }
-                    RecencyOp::Renumber => {
-                        let mut ranked = model
-                            .iter()
-                            .map(|(key, touch)| (*touch, *key))
-                            .collect::<Vec<_>>();
-                        ranked.sort_unstable();
-                        model = (0_u64..)
-                            .map(CacheSequence)
-                            .zip(ranked)
-                            .map(|(touch, (_, key))| (key, touch))
-                            .collect();
-                        map.renumber(|key| model[key]);
-                    }
                     RecencyOp::Restamp(key) => {
                         let touch = CacheSequence(newer);
                         newer += 1;
@@ -6331,9 +6228,8 @@ mod tests {
 
     /// Touches past the horizon record nothing until the settled entries run
     /// out, when the order rebuilds from the values. A touch within the
-    /// horizon, as after another namespace renumbered the shared sequence,
-    /// sorts among the settled entries, and one that repeats a stale entry
-    /// revives that entry instead of doubling it.
+    /// horizon sorts among the settled entries, and one that repeats a stale
+    /// entry revives that entry instead of doubling it.
     #[test]
     fn recency_order_settles_lazily() {
         let simhash = |touch| CachedSimHash {

@@ -61,7 +61,6 @@ fn value_contracts() {
     assert_eq!(node.entity(), VectorEntityId::Node(42));
     let edge = NeighborRowId::new(HnswLayer::from_deployed(4), VectorEntityId::Edge(7));
     assert_eq!(edge.storage_parts(), (4, 7));
-    assert_eq!(CacheSequence(u64::MAX).checked_next(), None);
 
     let original = neighbors(1, vec![2]);
     let staged = neighbors(1, vec![3]);
@@ -78,8 +77,8 @@ fn value_contracts() {
 
 /// Verifies the recency order stays sorted under out-of-order and repeated touches.
 ///
-/// A namespace sees a touch older than its newest entry only after another
-/// namespace of its session renumbered the shared sequence; a repeated touch
+/// A session's sequence only grows, so no namespace sees a touch older than
+/// its newest entry, but the map orders one all the same; a repeated touch
 /// keeps the value's place.
 #[test]
 fn recency_order_contract() {
@@ -146,7 +145,7 @@ async fn run_clean_row_transition_contract(db: &Db) {
     txn.rollback();
 }
 
-/// Verifies admission, proof, eviction ordering, rollover, and prefetch policy.
+/// Verifies admission, proof, eviction ordering, and prefetch policy.
 fn run_cache_contracts<D: Distance>() {
     assert!(MutationOpCache::<D>::with_degree_limits(0, 8).is_err());
     let mut cache = MutationOpCache::<D>::with_degree_limits(4, 2).unwrap();
@@ -176,7 +175,6 @@ fn run_cache_contracts<D: Distance>() {
     assert!(cache.remove_neighbor(third).is_some());
     assert!(cache.remove_neighbor(third).is_none());
 
-    cache.next_touch = CacheSequence(u64::MAX);
     cache
         .stage_loaded_neighbor(first, NeighborRowValue::KnownAbsent)
         .unwrap();
@@ -223,7 +221,6 @@ fn run_cache_contracts<D: Distance>() {
     cache.put_item(0, 7, None, 5);
     cache.put_simhash(7, Some(crate::search::vector::SimHash::from_bits(7)));
     cache.put_simhash(7, None);
-    cache.next_touch = CacheSequence(u64::MAX);
     assert!(matches!(cache.item(0, 7), Some(None)));
     assert!(cache.evict_oldest_item());
     assert_eq!(

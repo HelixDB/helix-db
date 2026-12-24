@@ -523,7 +523,7 @@ async fn uncommitted_step_drops_its_session_and_the_retry_matches_golden() {
 /// mirrors rows that no longer exist, and its checkpoint never matches again.
 #[tokio::test]
 async fn a_lost_wal_tail_is_redone_to_the_golden_graph() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
 
     for keep_driver in [false, true] {
         let name = format!("vector-build-lost-wal-tail-{keep_driver}");
@@ -535,7 +535,7 @@ async fn a_lost_wal_tail_is_redone_to_the_golden_graph() {
             .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
             .build()
         };
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = open(&store).await.expect("lost-tail database opens");
         bootstrap_writer(&db)
             .await
@@ -559,7 +559,7 @@ async fn a_lost_wal_tail_is_redone_to_the_golden_graph() {
         db.flush().await.expect("the first steps upload");
         let durable = read_operation(&db, scope, operation_id).await;
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         for _ in 0..3 {
             let step = tokio::time::timeout(
                 Duration::from_secs(30),

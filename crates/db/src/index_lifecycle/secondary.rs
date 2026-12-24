@@ -9682,10 +9682,10 @@ mod tests {
     /// the build until it activates equal to its source.
     #[tokio::test]
     async fn sustained_writes_converge_across_a_crash_inside_every_gated_step() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
         for element in [IndexElementKind::Node, IndexElementKind::Edge] {
-            let mut store = Arc::new(GatedWalStore::new());
+            let mut store = Arc::new(GatedWalStore::default());
             let path = "secondary-sustained-writes-crash";
             let open = |store: &Arc<GatedWalStore>| {
                 Db::builder(
@@ -9792,7 +9792,7 @@ mod tests {
                     .await
                     .expect("operation is readable");
                 if tail_lost {
-                    store.uploads.send_replace(WalUploads::Held);
+                    store.hold();
                 }
                 let lifecycle_rows = {
                     let crashing = execute_claimed_step(
@@ -9902,9 +9902,9 @@ mod tests {
     /// permits, and the activation completes once the upload lands.
     #[tokio::test]
     async fn activation_fences_nobody_while_earlier_commits_upload() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = Db::builder(
             "secondary-activation-tail-upload",
             Arc::clone(&store) as Arc<dyn slatedb::object_store::ObjectStore>,
@@ -9935,7 +9935,7 @@ mod tests {
         })
         .await;
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         let activation = drive_one(&db, &driver, operation_id, &mut claim_sequence);
         tokio::pin!(activation);
         // Long enough for the step to reach the upload it waits for.
@@ -9955,7 +9955,7 @@ mod tests {
                 .await
                 .expect("planning runs while the tail uploads"),
         );
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(10), activation)
                 .await
