@@ -44,6 +44,7 @@ impl NativeAstFamily {
             AstNode::Inject { input: None, .. } => Self::VariableSource,
             AstNode::CreateIndex { .. }
             | AstNode::DropIndex { .. }
+            | AstNode::GetIndexBuild { .. }
             | AstNode::GetIndexOperation { .. }
             | AstNode::RetryIndexOperation { .. }
             | AstNode::AbortIndexOperation { .. } => Self::IndexDdl,

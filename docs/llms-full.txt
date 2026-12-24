@@ -8871,6 +8871,12 @@ helix.ReadQuery("index_operation").
 }
 ```
 
+If you lost the create receipt, read `get_index_build(spec)` (`getIndexBuild` in
+TypeScript or `GetIndexBuild` in Go) with the exact index definition. It returns
+the retained build status and operation ID in the current scope without creating
+an index. A missing, dropped or differently configured index returns
+`index_not_found`. An expired operation returns `index_operation_not_found`.
+
 `status` is `queued`, `running`, `blocked`, `succeeded`, or `aborted`. A `blocked`
 operation carries a `blocker_code` and does not resume on its own. Fix the cause, then
 run `retry_index_operation` (`retryIndexOperation`) as a write with the same
@@ -15516,7 +15522,7 @@ to address the failure. Each code has one HTTP status at every boundary, except
 | `unsupported_edge_all_target` | An all-edges reference was used as a finite mutation target. | 400 | After changing the traversal | Yes |
 | `non_literal_index_expression` | An index operation expression is not a literal or parameter. | 400 | After changing the expression | Yes |
 | `missing_planning_equality_parameter` | Reserved; no query returns it. A query that reads an unbound parameter returns `unbound_parameter`. | 400 | After binding the parameter | Yes |
-| `unsupported_planning_equality_parameter` | An equality parameter cannot be represented by the selected index. | 400 | After changing the parameter value | Yes |
+| `unsupported_planning_equality_parameter` | Reserved; no query returns it. An equality parameter whose value no index can represent matches the rows equal to it. | 400 | After changing the parameter value | Yes |
 | `invalid_search_tenant` | A tenant was supplied for an unscoped search index, or a hybrid search's indexes are not partitioned by the same tenant property. | 400 | After fixing tenant usage | Yes |
 | `invalid_search_tenant_value` | A search tenant value has the wrong shape. | 400 | After fixing the value | Yes |
 | `invalid_search_result_count` | A search result count is zero, a hybrid arm `k` is above 800, or a hybrid search `limit` exceeds its arms' counts summed. | 400 | After using a count in range | Yes |
@@ -15946,7 +15952,7 @@ docker run --rm \
 
 ### Run as a Kubernetes Job
 
-On Kubernetes, or a Helix Cloud cluster, run the migrator as a Job next to the database. Every restart resumes from the checkpoint:
+On Kubernetes, or a Helix Cloud cluster, run the migrator as a Job next to the database. The Job retries exit `3` (index timeout) and `75` (early stop) from the checkpoint. Exit `4` requires operator intervention. The [Pod failure policy](https://kubernetes.io/docs/tasks/job/pod-failure-policy/) fails the Job immediately for that code and requires `restartPolicy: Never`.
 
 ```yaml
 apiVersion: batch/v1
@@ -15955,9 +15961,16 @@ metadata: {name: neo4j-migration}
 spec:
   parallelism: 1
   backoffLimit: 100
+  podFailurePolicy:
+    rules:
+      - action: FailJob
+        onExitCodes:
+          containerName: migrate
+          operator: In
+          values: [4]
   template:
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       containers:
         - name: migrate
           image: helix-neo4j-migrate
@@ -15982,7 +15995,7 @@ These steps apply to a migration with CDC. For an offline migration with `--no-c
 
 3. Run `helix-neo4j-migrate status` until `pending_cdc_events` is `0`. Then stop the migrator with SIGTERM or Ctrl+C. It finishes the current batch, checks that the source is read-only with nothing pending, releases its lease, and exits `0` (otherwise `75`).
 4. Run `helix-neo4j-migrate verify --full`, or `verify --sample N` on very large graphs. `verify` checks counts per label and relationship type, compares properties and endpoints exactly, and fails if any event was dead-lettered. It exits non-zero on any difference.
-5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely.
+5. Run `helix-neo4j-migrate finalize`. It waits for the mirrored index builds, checks that every current Neo4j index is active in Helix, then makes mirrored uniqueness constraints unique. During replay they are non-unique indexes, because one Neo4j transaction can move a unique value between nodes. You can rerun `finalize` safely. Wait for a successful exit before switching the app over.
 6. Point your application at Helix. Keep Neo4j read-only as the rollback.
 
 ### Offline cutover
@@ -16010,19 +16023,47 @@ At any time, `helix-neo4j-migrate status` prints the checkpoint, the lease owner
 | `DateTime`, `LocalDateTime`, `Date` | `date_time` (UTC epoch milliseconds; `Date` at midnight UTC) |
 | `Time`, `LocalTime`, `Duration` | ISO-8601 string |
 | `Point` | `{srid, x, y[, z]}` object |
-| Uniqueness, range, vector, and fulltext indexes | Unique equality, equality, vector, and text indexes, built after the catch-up |
+| Uniqueness, range, vector, and full-text indexes | Unique equality, equality, vector, and text indexes, built after the catch-up |
 
 The migrator mirrors only single-property uniqueness constraints and range indexes. It skips composite ones, so Helix doesn't enforce a composite uniqueness constraint after `finalize`. A mirrored node index covers only nodes stored under that label in Helix, so it doesn't cover nodes that carry the indexed label only as a secondary label.
 
 If a node's primary label changes in Neo4j, the migrator re-creates the node under the new label together with its relationships, because Helix labels are immutable. The label policy and vector settings are stored in the checkpoint, so resumed runs and `verify` convert exactly as the first run did.
 
-Pass `--no-mirror-indexes` to skip creating Helix counterparts of Neo4j indexes and constraints.
+`run --no-mirror-indexes` skips pending or interrupted index creation after catch-up. It preserves active indexes and saves the IDs of unfinished builds. On restart, `run` checks those builds before replay and aborts any blocked by bad data. While mirroring is disabled, `finalize` waits for outstanding builds and skips uniqueness conversion. A plain `run` enables mirroring again. If the checkpoint already says `started`, the flag leaves mirroring enabled.
 
-If Helix refuses a CDC event, for example a vector of the wrong length for a mirrored index, the migrator stores it as a `_HelixMigrationRejected` node and moves on. The `cdc_rejected` counter counts these events.
+For invalid index values such as a vector of the wrong length, replay records the event in a `_HelixMigrationRejected` node and advances the cursor. The `cdc_rejected` counter counts these events. Other errors, including `unique_constraint_violation`, stop replay at the failing event.
+
+### Recover from an index build failure
+
+Keep application writes paused and use the original `--state-key`. A normal `run` can finish after aborting a blocked mirror so CDC can continue. Switch over only after `verify --full` and `finalize` both succeed.
+
+- **Exit 3** means the index wait timed out. Check connectivity and the listed operations. Retry the same command, increasing `--index-wait-timeout-secs` if needed. The timeout leaves running builds intact.
+- **Exit 4** means index work is incomplete. If the checkpoint is missing, check the key and target database. If the snapshot, catch-up or index creation stopped early, resume `run`. A restart catches up on CDC before reporting a definition conflict. For older checkpoints that recorded an opt-out as pending, repeat `run --no-mirror-indexes` to confirm it.
+
+If an older checkpoint already saved `disabled` without IDs and replay fails with `index_build_blocked`, [inspect the operation](/database/helix-db/query-guides/secondary-indexes#track-an-index-operation) named in the error. Once you confirm it is the blocked mirrored build, use `abort_index_operation` in Helix and wait for `aborted`. Resume `run --no-mirror-indexes` with the same checkpoint.
+
+**After a partial `finalize`**, Helix may already enforce some uniqueness constraints. Moving a unique value between nodes in one Neo4j transaction can stop replay with `unique_constraint_violation` if CDC assigns the value before releasing it. When possible, commit the removal first and let CDC apply it before assigning the value in a separate transaction.
+
+If replay is already stuck on that move, recover in place.
+
+1. Keep application writes paused and Neo4j read-only. Leave the source constraint in place.
+2. Drop only the affected unique index in Helix. Pass the [matching unique definition](/database/helix-db/query-guides/secondary-indexes#unique-indexes) to `dropIndex` and wait for the drop to finish. Keep the `_neo4j_id` index intact.
+3. Resume `helix-neo4j-migrate run` with the same `--state-key`. It may wait up to 180 seconds for the previous lease to expire before retrying the event. Never advance the cursor manually.
+4. Confirm `status` shows zero pending CDC events. Run `verify --full`, then `finalize` to rebuild the unique index. Keep writes paused until both succeed.
+
+For an aborted, unverified or blocked index, inspect the reported definition and operation ID. Keep Neo4j read-only except for controlled repairs.
+
+1. **With CDC**, briefly allow writes to Neo4j to correct the source data or change the index definition. Restore read-only access immediately. **With `--no-cdc`**, make the same data correction in both Neo4j and Helix and restore Neo4j to read-only. Resuming skips rows already copied. If only Helix has incorrect data, repair it to match Neo4j.
+2. Run `helix-neo4j-migrate run --retry-indexes` (add `--no-cdc` for an offline migration). After catch-up and any pending builds or aborts, the migrator reads the current Neo4j definitions. It checks for existing builds from an interrupted plan without recreating removed definitions. If an active Helix index conflicts with the new definition, reconcile it before retrying. With `--follow`, replay continues while previous builds settle. Before cutover, confirm that `status` shows zero pending CDC events.
+3. Run `helix-neo4j-migrate verify --full`, then `helix-neo4j-migrate finalize`. If only the final uniqueness conversion blocked and Helix now matches the unchanged source, go straight to this step. `finalize` retries a blocked unique build once, then aborts it so that it stops rejecting writes. The next `finalize` builds it again.
+
+CDC carries no index changes. If you add or redefine a Neo4j index after mirroring, `finalize` exits `4` and names it. Follow steps 2 and 3. If `finalize` exits `3` during a uniqueness conversion, its build keeps running. Finish it with another `finalize` before removing that constraint from Neo4j, or drop the unique index in Helix yourself.
+
+If Helix predates `get_index_build`, the migrator warns when it cannot recover a lost operation ID. Opting out saves unresolved definitions for lookup on the next run. Upgrade Helix and resume with the same checkpoint to monitor those builds before cutover. On older servers the migrator still submits only current definitions after catch-up. When you re-enable mirroring, it leaves uniqueness to `finalize` to preserve any constraints already converted. `finalize` cannot check for indexes added or redefined after mirroring and warns instead.
 
 ## Configuration
 
-Every option can be passed as a flag or an environment variable.
+Use flags or the environment variables listed below. Pass `--retry-indexes` explicitly when recovering from an index build failure.
 
 ### Connection
 
@@ -16037,6 +16078,7 @@ Every option can be passed as a flag or an environment variable.
 | `--helix-database-id` | `HELIX_DATABASE_ID` | none | Helix Cloud database ID |
 | `--gzip` | `HELIX_GZIP` | off | Gzip request bodies (Helix Cloud) |
 | `--state-key` | `MIGRATION_STATE_KEY` | `neo4j` | Name of this migration's checkpoint in Helix |
+| `--index-wait-timeout-secs` | `INDEX_WAIT_TIMEOUT_SECS` | `21600` | Budget for index creation, retries, aborts and build waits per `run` or `finalize`. CDC replay alone does not consume it. |
 
 ### Run options
 
@@ -16046,7 +16088,8 @@ Every option can be passed as a flag or an environment variable.
 | `--fast-bulk` | `FAST_BULK` | off | Skip the WAL durability wait on snapshot writes (self-hosted only) |
 | `--no-cdc` | `NO_CDC` | off | Offline mode with no CDC. The source must not change during the run. |
 | `--allow-existing-data` | `ALLOW_EXISTING_DATA` | off | Start a new checkpoint in a Helix database that already holds migrated data, reconciling every range instead of writing blindly |
-| `--no-mirror-indexes` | `NO_MIRROR_INDEXES` | off | Don't create Helix counterparts of Neo4j indexes and constraints |
+| `--no-mirror-indexes` | `NO_MIRROR_INDEXES` | off | Skip pending or interrupted mirroring until the next plain `run` |
+| `--retry-indexes` | none | off | Retry using current Neo4j definitions. With `--follow`, keep replaying during the wait for prior builds. |
 | `--label-priority` | `LABEL_PRIORITY` | none | Comma-separated labels preferred as a node's single Helix label, in order |
 | `--unlabeled-label` | `UNLABELED_LABEL` | `Node` | Helix label for Neo4j nodes without labels |
 | `--vector-properties` | `VECTOR_PROPERTIES` | none | Comma-separated `Label.property` pairs always stored as `f32` vectors |

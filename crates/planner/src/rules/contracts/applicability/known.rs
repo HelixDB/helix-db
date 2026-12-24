@@ -97,9 +97,6 @@ pub(super) fn for_known_rule(id: KnownRuleId) -> RuleApplicability {
         KnownRuleId::SeedRootMutation => RuleApplicability::only(Kind::RootMutation),
         KnownRuleId::SeedRootIndexDdl => RuleApplicability::only(Kind::RootIndexDdl),
         KnownRuleId::SeedRootShortestPath => RuleApplicability::only(Kind::RootShortestPath),
-        KnownRuleId::RootControlFlowEmpty => {
-            RuleApplicability::root_control_flow_empty_input_candidate()
-        }
         KnownRuleId::RootStreamAccessRewrite => {
             RuleApplicability::any_of(ir::AtLeast::<_, 1>::from_one_and_rest(
                 Kind::RootPipeline,
@@ -112,8 +109,8 @@ pub(super) fn for_known_rule(id: KnownRuleId) -> RuleApplicability {
                 ],
             ))
         }
-        KnownRuleId::SeedRootBranch => RuleApplicability::root_branch_implementation_candidate(),
-        KnownRuleId::SeedRootRepeat => RuleApplicability::root_repeat_implementation_candidate(),
+        KnownRuleId::SeedRootBranch => RuleApplicability::only(Kind::RootBranch),
+        KnownRuleId::SeedRootRepeat => RuleApplicability::only(Kind::RootRepeat),
         KnownRuleId::SeedStreamReserved => RuleApplicability::only(Kind::StreamReserved),
         KnownRuleId::SeedStreamCardinality => RuleApplicability::only(Kind::StreamCardinality),
         KnownRuleId::SeedStreamProject => RuleApplicability::only(Kind::StreamProject),
@@ -151,7 +148,6 @@ mod tests {
                 KnownRuleId::AccessSourceIndexFilter,
                 KnownRuleId::AccessPipelineMembershipFilter,
                 KnownRuleId::AccessPipelineSimplification,
-                KnownRuleId::RootControlFlowEmpty,
             ]
         );
     }

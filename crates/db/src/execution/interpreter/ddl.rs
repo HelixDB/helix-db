@@ -27,6 +27,10 @@ impl<'db> ExecutionContext<'db> {
             crate::index_lifecycle::IndexOperationId::new(uuid).map_err(HelixDbError::from)
         };
         match plan {
+            ir::IndexDdlPlan::GetBuild { spec } => {
+                let status = self.db.get_index_build(self.tenant_scope, spec).await?;
+                Ok(ExecutionValue::IndexOperationStatus(status))
+            }
             ir::IndexDdlPlan::GetOperation { operation_id: id } => {
                 let status = self
                     .db

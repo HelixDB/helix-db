@@ -12,9 +12,11 @@ pub(crate) struct Adjacency {
 
 impl Adjacency {
     /// A budgeted read reserves a structural bound before decoding; an
-    /// unbudgeted native read decodes exactly as it always has.
+    /// unbudgeted native read, or one under a
+    /// [reads-only](Budget::reads_only) budget, decodes exactly as it always
+    /// has.
     pub(crate) fn decode(bytes: &[u8], budget: Option<&Budget>) -> Result<Self> {
-        let Some(budget) = budget else {
+        let Some(budget) = budget.filter(|budget| budget.is_metered()) else {
             return Ok(Self {
                 edges: adjacency::decode_edges(bytes)?,
                 _memory: None,
