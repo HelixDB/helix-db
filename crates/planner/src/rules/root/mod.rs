@@ -14,9 +14,7 @@ pub use self::{
         RootIndexDdlImplementationRule, RootMutationImplementationRule,
         RootShortestPathImplementationRule,
     },
-    control_flow::{
-        RootBranchImplementationRule, RootControlFlowEmptyRule, RootRepeatImplementationRule,
-    },
+    control_flow::{RootBranchImplementationRule, RootRepeatImplementationRule},
     pipeline::RootPipelineImplementationRule,
     stream_access::RootStreamAccessRewriteRule,
 };

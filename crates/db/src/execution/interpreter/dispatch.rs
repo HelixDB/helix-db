@@ -41,8 +41,7 @@ impl<'db> ExecutionContext<'db> {
                 Some(super::scheduler::fusion::Role::Search(search)) => {
                     self.release_dependency_references(&step.dependencies);
                     let started = std::time::Instant::now();
-                    let control = self.execution_control.clone();
-                    let value = control.run(self.id_set_vector_search(search)).await?;
+                    let value = self.fused_search(search).await?;
                     self.enforce_row_mode_cap(row_mode::op_name(&step.op), &value)?;
                     trace_step(&step.op, &value, started);
                     self.check_execution_deadline()?;
@@ -61,6 +60,22 @@ impl<'db> ExecutionContext<'db> {
             trace_step(&step.op, &value, started);
             self.check_execution_deadline()?;
             Ok(value)
+        })
+    }
+
+    /// Run a vector search fused with its candidates' source. Never inlined
+    /// into [`Self::execute_step`], which nested plans recurse through, for
+    /// the reason [`Self::operation`] is not.
+    #[inline(never)]
+    fn fused_search<'a>(
+        &'a mut self,
+        search: super::access::IdSetVectorSearch<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<ExecutionValue>> {
+        let execution_control = self.execution_control.clone();
+        Box::pin(async move {
+            execution_control
+                .run(self.id_set_vector_search(search))
+                .await
         })
     }
 
@@ -541,17 +556,15 @@ mod tests {
     async fn get_operation_does_not_commit_an_open_graph_write() {
         let db = test_support::open_db("dispatch-get-op-does-not-commit").await;
         let mut context = ExecutionContext::new(&db, context::ParamBindings::default());
+        let spec = ir::IndexDdlCreateSpec::NodeEquality {
+            key: helix_planner::catalog::ScopedPropertyKey::try_new("User", "email").unwrap(),
+            uniqueness: helix_planner::catalog::IndexUniqueness::NonUnique,
+        };
         let create = context
             .execute_op(
                 &exec::ExecOp::IndexDdl {
                     plan: ir::IndexDdlPlan::Create {
-                        spec: ir::IndexDdlCreateSpec::NodeEquality {
-                            key: helix_planner::catalog::ScopedPropertyKey::try_new(
-                                "User", "email",
-                            )
-                            .unwrap(),
-                            uniqueness: helix_planner::catalog::IndexUniqueness::NonUnique,
-                        },
+                        spec: spec.clone(),
                         mode: ir::IndexCreateMode::ErrorIfExists,
                     },
                 },
@@ -606,6 +619,32 @@ mod tests {
             db.inner_db().get(&node_key).await.unwrap().is_none(),
             "uncommitted graph write must not be visible on a snapshot"
         );
+
+        // A receipt can be recovered only in the scope that created it.
+        use crate::encoding::keys::scope::{DataScope, TenantId};
+        let other = DataScope::Tenant(TenantId::from_u128(1));
+        assert!(matches!(
+            db.get_index_build(other, &spec).await,
+            Err(HelixDbError::IndexNotFound(_))
+        ));
+        let recovered = context
+            .execute_op(
+                &exec::ExecOp::IndexDdl {
+                    plan: ir::IndexDdlPlan::GetBuild { spec },
+                },
+                ExecutionValue::Stream(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let ExecutionValue::IndexOperationStatus(build) = recovered else {
+            panic!("expected the accepted build");
+        };
+        assert_eq!(
+            build.common().operation_id.as_uuid().to_string(),
+            operation_id.as_str()
+        );
+        assert!(context.has_request_write_scope());
+        assert!(db.inner_db().get(&node_key).await.unwrap().is_none());
 
         let status = context
             .execute_op(
