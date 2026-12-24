@@ -390,7 +390,6 @@ type NativeModule = {
 };
 
 const DEFAULT_NATIVE_PACKAGE = "@helix-db/helix-db-embedded";
-const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<NativeModule>;
 
 /**
  * Async HTTP client for running queries against a Helix instance.
@@ -811,7 +810,7 @@ async function loadNativeHelixDB(): Promise<{
   const packageName = process.env.HELIXDB_EMBEDDED_NODE_PACKAGE ?? process.env.HELIXDB_UNIFFI_NODE_PACKAGE ?? DEFAULT_NATIVE_PACKAGE;
   let module: NativeModule;
   try {
-    module = await dynamicImport(packageName);
+    module = await import(/* webpackIgnore: true */ /* @vite-ignore */ packageName);
   } catch (error) {
     throw HelixError.embeddedUnavailable(error instanceof Error ? error.message : String(error));
   }

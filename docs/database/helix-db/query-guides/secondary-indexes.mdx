@@ -154,6 +154,12 @@ helix.ReadQuery("index_operation").
 
 </CodeGroup>
 
+If you lost the create receipt, read `get_index_build(spec)` (`getIndexBuild` in
+TypeScript or `GetIndexBuild` in Go) with the exact index definition. It returns
+the retained build status and operation ID in the current scope without creating
+an index. A missing, dropped or differently configured index returns
+`index_not_found`. An expired operation returns `index_operation_not_found`.
+
 `status` is `queued`, `running`, `blocked`, `succeeded`, or `aborted`. A `blocked`
 operation carries a `blocker_code` and does not resume on its own. Fix the cause, then
 run `retry_index_operation` (`retryIndexOperation`) as a write with the same
