@@ -21,9 +21,8 @@ use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::hnsw::model::Candidate;
 use crate::search::vector::hnsw::mutation::{
-    FreshVectorBuildProof, MutationOpCache, MutationScratch,
+    InsertQuery, MutationContext, MutationOpCache, MutationScratch,
 };
-use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
 use crate::search::vector::storage::VectorRows;
 use crate::search::vector::test_support;
 use crate::search::vector::VectorDimension;
@@ -212,28 +211,9 @@ async fn store_serially<D: Distance>(
 ) {
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    index.stage_create(&measured, config.clone()).await.unwrap();
-    let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
-    for (entity_id, vector, layer) in source {
-        let mut staging = session.begin_entity(None);
-        staging
-            .insert_known_fresh_at_layer(
-                index,
-                &measured,
-                *entity_id,
-                vector,
-                *layer,
-                FreshVectorBuildProof::for_test(),
-            )
-            .await
-            .unwrap();
-        staging
-            .flush(&measured)
-            .unwrap()
-            .enforce_limits(&measured)
-            .unwrap()
-            .admit();
-    }
+    test_support::build_serially(index, &measured, config.clone(), source)
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
 }
 
@@ -588,12 +568,15 @@ async fn cosine_search_reaches_every_group_of_an_uneven_mixture() {
 }
 
 proptest! {
-    /// The ordinal selection keeps exactly the nodes the serial selection keeps.
+    /// The ordinal selection keeps exactly the nodes the serial selection
+    /// keeps, among them `copies` copies of the reference.
     #[test]
     fn diverse_selection_matches_the_serial_selection(
-        points in prop::collection::vec((-8_i8..8, -8_i8..8), 1..40),
+        mut points in prop::collection::vec((-8_i8..8, -8_i8..8), 1..40),
+        copies in 0_usize..12,
         degree in 1_usize..12,
     ) {
+        points.extend(vec![points[0]; copies]);
         let items = points
             .iter()
             .map(|(x, y)| {
@@ -628,6 +611,7 @@ proptest! {
 
         let mut selected = vec![u32::MAX];
         select_diverse(
+            0,
             &scored,
             degree,
             |left, right| {
@@ -654,8 +638,8 @@ enum Ties {
     None,
     /// Every vector twice: the two copies tie at every distance, so only
     /// source order ranks them, in the searches and in the selection. (Many
-    /// copies of one point would not compare: the serial build leaves the
-    /// later ones without a link, which the bulk build mends.)
+    /// copies of one point would not compare: full rows would drop links that
+    /// the serial build keeps.)
     Pairs,
     /// A square lattice searched with a narrow beam: most distances repeat,
     /// so the beam is full of ties at the distance where it stops. No two
@@ -722,7 +706,8 @@ async fn assert_one_thread_build_stores_the_serial_build_rows<D: Distance>() {
 
 /// Built on one thread, the bulk path applies the serial insert's rules in the
 /// serial order under every full-precision metric, each with its own vector
-/// header and score.
+/// header and score. No full row of these sources drops a node's last link,
+/// which only the serial build keeps in place.
 #[tokio::test]
 async fn one_thread_build_stores_the_serial_build_rows() {
     assert_one_thread_build_stores_the_serial_build_rows::<Euclidean>().await;

@@ -20,6 +20,11 @@
 //!   Inserts run concurrently, so the edges differ from the ones a serial
 //!   build would choose; every stored row keeps the serial path's key and
 //!   value encoding.
+//! - One serial rule is left out: a full row here drops whatever its
+//!   selection drops, a node's last layer-0 link among them. Refusing the new
+//!   link instead takes the dropped node's row, and a thread holds one row
+//!   lock at a time. Nodes left without a link are linked again once every
+//!   node is inserted.
 //! - A constructed graph is symmetric (a link exists only with its reverse),
 //!   which the stored reverse locators require, and has no node without a
 //!   layer-0 link unless it holds a single node. Its entry point is the first
@@ -765,6 +770,7 @@ impl<D: Distance> BulkGraph<D> {
             );
             scratch.ranked.truncate(degree * 2);
             select_diverse(
+                node,
                 &scratch.ranked,
                 degree,
                 |left, right| self.pair(left, right),
@@ -823,6 +829,7 @@ impl<D: Distance> BulkGraph<D> {
             }
             ranked.sort_unstable();
             select_diverse(
+                to,
                 ranked,
                 degree,
                 |left, right| self.pair(left, right),
@@ -895,6 +902,7 @@ impl<D: Distance> BulkGraph<D> {
         )?;
         nearest.truncate(degree);
         select_diverse(
+            source,
             &ranked(
                 &mut old
                     .iter()
@@ -1057,6 +1065,7 @@ impl<D: Distance> BulkGraph<D> {
         scratch.seeds = seeds;
         let candidates = std::mem::take(&mut scratch.ranked);
         select_diverse(
+            node,
             &candidates[..candidates.len().min(degree * 2)],
             degree,
             |left, right| self.pair(left, right),
@@ -1262,20 +1271,26 @@ impl<D: Distance> BulkGraph<D> {
 ///
 /// Mirrors [`crate::search::vector::hnsw::neighbor_set::select_diverse`] with every candidate
 /// resolvable: a candidate, taken closest first, is kept unless a kept one is
-/// closer to it than it is to the reference node, and the closest rejected
-/// candidates fill the remaining slots. `pair` scores two candidates.
+/// closer to it than it is to `reference`, or copies of `reference` already
+/// hold half of the row and it is one more, and the closest rejected
+/// candidates fill the remaining slots. `pair` scores two nodes.
 fn select_diverse(
+    reference: u32,
     candidates: &[Scored],
     degree: usize,
     pair: impl Fn(u32, u32) -> Result<DistanceScore, HelixDbError>,
     selected: &mut Vec<u32>,
 ) -> Result<(), HelixDbError> {
     selected.clear();
+    let copy_distance = pair(reference, reference)?;
     // Imperative: each decision reads the selection the previous ones built
     // and stops at the first closer neighbor or failed score.
     for &(distance, candidate) in candidates {
         if selected.len() >= degree {
             break;
+        }
+        if selected.len() >= degree / 2 && distance <= copy_distance {
+            continue;
         }
         let mut diverse = true;
         for &kept in selected.iter() {
