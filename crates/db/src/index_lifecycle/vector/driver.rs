@@ -63,7 +63,7 @@ use crate::search::vector::{
 
 #[cfg(test)]
 use super::vector_document;
-use super::{stored_vector_document, VectorIndexedDocument};
+use super::VectorIndexedDocument;
 use crate::index_lifecycle::outbox::{
     CleanupEnd, CommittedOperationStep, CommittedStepState, IndexOperationDriver,
     IndexOperationStepExecution, IndexOperationStepPermit, IndexOperationStepResult,
@@ -88,6 +88,7 @@ use crate::index_lifecycle::{
 use crate::transaction::Mutation;
 
 mod bulk;
+mod source_row;
 #[cfg(test)]
 pub(crate) use bulk::StatusGate;
 pub(crate) use bulk::{BulkBuildCommit, VectorBuildReports};
@@ -2128,7 +2129,7 @@ async fn current_or_next_mapping(
             let key = Bytes::copy_from_slice(cursor.as_bytes());
             let decoded = decode_mapping(scope, &key, &value, operation)?;
             return Ok(Some(MappingCleanupRow {
-                input_bytes: key.len().saturating_add(value.len()) as u64,
+                input_bytes: source_row::input_bytes(&key, &value),
                 key,
                 cursor: cursor.clone(),
                 value: decoded,
@@ -2144,7 +2145,7 @@ async fn current_or_next_mapping(
     };
     let value = decode_mapping(scope, &row.key, &row.value, operation)?;
     Ok(Some(MappingCleanupRow {
-        input_bytes: row.key.len().saturating_add(row.value.len()) as u64,
+        input_bytes: source_row::input_bytes(&row.key, &row.value),
         cursor: IndexCursor::try_new(row.key.clone()).map_err(operation_error)?,
         key: row.key,
         value,
@@ -2536,7 +2537,7 @@ async fn delete_delta_and_applied_rows(
             let Some(row) = rows.next().await? else {
                 break;
             };
-            let input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
+            let input_bytes = source_row::input_bytes(&row.key, &row.value);
             let output_bytes = row.key.len() as u64;
             if !accounting.can_admit_input(input_bytes)
                 || !accounting.can_admit_output(VectorWriteMeasurement::zero(), 1, output_bytes)
@@ -2788,12 +2789,13 @@ async fn step_build<D: Distance>(
     build_cache: &VectorBuildCache,
     bulk: &bulk::BulkBuilds,
 ) -> Result<VectorStepResult> {
-    let scan_step = |stored| bulk::ScanStep {
+    let scan_step = |stored, layout| bulk::ScanStep {
         db,
         transaction,
         scope,
         operation,
         record,
+        layout,
         definition,
         stored,
         limits,
@@ -2827,16 +2829,20 @@ async fn step_build<D: Distance>(
             .await
         }
         VectorBuildStage::Scan(progress) => {
+            let IndexStateVectorPhysical { layout } =
+                IndexStateVectorPhysical::from_record(record)?;
             step_scan::<D>(
-                &scan_step(&bulk::StoredScan::Serial(progress.clone())),
+                &scan_step(&bulk::StoredScan::Serial(progress.clone()), layout),
                 build_cache,
                 bulk,
             )
             .await
         }
         VectorBuildStage::BulkBuild(progress) => {
+            let IndexStateVectorPhysical { layout } =
+                IndexStateVectorPhysical::from_record(record)?;
             step_scan::<D>(
-                &scan_step(&bulk::StoredScan::Bulk(progress.clone())),
+                &scan_step(&bulk::StoredScan::Bulk(progress.clone()), layout),
                 build_cache,
                 bulk,
             )
@@ -3495,10 +3501,7 @@ async fn scan_source<D: Distance>(
     .await?
     else {
         return Ok(VectorStepResult::ordinary(progressed_build(
-            VectorBuildStage::ValidateDescriptor(PrefixScanProgress {
-                cursor: None,
-                counters: progress.counters,
-            }),
+            source_row::scan_finished(progress.counters),
         )));
     };
     let target = VectorPlanTarget::build(scope, operation, record)?;
@@ -3529,34 +3532,28 @@ async fn scan_source<D: Distance>(
             }
         };
         let entity_id = row.entity_id;
-        let input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
-        if !accounting.can_admit_input(input_bytes) {
-            if accounting.is_empty() {
-                transaction.get(&row.key).await?;
-                return Ok(VectorStepResult::ordinary(
-                    IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
-                        entity_kind: definition.element_kind(),
-                        entity_id,
-                        observed: input_bytes,
-                        limit: limits.max_input_bytes().get(),
-                    }),
-                ));
-            }
-            exhausted = false;
-            break;
-        }
-        let complete_cursor = IndexCursor::try_new(row.key.clone()).map_err(operation_error)?;
-        let Ok(document) = stored_vector_document(definition, &row.value, &mut scratch) else {
-            if !accounting.is_empty() {
+        let input_bytes = source_row::input_bytes(&row.key, &row.value);
+        let document = match source_row::document(
+            definition,
+            accounting.input_room(),
+            entity_id,
+            input_bytes,
+            &row.value,
+            &mut scratch,
+        ) {
+            Ok(document) => document,
+            Err(_) if !accounting.is_empty() => {
                 exhausted = false;
                 break;
             }
-            transaction.get(&row.key).await?;
-            return Ok(VectorStepResult::ordinary(invalid_source(
-                definition.element_kind(),
-                entity_id,
-            )));
+            Err(blocker) => {
+                transaction.get(&row.key).await?;
+                return Ok(VectorStepResult::ordinary(
+                    IndexOperationStepResult::Blocked(blocker),
+                ));
+            }
         };
+        let complete_cursor = IndexCursor::try_new(row.key.clone()).map_err(operation_error)?;
         if load_applied(
             transaction,
             scope,
@@ -3593,9 +3590,8 @@ async fn scan_source<D: Distance>(
             next_partition,
         } = outcome
         else {
-            // A full batch, or a blocker behind admitted entities, ends the step.
-            let (EntityPlanOutcome::Blocked(blocker), true) = (outcome, accounting.is_empty())
-            else {
+            // A full batch ends the step; only a step that staged nothing blocks.
+            let EntityPlanOutcome::Blocked(blocker) = outcome else {
                 exhausted = false;
                 break;
             };
@@ -3627,10 +3623,7 @@ async fn scan_source<D: Distance>(
     let vector_planning = accounting.planning_usage(build_session.stats());
     let (counters, single_vector_output_bytes) = accounting.finish_with_max()?;
     let next = if exhausted {
-        VectorBuildStage::ValidateDescriptor(PrefixScanProgress {
-            cursor: None,
-            counters,
-        })
+        source_row::scan_finished(counters)
     } else {
         VectorBuildStage::Scan(SourceScanProgress {
             inclusive_upper_bound: progress.inclusive_upper_bound.clone(),
@@ -3993,33 +3986,24 @@ pub(super) async fn plan_and_apply<D: Distance>(
         new_mapping,
         &reclaimed,
     )?;
-    if entity_vector.encoded_bytes() > accounting.limits.max_single_vector_output_bytes().get() {
-        settled.discard();
-        return Ok(EntityPlanOutcome::Blocked(
-            IndexOperationBlocker::OversizedEntity {
-                entity_kind: definition.element_kind(),
-                entity_id,
-                observed: entity_vector.encoded_bytes(),
-                limit: accounting.limits.max_single_vector_output_bytes().get(),
-            },
-        ));
-    }
-    if !accounting.can_admit_output(cumulative_vector, lifecycle_operations, lifecycle_bytes) {
-        settled.discard();
-        if accounting.is_empty() {
-            return Ok(EntityPlanOutcome::Blocked(
-                IndexOperationBlocker::OversizedEntity {
-                    entity_kind: definition.element_kind(),
-                    entity_id,
-                    observed: cumulative_vector
-                        .encoded_bytes()
-                        .saturating_add(accounting.lifecycle_bytes)
-                        .saturating_add(lifecycle_bytes),
-                    limit: accounting.limits.max_output_bytes().get(),
-                },
-            ));
+    match source_row::admission(
+        accounting,
+        definition.element_kind(),
+        entity_id,
+        entity_vector.encoded_bytes(),
+        cumulative_vector,
+        lifecycle_operations,
+        lifecycle_bytes,
+    ) {
+        source_row::Admission::Admit => {}
+        source_row::Admission::BatchFull => {
+            settled.discard();
+            return Ok(EntityPlanOutcome::BatchFull);
         }
-        return Ok(EntityPlanOutcome::BatchFull);
+        source_row::Admission::Blocked(blocker) => {
+            settled.discard();
+            return Ok(EntityPlanOutcome::Blocked(blocker));
+        }
     }
     if let Some((partition, physical_index_id)) = new_mapping {
         let partition = VectorTenantPartition::try_from_partition(partition.clone())
@@ -4431,7 +4415,7 @@ async fn validate_descriptor<D: Distance>(
             let Some(row) = rows.next().await? else {
                 break;
             };
-            let input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
+            let input_bytes = source_row::input_bytes(&row.key, &row.value);
             let (entity, applied) = decode_applied(scope, &row.key, &row.value)?;
             let AppliedFamilyState::Vector(Some(partition)) = applied.state else {
                 return Err(corruption(
@@ -4624,7 +4608,7 @@ async fn validate_mappings_or_finish<D: Distance>(
         let Some(row) = rows.next().await? else {
             break;
         };
-        let input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
+        let input_bytes = source_row::input_bytes(&row.key, &row.value);
         if !accounting.can_admit_input(input_bytes) {
             if accounting.is_empty() {
                 return Ok(IndexOperationStepResult::Blocked(
@@ -5023,16 +5007,6 @@ fn progressed_build(stage: VectorBuildStage) -> IndexOperationStepResult {
     ))
 }
 
-fn invalid_source(
-    entity_kind: IndexElementKind,
-    entity_id: IndexEntityId,
-) -> IndexOperationStepResult {
-    IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidSourceData {
-        entity_kind,
-        entity_id,
-    })
-}
-
 /// Admission of one planned entity.
 pub(super) enum EntityPlanOutcome {
     /// The plan was applied to the target transaction.
@@ -5045,7 +5019,8 @@ pub(super) enum EntityPlanOutcome {
     },
     /// The entity does not fit beside the admitted ones; nothing was applied.
     BatchFull,
-    /// The entity cannot fit any batch; nothing was applied.
+    /// The entity cannot fit any batch, and the batch has staged nothing;
+    /// nothing was applied.
     Blocked(IndexOperationBlocker),
 }
 
@@ -5095,12 +5070,28 @@ impl VectorBatchAccounting {
         self.entities == 0
     }
 
+    /// Whether the batch has staged nothing: no entity, and no vector write
+    /// beside them. A step blocks only while this holds, because a blocked
+    /// step commits what it staged with unchanged progress.
+    fn nothing_staged(&self) -> bool {
+        self.is_empty() && self.vector_writes.operations() == 0
+    }
+
     fn can_read_another(&self) -> bool {
         self.entities < self.limits.max_entities().get()
     }
 
     fn can_admit_input(&self, bytes: u64) -> bool {
         self.input_bytes.saturating_add(bytes) <= self.limits.max_input_bytes().get()
+    }
+
+    /// Input bytes the batch may still read: [`Self::can_admit_input`]
+    /// admits a row of at most these.
+    fn input_room(&self) -> u64 {
+        self.limits
+            .max_input_bytes()
+            .get()
+            .saturating_sub(self.input_bytes)
     }
 
     fn can_admit_output(

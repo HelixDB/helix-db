@@ -3427,6 +3427,276 @@ async fn a_row_invalid_after_the_read_pass_blocks_at_its_entity() {
     db.close().await.expect("vector test database closes");
 }
 
+/// The blocker `operation_id` is blocked with.
+async fn stored_blocker(db: &Db, operation_id: IndexOperationId) -> IndexOperationBlocker {
+    let operation = read_operation(db, SCOPE, operation_id).await;
+    let IndexOperationExecutionState::Blocked(blocker) = operation.execution_state() else {
+        panic!("the build is blocked: {:?}", operation.execution_state());
+    };
+    blocker.clone()
+}
+
+/// Builds the standard source with entity 100's row replaced by `row`, with
+/// `driver` and `limits`, and returns the blocker the build blocks with. The
+/// row is written before the build starts, or, with `after_read`, once the
+/// build has counted its attempt and written its first step, so that only
+/// the write pass of a bulk build meets it.
+async fn blocker_of_row(
+    name: &str,
+    driver: &VectorIndexDriver,
+    row: Bytes,
+    limits: SearchIndexBatchLimits,
+    after_read: bool,
+) -> (IndexOperationBlocker, Option<VectorBuildPath>) {
+    let db = test_db(name).await;
+    let definition = definition(None);
+    seed_standard(&db).await;
+    let mut claim_sequence = 1;
+    if !after_read {
+        db.put(source_key(SCOPE, 100), row.clone())
+            .await
+            .expect("the blocking row is written");
+    }
+    let (build_id, _, _) = create_build(&db, SCOPE, &definition, SOURCE - 1).await;
+    if after_read {
+        drive_steps(
+            &db,
+            driver,
+            build_id,
+            &mut claim_sequence,
+            limits,
+            COUNT + 1,
+        )
+        .await;
+        db.put(source_key(SCOPE, 100), row)
+            .await
+            .expect("the blocking row is written");
+    }
+    assert_eq!(
+        drive(&db, driver, build_id, &mut claim_sequence, limits)
+            .await
+            .0,
+        CommittedOperationStep::Blocked,
+        "{name}"
+    );
+    let blocked = (
+        stored_blocker(&db, build_id).await,
+        driver.build_reports().path(build_id),
+    );
+    db.close().await.expect("vector test database closes");
+    blocked
+}
+
+/// A source row the serial scan blocks on blocks a bulk build with the very
+/// blocker the serial scan stores, field for field, whichever pass meets it:
+/// a row that does not decode, and a row larger than a step may read, met by
+/// the read pass or, written after it, by the write pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_build_blocks_on_a_source_row_with_the_serial_scans_blocker() {
+    let defaults = SearchIndexBackfillLimits::default().batch();
+    let small_input = SearchIndexBatchLimits::try_new(
+        defaults.max_entities(),
+        NonZeroU64::new(512).expect("input limit is positive"),
+        defaults.max_output_operations(),
+        defaults.max_output_bytes(),
+        defaults.max_single_vector_output_bytes(),
+    )
+    .expect("small input limits validate");
+    let mut padded = properties(vector_of(100), None);
+    padded.push(Property::new(
+        "padding",
+        PropertyValue::String("x".repeat(2_048)),
+    ));
+    let oversized = encode_properties(&padded);
+    let oversized_bytes = (source_key(SCOPE, 100).len() + oversized.len()) as u64;
+    let invalid = Bytes::from_static(b"malformed");
+    for (name, row, limits, expected) in [
+        (
+            "invalid",
+            invalid,
+            entity_limits(16),
+            IndexOperationBlocker::InvalidSourceData {
+                entity_kind: IndexElementKind::Node,
+                entity_id: IndexEntityId::new(100),
+            },
+        ),
+        (
+            "oversized",
+            oversized,
+            small_input,
+            IndexOperationBlocker::OversizedEntity {
+                entity_kind: IndexElementKind::Node,
+                entity_id: IndexEntityId::new(100),
+                observed: oversized_bytes,
+                limit: 512,
+            },
+        ),
+    ] {
+        let serial = blocker_of_row(
+            &format!("vector-serial-row-blocker-{name}"),
+            &driver(),
+            row.clone(),
+            limits,
+            false,
+        )
+        .await;
+        assert_eq!(
+            serial,
+            (
+                expected.clone(),
+                Some(VectorBuildPath::Serial(
+                    VectorSerialBuildReason::BulkBuildsDisabled
+                ))
+            ),
+            "{name}"
+        );
+        for (pass, after_read, path) in [
+            ("read", false, None),
+            ("write", true, Some(VectorBuildPath::Bulk)),
+        ] {
+            let bulk = blocker_of_row(
+                &format!("vector-bulk-row-blocker-{name}-{pass}"),
+                &bulk_driver(2, BUDGET, 16),
+                row.clone(),
+                limits,
+                after_read,
+            )
+            .await;
+            assert_eq!(bulk, (expected.clone(), path), "{name} at the {pass} pass");
+        }
+    }
+}
+
+/// The first entity of a step whose plan no step can admit blocks the build
+/// with its own bytes: the plan's, over the single-vector limit, or the
+/// step's output with it, the plan and the entity's applied-state row, over
+/// the output limit. The bulk write pass, on one construction thread, and the
+/// serial scan each report the bytes pinned here; each plans other rows for
+/// the first entity, so each gets output limits its own plan fits alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_entity_no_step_admits_blocks_with_the_pinned_bytes() {
+    let defaults = SearchIndexBackfillLimits::default().batch();
+    let output = |output_bytes, single_vector_bytes| {
+        SearchIndexBatchLimits::try_new(
+            defaults.max_entities(),
+            defaults.max_input_bytes(),
+            defaults.max_output_operations(),
+            NonZeroU64::new(output_bytes).expect("output limit is positive"),
+            NonZeroU64::new(single_vector_bytes).expect("vector output limit is positive"),
+        )
+        .expect("output limits validate")
+    };
+    let oversized = |observed, limit| IndexOperationBlocker::OversizedEntity {
+        entity_kind: IndexElementKind::Node,
+        entity_id: IndexEntityId::new(0),
+        observed,
+        limit,
+    };
+    let bulk = || bulk_driver(1, BUDGET, 16);
+    for (name, driver, limits, expected) in [
+        (
+            "single-vector-bulk",
+            bulk(),
+            output(defaults.max_output_bytes().get(), 64),
+            oversized(1_310, 64),
+        ),
+        (
+            "single-vector-serial",
+            driver(),
+            output(defaults.max_output_bytes().get(), 64),
+            oversized(281, 64),
+        ),
+        (
+            "output-bulk",
+            bulk(),
+            output(1_320, 1_320),
+            oversized(1_367, 1_320),
+        ),
+        (
+            "output-serial",
+            driver(),
+            output(300, 300),
+            oversized(338, 300),
+        ),
+    ] {
+        let db = test_db(&format!("vector-first-entity-blocker-{name}")).await;
+        let definition = definition(None);
+        seed_standard(&db).await;
+        let (build_id, index_id, generation) =
+            create_build(&db, SCOPE, &definition, SOURCE - 1).await;
+        assert_eq!(
+            drive(&db, &driver, build_id, &mut 1, limits).await.0,
+            CommittedOperationStep::Blocked,
+            "{name}"
+        );
+        assert_eq!(stored_blocker(&db, build_id).await, expected, "{name}");
+        assert_eq!(applied_rows(&db, index_id, generation).await, 0, "{name}");
+        db.close().await.expect("vector test database closes");
+    }
+}
+
+/// Construction on more than one thread links a different graph from run to
+/// run, so no digest pins it: whatever the thread count and the step size,
+/// every build is a valid graph of its source, with the serial scan's
+/// counters.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_graphs_linked_on_several_threads_are_valid() {
+    let definition = definition(None);
+    for threads in [2, 4, 8] {
+        for max_entities in [16, SOURCE as usize] {
+            let name = format!("vector-bulk-valid-{threads}-threads-{max_entities}-entities");
+            let db = test_db(&name).await;
+            let expected = seed_standard(&db).await;
+            let source_bytes = source_bytes(&db).await;
+            let (build_id, index_id, generation) =
+                create_build(&db, SCOPE, &definition, SOURCE - 1).await;
+            let driver = bulk_driver(threads, BUDGET, 16);
+            let mut claim_sequence = 1;
+            let limits = entity_limits(max_entities);
+            while stored_scan(&db, build_id).await.is_some() {
+                drive_steps(&db, &driver, build_id, &mut claim_sequence, limits, 1).await;
+            }
+            assert_eq!(
+                driver.build_reports().path(build_id),
+                Some(VectorBuildPath::Bulk),
+                "{name}"
+            );
+            let IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
+                VectorBuildStage::ValidateDescriptor(scanned),
+            )) = read_operation(&db, SCOPE, build_id)
+                .await
+                .progress()
+                .clone()
+            else {
+                panic!("{name}: the stored graph is validated next");
+            };
+            assert_eq!(
+                (
+                    scanned.cursor,
+                    scanned.counters.entities,
+                    scanned.counters.input_bytes
+                ),
+                (None, SOURCE, source_bytes),
+                "{name}"
+            );
+            assert_eq!(
+                applied_rows(&db, index_id, generation).await,
+                SOURCE as usize
+            );
+            assert_eq!(
+                drive(&db, &driver, build_id, &mut claim_sequence, limits)
+                    .await
+                    .0,
+                CommittedOperationStep::Completed,
+                "{name}"
+            );
+            assert_index_holds(&db, &active_index(&db, &definition).await, &expected, &[]).await;
+            assert!(nothing_held(&driver), "{name}");
+            db.close().await.expect("vector test database closes");
+        }
+    }
+}
+
 /// A build of the standard source stores the same physical rows through the
 /// bulk path on one construction thread and through the serial scan. The row
 /// count and the SHA-256 over every key and value, each behind its big-endian
