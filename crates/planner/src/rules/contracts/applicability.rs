@@ -15,7 +15,6 @@ pub(crate) use candidates::{
     access_path_has_contradiction_candidate, access_path_has_equality_range_intersection_candidate,
     access_path_has_equality_range_union_candidate, access_path_has_range_intersection_candidate,
     access_path_has_set_canonicalization_candidate, access_path_has_set_subsumption_candidate,
-    root_branch_has_empty_input, root_repeat_has_empty_input,
 };
 pub use kind_sets::{
     RuleAccessSourceKinds, RuleLogicalKinds, RulePureOpKinds, RuleStreamPipelineOpKinds,
@@ -84,15 +83,6 @@ pub enum RuleApplicability {
     /// The rule can only match `LogicalExpr::AccessPath` values whose
     /// residual-free source has a static contradiction.
     AccessContradictionCandidate,
-    /// The rule can only match root branch/repeat values whose input is a
-    /// direct empty access path.
-    RootControlFlowEmptyInputCandidate,
-    /// The rule can only implement root branch values whose input is not a
-    /// direct empty access path.
-    RootBranchImplementationCandidate,
-    /// The rule can only implement root repeat values whose input is not a
-    /// direct empty access path.
-    RootRepeatImplementationCandidate,
     /// The rule can only match `LogicalExpr::AccessPath` values whose
     /// top-level residual-free source is in the listed family set.
     AccessSourceKinds(RuleAccessSourceKinds),
@@ -234,21 +224,6 @@ impl RuleApplicability {
         Self::AccessContradictionCandidate
     }
 
-    /// Match root branch/repeat expressions that collapse to empty access.
-    pub const fn root_control_flow_empty_input_candidate() -> Self {
-        Self::RootControlFlowEmptyInputCandidate
-    }
-
-    /// Match implementable non-empty root branches.
-    pub const fn root_branch_implementation_candidate() -> Self {
-        Self::RootBranchImplementationCandidate
-    }
-
-    /// Match implementable non-empty root repeats.
-    pub const fn root_repeat_implementation_candidate() -> Self {
-        Self::RootRepeatImplementationCandidate
-    }
-
     /// Match stream expressions that may hold an eligible node-stream filter.
     pub const fn stream_membership_candidate() -> Self {
         Self::StreamMembershipCandidate
@@ -270,8 +245,6 @@ impl RuleApplicability {
     /// has stopped optional exploration, or the memo group would reach selection
     /// with no physical alternative. The required pairs are:
     ///
-    /// - root branch/repeat over a direct empty input, implemented only via
-    ///   `RootControlFlowEmptyRule`;
     /// - foldable access windows such as `limit(0)`, folded only by
     ///   `AccessWindowRule`;
     /// - provably redundant access distinct (point IDs, cardinality at most
@@ -289,8 +262,7 @@ impl RuleApplicability {
     /// explicit decision about whether its implementation rule defers.
     pub const fn is_required_rewrite(&self) -> bool {
         match self {
-            Self::RootControlFlowEmptyInputCandidate
-            | Self::AccessWindowRewriteCandidate
+            Self::AccessWindowRewriteCandidate
             | Self::AccessDistinctNoopCandidate
             | Self::AccessPipelineLocalSimplification
             | Self::AccessFilterSimplificationCandidate
@@ -311,8 +283,6 @@ impl RuleApplicability {
             | Self::AccessEqualityRangeIntersectionCandidate
             | Self::AccessEqualityRangeUnionCandidate
             | Self::AccessContradictionCandidate
-            | Self::RootBranchImplementationCandidate
-            | Self::RootRepeatImplementationCandidate
             | Self::AccessSourceKinds(_) => false,
         }
     }

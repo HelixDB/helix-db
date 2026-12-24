@@ -68,6 +68,43 @@ impl OperationQueuePageSize {
     }
 }
 
+/// What a lifecycle request leaves to commit.
+///
+/// Dropping it writes nothing, so a request cancelled before
+/// [`Self::commit`] leaves storage as it was. Once the commit starts, storage
+/// may apply it even if its caller stops waiting.
+pub(crate) enum LifecycleChange<T> {
+    /// Storage already holds the requested state.
+    Settled(T),
+    /// The change is staged; `outcome` holds once `transaction` commits.
+    Staged {
+        /// Owns every row of the change.
+        transaction: DbTransaction,
+        /// What the request reports after the commit.
+        outcome: T,
+    },
+}
+
+impl<T> LifecycleChange<T> {
+    /// Commits a staged change, returning once it is as durable as
+    /// `durability` asks.
+    pub(crate) async fn commit(self, durability: CommitDurability) -> Result<T> {
+        match self {
+            Self::Settled(outcome) => Ok(outcome),
+            Self::Staged {
+                transaction,
+                outcome,
+            } => {
+                transaction
+                    .commit_with_options(&durability.write_options())
+                    .await
+                    .map_err(HelixDbError::from_storage_commit)?;
+                Ok(outcome)
+            }
+        }
+    }
+}
+
 /// Exact canonical precondition for atomically beginning a later operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpectedCanonicalRevision {
@@ -1803,14 +1840,15 @@ fn classify_stage_resources(
     resources
 }
 
-/// Requeues a blocked operation at its exact checkpoint and recreates its pointer.
-pub(crate) async fn retry_blocked_operation(
+/// Stages a blocked operation's requeue at its exact checkpoint, with its
+/// recreated pointer. `None` means the operation left `expected_revision`.
+async fn stage_blocked_operation_retry(
     db: &Db,
     scope: DataScope,
     operation_id: IndexOperationId,
     expected_revision: IndexOperationRevision,
     execution_control: &execution_control::ExecutionControl,
-) -> Result<Option<IndexOperationRecord>> {
+) -> Result<Option<LifecycleChange<IndexOperationRecord>>> {
     execution_control.check()?;
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let operation_key = scoped_operation_key(scope, operation_id);
@@ -1846,11 +1884,12 @@ pub(crate) async fn retry_blocked_operation(
                 global_operation_key(operation_id),
                 encode_metadata_value(&IndexV2MetadataValue::OperationQueuePointer(pointer)),
             )?;
-            transaction
-                .commit()
-                .await
-                .map_err(HelixDbError::from_storage_commit)?;
-            Ok(Some(next))
+            #[cfg(test)]
+            step_pause::hold(db, &next).await;
+            Ok(Some(LifecycleChange::Staged {
+                transaction,
+                outcome: next,
+            }))
         }
         IndexOperationExecutionState::Queued { .. } | IndexOperationExecutionState::Claimed(_) => {
             let Some(pointer_value) = transaction.get(global_operation_key(operation_id)).await?
@@ -1859,11 +1898,11 @@ pub(crate) async fn retry_blocked_operation(
             };
             let pointer = decode_pointer(&pointer_value)?;
             validate_link(scope, &index, &operation, Some(&pointer))?;
-            Ok(Some(operation))
+            Ok(Some(LifecycleChange::Settled(operation)))
         }
         IndexOperationExecutionState::Completed(_) => {
             validate_link(scope, &index, &operation, None)?;
-            Ok(Some(operation))
+            Ok(Some(LifecycleChange::Settled(operation)))
         }
     }
 }
@@ -1931,16 +1970,20 @@ pub(crate) async fn retry_operation(
     operation_id: IndexOperationId,
 ) -> Result<IndexOperationRecord> {
     let execution_control = execution_control::ExecutionControl::unlimited();
-    retry_operation_with_control(db, scope, operation_id, &execution_control).await
+    stage_operation_retry(db, scope, operation_id, &execution_control)
+        .await?
+        .commit(CommitDurability::Durable)
+        .await
 }
 
-/// Requeues one request-owned blocked operation at its durable boundary.
-pub(crate) async fn retry_operation_with_control(
+/// Stages the requeue of one blocked operation, or settles on an operation
+/// that is not blocked.
+pub(crate) async fn stage_operation_retry(
     db: &Db,
     scope: DataScope,
     operation_id: IndexOperationId,
     execution_control: &execution_control::ExecutionControl,
-) -> Result<IndexOperationRecord> {
+) -> Result<LifecycleChange<IndexOperationRecord>> {
     loop {
         let snapshot = db.snapshot()?;
         let Some(current) = read_operation(snapshot.as_ref(), scope, operation_id).await? else {
@@ -1951,9 +1994,9 @@ pub(crate) async fn retry_operation_with_control(
             current.execution_state(),
             IndexOperationExecutionState::Blocked(_)
         ) {
-            return Ok(current);
+            return Ok(LifecycleChange::Settled(current));
         }
-        let Some(next) = retry_blocked_operation(
+        let Some(change) = stage_blocked_operation_retry(
             db,
             scope,
             operation_id,
@@ -1964,7 +2007,7 @@ pub(crate) async fn retry_operation_with_control(
         else {
             continue;
         };
-        return Ok(next);
+        return Ok(change);
     }
 }
 
@@ -1977,16 +2020,20 @@ pub(crate) async fn abort_operation(
     operation_id: IndexOperationId,
 ) -> Result<IndexOperationRecord> {
     let execution_control = execution_control::ExecutionControl::unlimited();
-    abort_operation_with_control(db, scope, operation_id, &execution_control).await
+    stage_operation_abort(db, scope, operation_id, &execution_control)
+        .await?
+        .commit(CommitDurability::Durable)
+        .await
 }
 
-/// Aborts one request-owned constructing operation at its durable boundary.
-pub(crate) async fn abort_operation_with_control(
+/// Stages the abort of one constructing BUILD, or settles on a BUILD that is
+/// already aborting or aborted.
+pub(crate) async fn stage_operation_abort(
     db: &Db,
     scope: DataScope,
     operation_id: IndexOperationId,
     execution_control: &execution_control::ExecutionControl,
-) -> Result<IndexOperationRecord> {
+) -> Result<LifecycleChange<IndexOperationRecord>> {
     execution_control.check()?;
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
     let operation_key = scoped_operation_key(scope, operation_id);
@@ -2032,16 +2079,17 @@ pub(crate) async fn abort_operation_with_control(
                 pointer_key,
                 encode_metadata_value(&IndexV2MetadataValue::OperationQueuePointer(next_pointer)),
             )?;
-            transaction
-                .commit()
-                .await
-                .map_err(HelixDbError::from_storage_commit)?;
-            Ok(next_operation)
+            #[cfg(test)]
+            step_pause::hold(db, &next_operation).await;
+            Ok(LifecycleChange::Staged {
+                transaction,
+                outcome: next_operation,
+            })
         }
         (IndexStateV2::Aborting { .. }, super::IndexOperationKind::Build, _)
             if operation.progress().is_aborting_build() =>
         {
-            Ok(operation)
+            Ok(LifecycleChange::Settled(operation))
         }
         (
             IndexStateV2::Dropped { .. },
@@ -2049,7 +2097,7 @@ pub(crate) async fn abort_operation_with_control(
             IndexOperationExecutionState::Completed(IndexOperationOutcome::Build(
                 BuildOperationOutcome::Aborted,
             )),
-        ) => Ok(operation),
+        ) => Ok(LifecycleChange::Settled(operation)),
         (_, super::IndexOperationKind::Build, _) => Err(HelixDbError::IndexOperationNotAbortable {
             operation_id: operation_id.as_uuid().to_string(),
             reason: "successful or terminal build",
