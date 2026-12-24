@@ -8,11 +8,11 @@ use super::limits::SearchReadLimit;
 use super::tenant::{validate_text_search_tenant, validate_vector_search_tenant};
 use super::*;
 use crate::config::{TextElementType, VectorElementType};
-use crate::encoding::v2::values::indexes::vector::{ActiveScoreSemantic, VectorEntityKind};
+use crate::encoding::v2::values::indexes::vector::VectorEntityKind;
 use crate::search::text::{RestrictedTextCandidates, TextSearchScope};
-use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::RestrictedVectorCandidates;
-use crate::search::vector::{TypedVectorSearchResult, VectorDistanceMetric};
+use crate::search::vector::TypedVectorSearchResult;
 
 pub(in crate::execution::interpreter::access) struct RestrictedVectorSearchRead<'a> {
     limit: SearchReadLimit<'a>,
@@ -150,9 +150,10 @@ impl<'db> ExecutionContext<'db> {
                 crate::encoding::v2::values::indexes::operation_queue::QueueFamily::Vector,
             )
             .await?;
-        let raw_results = match definition.metric() {
-            VectorDistanceMetric::Cosine => {
-                self.overlaid_vector_results::<Cosine>(
+        let (raw_results, score_semantic) = with_distance!(
+            definition.metric(),
+            D => (
+                self.overlaid_vector_results::<D>(
                     &definition,
                     tenant_value.as_ref(),
                     &query,
@@ -160,39 +161,13 @@ impl<'db> ExecutionContext<'db> {
                     candidates,
                     pending,
                 )
-                .await
-            }
-            VectorDistanceMetric::Euclidean => {
-                self.overlaid_vector_results::<Euclidean>(
-                    &definition,
-                    tenant_value.as_ref(),
-                    &query,
-                    k,
-                    candidates,
-                    pending,
-                )
-                .await
-            }
-            VectorDistanceMetric::Manhattan => {
-                self.overlaid_vector_results::<Manhattan>(
-                    &definition,
-                    tenant_value.as_ref(),
-                    &query,
-                    k,
-                    candidates,
-                    pending,
-                )
-                .await
-            }
-        }?;
+                .await?,
+                D::SEMANTICS.score(),
+            )
+        );
         let entity_kind = match element_type {
             VectorElementType::Node => VectorEntityKind::Node,
             VectorElementType::Edge => VectorEntityKind::Edge,
-        };
-        let score_semantic = match definition.metric() {
-            VectorDistanceMetric::Cosine => ActiveScoreSemantic::CosineHalfF32V1,
-            VectorDistanceMetric::Euclidean => ActiveScoreSemantic::SquaredEuclideanF32V1,
-            VectorDistanceMetric::Manhattan => ActiveScoreSemantic::ManhattanF32V1,
         };
         Ok(raw_results
             .into_iter()
@@ -1016,6 +991,8 @@ mod tests {
     use crate::encoding::v2::keys::IndexEntity;
     use crate::index_lifecycle::work::TextPartition;
     use crate::index_lifecycle::{IndexElementKind, IndexEntityId, IndexGenerationId, IndexId};
+    use crate::search::vector::distance::Euclidean;
+    use crate::search::vector::VectorDistanceMetric;
 
     /// `count` pending nodes; node `id` sits at `(id % 97, 0)`, so distances
     /// tie across many IDs. Every seventh is deleted and every eleventh moved

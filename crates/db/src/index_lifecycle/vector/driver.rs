@@ -23,7 +23,6 @@
 //! No vector row codec is defined here. Physical reads and writes remain behind
 //! [`crate::search::vector::VectorIndex`] and the typed `encoding/v2` boundary.
 
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Bound;
@@ -60,8 +59,8 @@ use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
     ValidatedVectorBuildGenerationHandle, ValidatedVectorCleanupAuthority,
     ValidatedVectorGenerationHandle, VectorBuildSession, VectorBuildSessionStats,
-    VectorCleanupFrom, VectorCleanupRow, VectorDistanceMetric, VectorIndex, VectorIndexConfig,
-    VectorWriteMeasurement, VectorWriteRecorder,
+    VectorCleanupFrom, VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteMeasurement,
+    VectorWriteRecorder,
 };
 
 #[cfg(test)]
@@ -276,8 +275,7 @@ impl VectorPlanningCheckpoint {
 /// the same for queue publication into an Active generation.
 struct RetainedVectorBuild {
     checkpoint: VectorPlanningCheckpoint,
-    /// `VectorBuildSession<D>` for the index's distance metric.
-    session: Box<dyn RetainedBuildSession>,
+    session: RetainedSession,
 }
 
 /// A clean session offered for retention while its owner commits.
@@ -303,11 +301,12 @@ impl OfferedVectorBuild {
 
     /// Offers `session` at `checkpoint` under a new lease of `cache`'s budget.
     #[cfg(test)]
-    fn for_tests(
+    fn for_tests<D: Distance>(
         cache: &VectorBuildCache,
         checkpoint: VectorPlanningCheckpoint,
-        session: Box<dyn RetainedBuildSession>,
+        session: VectorBuildSession<D>,
     ) -> Self {
+        let session = RetainedSession::new::<D>(Box::new(session));
         Self {
             lease: SessionLease::new(
                 &cache.leases,
@@ -332,41 +331,37 @@ impl RetainedVectorBuild {
     }
 }
 
-/// Build planning session retained between committed steps, erased over its metric.
-trait RetainedBuildSession: Any + Send {
-    /// Returns the bytes this session charges against the driver's budget.
-    fn retained_bytes(&self) -> usize;
+/// Names the boxed planning session of each distance kernel.
+struct BoxedBuildSession;
 
-    /// Evicts least-recently-used entries until at most `max_bytes` are charged.
-    ///
-    /// The session's own byte budget and class caps keep applying, so
-    /// `usize::MAX` evicts exactly what [`Self::exceeds_limits`] reports.
-    fn shrink_to(&mut self, max_bytes: usize) -> Result<()>;
-
-    /// Rebinds the session's byte budget and the class caps scaled from it,
-    /// evicting nothing.
-    fn set_max_retained_bytes(&mut self, max_bytes: NonZeroU64);
-
-    /// Returns whether the session holds more than its byte budget or a class cap allows.
-    fn exceeds_limits(&self) -> bool;
+impl vector::distance::DistanceFamily for BoxedBuildSession {
+    type Of<D: Distance> = Box<VectorBuildSession<D>>;
 }
 
-impl<D: Distance> RetainedBuildSession for VectorBuildSession<D> {
+/// Build planning session retained between committed steps, of whichever
+/// distance kernel its index uses.
+type RetainedSession = vector::distance::AnyDistance<BoxedBuildSession>;
+
+impl RetainedSession {
+    /// Returns the bytes this session charges against the driver's budget.
     fn retained_bytes(&self) -> usize {
+        let bytes = match self {
+            Self::Cosine(session) => session.retained_bytes(),
+            Self::Euclidean(session) => session.retained_bytes(),
+            Self::Manhattan(session) => session.retained_bytes(),
+        };
         // An unmeasurable session counts as over any budget, so it is shrunk.
-        VectorBuildSession::retained_bytes(self).unwrap_or(usize::MAX)
+        bytes.unwrap_or(usize::MAX)
     }
 
+    /// Evicts least-recently-used entries until at most `max_bytes` are
+    /// charged. The session's own byte budget and class caps keep applying.
     fn shrink_to(&mut self, max_bytes: usize) -> Result<()> {
-        VectorBuildSession::shrink_to(self, max_bytes)
-    }
-
-    fn set_max_retained_bytes(&mut self, max_bytes: NonZeroU64) {
-        VectorBuildSession::set_max_retained_bytes(self, max_bytes);
-    }
-
-    fn exceeds_limits(&self) -> bool {
-        VectorBuildSession::exceeds_limits(self)
+        match self {
+            Self::Cosine(session) => session.shrink_to(max_bytes),
+            Self::Euclidean(session) => session.shrink_to(max_bytes),
+            Self::Manhattan(session) => session.shrink_to(max_bytes),
+        }
     }
 }
 
@@ -657,11 +652,12 @@ impl<D: Distance> CheckedOutSession<D> {
     fn into_offer(self, checkpoint: VectorPlanningCheckpoint) -> Option<OfferedVectorBuild> {
         let Self { session, lease, .. } = self;
         (!session.has_dirty_neighbors()).then(|| {
-            lease.hold(RetainedBuildSession::retained_bytes(&session));
+            let session = RetainedSession::new::<D>(Box::new(session));
+            lease.hold(session.retained_bytes());
             OfferedVectorBuild {
                 retained: RetainedVectorBuild {
                     checkpoint,
-                    session: Box::new(session),
+                    session,
                 },
                 lease,
             }
@@ -806,10 +802,10 @@ impl VectorBuildCache {
     /// checkpoint, or a fresh one, under the lease `demand` sets from the
     /// bytes it resumes with.
     ///
-    /// Any other session of `owner`, or one of another metric, is stale and
-    /// dropped; other owners' sessions stay. The returned session is bound to
-    /// its share: the whole budget when it is the only session and demands
-    /// without bound.
+    /// Any other session of `owner`, or one of another distance kernel than
+    /// `D`, is stale and dropped; other owners' sessions stay. The returned
+    /// session is bound to its share: the whole budget when it is the only
+    /// session and demands without bound.
     ///
     /// The returned session is within every limit of that share. A reused
     /// session can hold more: its bytes when the share fell since its commit,
@@ -827,7 +823,7 @@ impl VectorBuildCache {
     ) -> CheckedOutSession<D> {
         let (lease, own) = self.lease(Some(owner), reusable, demand).await;
         let share = lease.share();
-        let Some(RetainedVectorBuild { mut session, .. }) = own else {
+        let Some(mut session) = own.and_then(|own| own.session.into_kernel::<D>()) else {
             return CheckedOutSession::fresh(lease, share);
         };
         session.set_max_retained_bytes(share);
@@ -840,10 +836,6 @@ impl VectorBuildCache {
             };
             session = shrunk;
         }
-        let session: Box<dyn Any> = session;
-        let Ok(session) = session.downcast::<VectorBuildSession<D>>() else {
-            return CheckedOutSession::fresh(lease, share);
-        };
         let mut session = *session;
         session.reset_stats();
         CheckedOutSession {
@@ -1368,65 +1360,26 @@ impl IndexOperationDriver for VectorIndexDriver {
         }
         let step = match operation.progress() {
             IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(stage)) => {
-                match definition.metric() {
-                    VectorDistanceMetric::Cosine => {
-                        step_build::<vector::distance::Cosine>(
-                            db,
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            stage,
-                            applied_state,
-                            limits,
-                            self.scan_tuning,
-                            Arc::clone(&self.simhasher_registry),
-                            self.batch_reads,
-                            &self.build_cache,
-                            &self.bulk,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Euclidean => {
-                        step_build::<vector::distance::Euclidean>(
-                            db,
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            stage,
-                            applied_state,
-                            limits,
-                            self.scan_tuning,
-                            Arc::clone(&self.simhasher_registry),
-                            self.batch_reads,
-                            &self.build_cache,
-                            &self.bulk,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Manhattan => {
-                        step_build::<vector::distance::Manhattan>(
-                            db,
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            stage,
-                            applied_state,
-                            limits,
-                            self.scan_tuning,
-                            Arc::clone(&self.simhasher_registry),
-                            self.batch_reads,
-                            &self.build_cache,
-                            &self.bulk,
-                        )
-                        .await?
-                    }
-                }
+                vector::distance::with_distance!(
+                    definition.metric(),
+                    D => step_build::<D>(
+                        db,
+                        transaction,
+                        scope,
+                        operation,
+                        &record,
+                        definition,
+                        stage,
+                        applied_state,
+                        limits,
+                        self.scan_tuning,
+                        Arc::clone(&self.simhasher_registry),
+                        self.batch_reads,
+                        &self.build_cache,
+                        &self.bulk,
+                    )
+                    .await?
+                )
             }
             IndexOperationProgress::VectorBuild(VectorBuildProgress::Aborting(_))
             | IndexOperationProgress::VectorCleanup(_) => {
@@ -1450,53 +1403,22 @@ impl IndexOperationDriver for VectorIndexDriver {
                     .lock()
                     .get(&operation.operation_id())
                     .cloned();
-                match definition.metric() {
-                    VectorDistanceMetric::Cosine => {
-                        step_cleanup::<vector::distance::Cosine>(
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            progress,
-                            resume.as_ref(),
-                            aborting,
-                            limits,
-                            &self.cache_registry,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Euclidean => {
-                        step_cleanup::<vector::distance::Euclidean>(
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            progress,
-                            resume.as_ref(),
-                            aborting,
-                            limits,
-                            &self.cache_registry,
-                        )
-                        .await?
-                    }
-                    VectorDistanceMetric::Manhattan => {
-                        step_cleanup::<vector::distance::Manhattan>(
-                            transaction,
-                            scope,
-                            operation,
-                            &record,
-                            definition,
-                            progress,
-                            resume.as_ref(),
-                            aborting,
-                            limits,
-                            &self.cache_registry,
-                        )
-                        .await?
-                    }
-                }
+                vector::distance::with_distance!(
+                    definition.metric(),
+                    D => step_cleanup::<D>(
+                        transaction,
+                        scope,
+                        operation,
+                        &record,
+                        definition,
+                        progress,
+                        resume.as_ref(),
+                        aborting,
+                        limits,
+                        &self.cache_registry,
+                    )
+                    .await?
+                )
             }
             IndexOperationProgress::SecondaryBuild(_)
             | IndexOperationProgress::TextBuild(_)
@@ -1593,25 +1515,14 @@ impl IndexOperationDriver for VectorIndexDriver {
         let ValidatedDynamicIndexDefinition::Vector(definition) = index.definition() else {
             return;
         };
-        let authority = match definition.metric() {
-            VectorDistanceMetric::Cosine => ValidatedVectorCleanupAuthority::try_from_cleaning::<
-                vector::distance::Cosine,
-            >(scope, index, operation.operation_id()),
-            VectorDistanceMetric::Euclidean => {
-                ValidatedVectorCleanupAuthority::try_from_cleaning::<vector::distance::Euclidean>(
-                    scope,
-                    index,
-                    operation.operation_id(),
-                )
-            }
-            VectorDistanceMetric::Manhattan => {
-                ValidatedVectorCleanupAuthority::try_from_cleaning::<vector::distance::Manhattan>(
-                    scope,
-                    index,
-                    operation.operation_id(),
-                )
-            }
-        };
+        let authority = vector::distance::with_distance!(
+            definition.metric(),
+            D => ValidatedVectorCleanupAuthority::try_from_cleaning::<D>(
+                scope,
+                index,
+                operation.operation_id(),
+            )
+        );
         let Ok(authority) = authority else {
             tracing::error!(
                 operation_id = %operation.operation_id().as_uuid(),
@@ -2147,26 +2058,11 @@ async fn cleanup_scan_start(
             let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
                 return Err(corruption("vector operation loaded another family"));
             };
-            match definition.metric() {
-                VectorDistanceMetric::Cosine => {
-                    physical_scan_start::<vector::distance::Cosine>(
-                        db, scope, operation, &record, progress, committed,
-                    )
+            vector::distance::with_distance!(
+                definition.metric(),
+                D => physical_scan_start::<D>(db, scope, operation, &record, progress, committed)
                     .await
-                }
-                VectorDistanceMetric::Euclidean => {
-                    physical_scan_start::<vector::distance::Euclidean>(
-                        db, scope, operation, &record, progress, committed,
-                    )
-                    .await
-                }
-                VectorDistanceMetric::Manhattan => {
-                    physical_scan_start::<vector::distance::Manhattan>(
-                        db, scope, operation, &record, progress, committed,
-                    )
-                    .await
-                }
-            }
+            )
         }
         VectorCleanupProgress::DeleteDeltas(_) => {
             let prefixes = [RecordKind::BuildDelta, RecordKind::AppliedState].map(|kind| {
@@ -2845,10 +2741,7 @@ async fn step_scan<D: Distance>(
     scan: &bulk::ScanStep<'_>,
     build_cache: &VectorBuildCache,
     bulk: &bulk::BulkBuilds,
-) -> Result<VectorStepResult>
-where
-    bulk::LinkedGraph: From<Box<vector::BulkGraph<D>>>,
-{
+) -> Result<VectorStepResult> {
     let (progress, counters) = match bulk.scan_step::<D>(scan).await? {
         bulk::ScanOutcome::Bulk(step) => return Ok(*step),
         bulk::ScanOutcome::Serial { progress, counters } => (progress, counters),
@@ -2924,10 +2817,7 @@ async fn step_build<D: Distance>(
     batch_reads: crate::batch_reads::BatchReads,
     build_cache: &VectorBuildCache,
     bulk: &bulk::BulkBuilds,
-) -> Result<VectorStepResult>
-where
-    bulk::LinkedGraph: From<Box<vector::BulkGraph<D>>>,
-{
+) -> Result<VectorStepResult> {
     let scan_step = |stored| bulk::ScanStep {
         db,
         transaction,
@@ -5394,6 +5284,7 @@ mod tests {
     use crate::migrations::startup::bootstrap_writer;
     use crate::search::vector::{
         DistanceScore, SearchParams, SimHashMode, ValidatedVectorGenerationHandle,
+        VectorDistanceMetric,
     };
 
     /// An entity's layer is stored in its entry-candidate row and in the

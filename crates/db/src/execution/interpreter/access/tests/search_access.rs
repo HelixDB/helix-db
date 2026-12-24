@@ -155,32 +155,10 @@ async fn ready_vector_dispatch_covers_all_metrics_and_typed_element_results() {
         let db = HelixDB::open_with_process_local_token_for_tests(token)
             .await
             .unwrap();
-        match metric {
-            search::vector::VectorDistanceMetric::Cosine => {
-                seed_vector_index::<search::vector::distance::Cosine>(
-                    &db,
-                    &definition,
-                    &[(entity_id, vec![1.0, 0.0])],
-                )
-                .await;
-            }
-            search::vector::VectorDistanceMetric::Euclidean => {
-                seed_vector_index::<search::vector::distance::Euclidean>(
-                    &db,
-                    &definition,
-                    &[(entity_id, vec![1.0, 0.0])],
-                )
-                .await;
-            }
-            search::vector::VectorDistanceMetric::Manhattan => {
-                seed_vector_index::<search::vector::distance::Manhattan>(
-                    &db,
-                    &definition,
-                    &[(entity_id, vec![1.0, 0.0])],
-                )
-                .await;
-            }
-        }
+        search::vector::distance::with_distance!(
+            metric,
+            D => seed_vector_index::<D>(&db, &definition, &[(entity_id, vec![1.0, 0.0])]).await
+        );
         db.refresh_runtime_catalog(crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped)
             .await
             .unwrap();
