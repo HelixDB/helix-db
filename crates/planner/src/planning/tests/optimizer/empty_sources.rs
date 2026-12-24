@@ -1,3 +1,5 @@
+use helix_ast::traversal::SubTraversal;
+
 use crate::planning::tests::support::*;
 
 #[test]
@@ -112,81 +114,130 @@ fn empty_expansions_plan_empty_access_for_the_output_kind() {
     assert_no_exec_op_family(&edge_to_nodes, ExecOpFamily::Expand);
 }
 
-#[test]
-fn empty_node_repeat_plans_empty_node_access() {
-    let repeated = executable_traversal(
-        g().n(NodeRef::ids(Vec::<u64>::new()))
-            .repeat(RepeatConfig::new(sub().out(Some("FOLLOWS")))),
-        PlannerContext::default(),
-    );
-
-    assert!(matches!(
-        first_exec_access(&repeated),
-        ExecAccessPlan::Node(ExecNodeAccessPlan::Empty)
-    ));
-    assert_no_exec_op_family(&repeated, ExecOpFamily::Repeat);
+/// Every control-flow step over `source`, with and without a stream above it.
+fn control_flow_over(source: AstNode) -> Vec<(AstNode, ExecOpFamily)> {
+    let out = || SubTraversal {
+        root: Box::new(AstNode::Out {
+            input: Box::new(AstNode::Context),
+            label: None,
+        }),
+    };
+    let active = || Predicate::eq("active", true);
+    let input = || Box::new(source.clone());
+    [
+        (
+            AstNode::Union {
+                input: input(),
+                traversals: vec![out(), out()],
+            },
+            ExecOpFamily::Branch,
+        ),
+        (
+            AstNode::Coalesce {
+                input: input(),
+                traversals: vec![out(), out()],
+            },
+            ExecOpFamily::Branch,
+        ),
+        (
+            AstNode::Optional {
+                input: input(),
+                traversal: out(),
+            },
+            ExecOpFamily::Branch,
+        ),
+        (
+            AstNode::Choose {
+                input: input(),
+                condition: active(),
+                then_traversal: out(),
+                else_traversal: None,
+            },
+            ExecOpFamily::Branch,
+        ),
+        (
+            AstNode::Choose {
+                input: input(),
+                condition: active(),
+                then_traversal: out(),
+                else_traversal: Some(out()),
+            },
+            ExecOpFamily::Branch,
+        ),
+        (
+            AstNode::Repeat {
+                input: input(),
+                config: RepeatConfig::new(out()).times(2),
+            },
+            ExecOpFamily::Repeat,
+        ),
+    ]
+    .into()
 }
 
 #[test]
-fn empty_branch_inputs_plan_empty_access_after_validating_branches() {
-    let union = executable_traversal(
-        g().n(NodeRef::ids(Vec::<u64>::new())).union(vec![
-            sub().out(Some("FOLLOWS")),
-            sub().in_(Some("MENTIONS")),
-        ]),
-        PlannerContext::default(),
-    );
-    let choose = executable_traversal(
-        g().n(NodeRef::ids(Vec::<u64>::new())).choose(
-            Predicate::eq("active", true),
-            sub().out(Some("FOLLOWS")),
-            Some(sub().in_(Some("MENTIONS"))),
-        ),
-        PlannerContext::default(),
-    );
-    let choose_without_else = executable_traversal(
-        g().n(NodeRef::ids(Vec::<u64>::new())).choose(
-            Predicate::eq("verified", true),
-            sub().out(Some("FOLLOWS")),
-            None,
-        ),
-        PlannerContext::default(),
-    );
-    let coalesce = executable_traversal(
-        g().n(NodeRef::ids(Vec::<u64>::new())).coalesce(vec![
-            sub().out(Some("FOLLOWS")),
-            sub().in_(Some("MENTIONS")),
-        ]),
-        PlannerContext::default(),
-    );
-    let optional = executable_traversal(
-        g().n(NodeRef::ids(Vec::<u64>::new()))
-            .optional(sub().both(Some("RELATED"))),
-        PlannerContext::default(),
-    );
-    let edge_union = executable_ast(
-        AstNode::Union {
-            input: Box::new(AstNode::Edges {
-                reference: EdgeRef::ids(Vec::<u64>::new()),
-            }),
-            traversals: vec![
-                sub().edge_has("active", true),
-                sub().edge_has_label("FOLLOWS"),
-            ],
-        },
-        PlannerContext::default(),
-    );
-
-    for plan in [&union, &choose, &choose_without_else, &coalesce, &optional] {
-        assert!(matches!(
-            first_exec_access(plan),
-            ExecAccessPlan::Node(ExecNodeAccessPlan::Empty)
-        ));
-        assert_no_exec_op_family(plan, ExecOpFamily::Branch);
+fn control_flow_over_an_empty_source_runs_over_no_rows() {
+    let sources = [
+        g().n(NodeRef::ids(Vec::<u64>::new())).into_ast(),
+        g().n_where(Predicate::and(vec![
+            Predicate::is_in(
+                "$label",
+                PropertyValue::StringArray(vec!["User".into(), "Team".into()]),
+            ),
+            Predicate::eq("tenant", "a"),
+            Predicate::eq("tenant", "b"),
+        ]))
+        .into_ast(),
+        g().n_with_label("User").limit(0_usize).into_ast(),
+    ];
+    for source in sources {
+        for (root, family) in control_flow_over(source) {
+            for wrapped in [
+                root.clone(),
+                AstNode::Id {
+                    input: Box::new(root.clone()),
+                },
+                AstNode::Limit {
+                    input: Box::new(root.clone()),
+                    count: 3_usize.into(),
+                },
+                AstNode::Id {
+                    input: Box::new(AstNode::Dedup {
+                        input: Box::new(root.clone()),
+                    }),
+                },
+                AstNode::Fold {
+                    input: Box::new(root.clone()),
+                },
+                AstNode::GroupCount {
+                    input: Box::new(root.clone()),
+                    property: "tenant".into(),
+                },
+                AstNode::Count {
+                    input: Box::new(root.clone()),
+                },
+                AstNode::Id {
+                    input: Box::new(AstNode::Optional {
+                        input: Box::new(root),
+                        traversal: SubTraversal::new(),
+                    }),
+                },
+            ] {
+                let plan = executable_ast(wrapped, PlannerContext::default());
+                assert!(
+                    matches!(
+                        first_exec_access(&plan),
+                        ExecAccessPlan::Node(ExecNodeAccessPlan::Empty)
+                    ),
+                    "nothing is read: {:?}",
+                    plan.steps()
+                );
+                assert!(
+                    has_exec_op_family(&plan, family),
+                    "the control flow runs: {:?}",
+                    plan.steps()
+                );
+            }
+        }
     }
-    assert!(matches!(
-        first_exec_access(&edge_union),
-        ExecAccessPlan::Edge(ExecEdgeAccessPlan::Empty)
-    ));
-    assert_no_exec_op_family(&edge_union, ExecOpFamily::Branch);
 }

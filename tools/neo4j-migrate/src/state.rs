@@ -130,9 +130,23 @@ pub struct MirroredBuild {
 pub enum IndexMirror {
     /// Not yet: mirroring starts once replay first catches up.
     Pending,
-    /// Every mirrored index exists. `builds` lists the builds that were not
-    /// active yet when mirroring started; each run watches those that have
-    /// not finished (aborting any blocked by source data) from its start.
+    /// Catch-up finished with an explicit --no-mirror-indexes.
+    Disabled,
+    /// Mirroring is disabled, but these submitted operations still need a
+    /// watcher. A blocked build can fill its write queue and stall CDC.
+    DisabledWithBuilds {
+        builds: Vec<MirroredBuild>,
+        /// Older targets cannot look up a build by definition. Retry just
+        /// those lookups on resume, without submitting any creates.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unresolved: Vec<IndexSpec>,
+    },
+    /// Durable intent written before any create. Recover existing receipts
+    /// by exact definition, then reconcile with Neo4j after catch-up.
+    Starting { specs: Vec<IndexSpec> },
+    /// Mirroring was requested. `builds` records operations for indexes
+    /// that were not already active. Each run checks those IDs again,
+    /// including builds that may have been aborted before a restart.
     Started { builds: Vec<MirroredBuild> },
 }
 

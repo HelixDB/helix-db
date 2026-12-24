@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use helix_ast::batch::{read_batch, write_batch, BatchCondition, ReadBatch, WriteBatch};
 use helix_ast::expr::Predicate;
 use helix_ast::graph::{EdgeRef, NodeRef};
+use helix_ast::index::IndexSpec;
 use helix_ast::traversal::{g, sub, Order, RepeatConfig};
 
 use super::*;
@@ -205,6 +206,21 @@ fn empty_names_are_left_for_lowering_to_reject() {
             .var_as("", users())
             .var_as("r", g().n(NodeRef::var("")).count())
             .returning(["r"]),
+    );
+}
+
+#[test]
+fn index_build_lookup_uses_literal_names_and_survives_capture_removal() {
+    let lookup = || g().get_index_build(IndexSpec::node_equality("User", "email"));
+    assert_rewrites_to(
+        read_batch()
+            .var_as("total", users().as_("email").count())
+            .var_as("build", lookup())
+            .returning(["total", "build"]),
+        read_batch()
+            .var_as("total", users().count())
+            .var_as("build", lookup())
+            .returning(["total", "build"]),
     );
 }
 
