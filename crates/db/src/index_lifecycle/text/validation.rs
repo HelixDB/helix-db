@@ -9,7 +9,7 @@
 //! Page selection deliberately performs no object-store work. The driver checks
 //! immutable blob metadata after the database snapshot is dropped.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use bytes::Bytes;
@@ -69,9 +69,17 @@ impl PreparedDatabaseValidation {
                 return Ok(IndexOperationStepResult::TransientFailure);
             }
         }
-        for observation in &self.observations {
-            if transaction.get(&observation.key).await? != observation.value {
-                return Ok(IndexOperationStepResult::TransientFailure);
+        const VALIDATION_MULTI_GET_CHUNK: usize = 4_096;
+        for chunk in self.observations.chunks(VALIDATION_MULTI_GET_CHUNK) {
+            let keys = chunk
+                .iter()
+                .map(|observation| observation.key.clone())
+                .collect::<Vec<_>>();
+            let values = transaction.multi_get(&keys).await?;
+            for (observation, observed) in chunk.iter().zip(values) {
+                if observed != observation.value {
+                    return Ok(IndexOperationStepResult::TransientFailure);
+                }
             }
         }
         if matches!(self.result, IndexOperationStepResult::Blocked(_)) {
@@ -732,9 +740,51 @@ async fn select_entity_state(
         .await;
     }
 
+    let mut prefetch_keys = Vec::new();
+    let mut seen_prefetch_keys = HashSet::new();
+    let ranked = matches!(definition, super::TextLifecycleDefinition::Ranked(_));
+    for (row_key, _) in &scan.rows {
+        let Ok(ManagedIndexKey::Data {
+            kind: index_keys::ScopedKey::TextEntityState(state_key),
+            ..
+        }) = ManagedIndexKey::parse_from_slice(scope, row_key)
+        else {
+            continue;
+        };
+        let root_key = scoped_key(
+            scope,
+            index_keys::ScopedKey::TextManifestRoot(state_key.root),
+        );
+        if seen_prefetch_keys.insert(root_key.clone()) {
+            prefetch_keys.push(root_key);
+        }
+        if ranked {
+            let marker_key = scoped_key(
+                scope,
+                index_keys::ScopedKey::TextStatisticsEntity(index_keys::TextStatisticsEntityKey {
+                    index_id: operation.index_id(),
+                    generation: operation.generation(),
+                    entity: state_key.entity,
+                }),
+            );
+            if seen_prefetch_keys.insert(marker_key.clone()) {
+                prefetch_keys.push(marker_key);
+            }
+        }
+    }
+    let mut prefetched = HashMap::with_capacity(prefetch_keys.len());
+    const PREFETCH_CHUNK: usize = 4_096;
+    for chunk in prefetch_keys.chunks(PREFETCH_CHUNK) {
+        let values = transaction.multi_get(chunk).await?;
+        for (key, value) in chunk.iter().cloned().zip(values) {
+            prefetched.insert(key, value);
+        }
+    }
+
     let mut admitted_rows = 0;
     let mut input_bytes = 0_u64;
     let mut observations = Vec::new();
+    let mut recorded_observation_keys = HashSet::new();
     for (index, (row_key, row_value)) in scan.rows.iter().enumerate() {
         let range = || vec![scan.range_through(index + 1)];
         let state_key = match ManagedIndexKey::parse_from_slice(scope, row_key) {
@@ -763,7 +813,10 @@ async fn select_entity_state(
             scope,
             index_keys::ScopedKey::TextManifestRoot(state_key.root),
         );
-        let root_value = transaction.get(&root_key).await?;
+        let root_value = match prefetched.get(&root_key) {
+            Some(value) => value.clone(),
+            None => transaction.get(&root_key).await?,
+        };
         let mut row_observations = vec![RowObservation {
             key: root_key,
             value: root_value.clone(),
@@ -807,8 +860,6 @@ async fn select_entity_state(
                 observations,
             ));
         }
-        // A substring state has no marker; the activation prerequisites
-        // prove the generation's marker prefix empty.
         'marker: {
             let super::TextLifecycleDefinition::Ranked(_) = definition else {
                 break 'marker;
@@ -821,7 +872,10 @@ async fn select_entity_state(
                     entity: state_key.entity,
                 }),
             );
-            let marker_value = transaction.get(&marker_key).await?;
+            let marker_value = match prefetched.get(&marker_key) {
+                Some(value) => value.clone(),
+                None => transaction.get(&marker_key).await?,
+            };
             row_observations.push(RowObservation {
                 key: marker_key,
                 value: marker_value.clone(),
@@ -928,7 +982,11 @@ async fn select_entity_state(
             break;
         }
         input_bytes = input_bytes.saturating_add(row_input_bytes);
-        observations.extend(row_observations);
+        for observation in row_observations {
+            if recorded_observation_keys.insert(observation.key.clone()) {
+                observations.push(observation);
+            }
+        }
         admitted_rows += 1;
     }
     assert!(

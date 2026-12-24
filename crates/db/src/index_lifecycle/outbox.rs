@@ -10,6 +10,7 @@
 //! staged in that repository-owned transaction can commit with recoverable
 //! operation progress.
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::time::Instant;
@@ -41,8 +42,9 @@ use super::{
     DroppedGenerationValue, IndexOperationBlocker, IndexOperationExecutionState,
     IndexOperationFamily, IndexOperationId, IndexOperationOutcome, IndexOperationProgress,
     IndexOperationPublicProgress, IndexOperationRecord, IndexOperationRevision,
-    IndexOperationStage, IndexOperationStatus, IndexRecordV2, IndexRevision, IndexStateTransition,
-    IndexStateV2, IndexV2MetadataValue, OperationClaim, OperationQueuePointerValue, WriterEpoch,
+    IndexOperationStage, IndexOperationStageMetrics, IndexOperationStatus, IndexRecordV2,
+    IndexRevision, IndexStateTransition, IndexStateV2, IndexV2MetadataValue, OperationClaim,
+    OperationQueuePointerValue, WriterEpoch,
 };
 
 /// Maximum scheduling delay used for one observation of a persisted deadline.
@@ -302,6 +304,7 @@ impl VectorPlanningUsage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StepResourceUsage {
     pub(crate) source_entities: u64,
+    pub(crate) source_bytes_read: u64,
     pub(crate) input_bytes: u64,
     pub(crate) physical_operations: u64,
     pub(crate) output_bytes: u64,
@@ -321,6 +324,9 @@ impl StepResourceUsage {
     pub(crate) fn saturating_add(self, other: Self) -> Self {
         Self {
             source_entities: self.source_entities.saturating_add(other.source_entities),
+            source_bytes_read: self
+                .source_bytes_read
+                .saturating_add(other.source_bytes_read),
             input_bytes: self.input_bytes.saturating_add(other.input_bytes),
             physical_operations: self
                 .physical_operations
@@ -412,6 +418,7 @@ impl IndexOperationStepExecution {
             result,
             resources: StepResourceUsage {
                 source_entities: 0,
+                source_bytes_read: 0,
                 input_bytes: 0,
                 physical_operations: 0,
                 output_bytes: 0,
@@ -559,7 +566,7 @@ impl PreparedIndexOperationStep {
             Self::Text(step) => {
                 let resources = step.resource_usage();
                 Ok(IndexOperationStepExecution::new(
-                    step.stage(transaction, scope, operation).await?,
+                    step.stage(db, transaction, scope, operation).await?,
                 )
                 .with_resources(resources))
             }
@@ -578,9 +585,13 @@ impl PreparedIndexOperationStep {
     ///
     /// A progressed step's commit is not yet durable here, so this work must
     /// stay sound if a crash loses that commit.
-    async fn after_commit(self) {
+    async fn after_commit(
+        self,
+        commit_seq: Option<u64>,
+        next_revision: Option<IndexOperationRevision>,
+    ) {
         if let Self::Text(step) = self {
-            (*step).after_commit().await;
+            (*step).after_commit(commit_seq, next_revision).await;
         }
     }
 }
@@ -701,6 +712,185 @@ pub(crate) struct CommittedOperationStepEvidence {
     pub(crate) elapsed_micros: u64,
 }
 
+const REMEMBERED_OPERATION_STAGE_REPORTS: usize = 128;
+
+#[derive(Debug, Default)]
+struct OperationStageReportEntry {
+    stages: Vec<IndexOperationStageMetrics>,
+    in_flight: Option<(IndexOperationStage, Instant)>,
+}
+
+/// Bounded process-local accumulator of non-overlapping per-stage durations and
+/// byte counters for operations executed by this writer process.
+#[derive(Debug, Default)]
+pub(crate) struct OperationStageReports {
+    entries: parking_lot::Mutex<VecDeque<(IndexOperationId, OperationStageReportEntry)>>,
+}
+
+impl OperationStageReports {
+    pub(crate) fn begin_step(&self, operation_id: IndexOperationId, stage: IndexOperationStage) {
+        let mut entries = self.entries.lock();
+        let entry = Self::entry_mut(&mut entries, operation_id);
+        entry.in_flight = Some((stage, Instant::now()));
+    }
+
+    pub(crate) fn cancel_step(&self, operation_id: IndexOperationId) {
+        let mut entries = self.entries.lock();
+        if let Some((_, entry)) = entries.iter_mut().find(|(id, _)| *id == operation_id) {
+            entry.in_flight = None;
+        }
+    }
+
+    pub(crate) fn observe_step(
+        &self,
+        operation_id: IndexOperationId,
+        evidence: CommittedOperationStepEvidence,
+    ) {
+        let mut entries = self.entries.lock();
+        let entry = Self::entry_mut(&mut entries, operation_id);
+        entry.in_flight = None;
+        let metrics = Self::stage_mut(&mut entry.stages, evidence.before_stage);
+        metrics.steps = metrics.steps.saturating_add(1);
+        metrics.duration_micros = metrics
+            .duration_micros
+            .saturating_add(evidence.elapsed_micros);
+        metrics.source_bytes_read = metrics
+            .source_bytes_read
+            .saturating_add(evidence.resources.source_bytes_read);
+        metrics.input_bytes = metrics
+            .input_bytes
+            .saturating_add(evidence.resources.input_bytes);
+        metrics.output_operations = metrics
+            .output_operations
+            .saturating_add(evidence.resources.physical_operations);
+        metrics.output_bytes = metrics
+            .output_bytes
+            .saturating_add(evidence.resources.output_bytes);
+        metrics.upload_bytes = metrics
+            .upload_bytes
+            .saturating_add(evidence.resources.text_upload_bytes);
+    }
+
+    pub(crate) fn observe_slice_flush(
+        &self,
+        operation_id: IndexOperationId,
+        stage: IndexOperationStage,
+        elapsed_micros: u64,
+    ) {
+        let mut entries = self.entries.lock();
+        let entry = Self::entry_mut(&mut entries, operation_id);
+        let metrics = Self::stage_mut(&mut entry.stages, stage);
+        metrics.duration_micros = metrics.duration_micros.saturating_add(elapsed_micros);
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        operation_id: IndexOperationId,
+    ) -> Option<Vec<IndexOperationStageMetrics>> {
+        let entries = self.entries.lock();
+        let (_, entry) = entries.iter().find(|(id, _)| *id == operation_id)?;
+        let mut stages = entry.stages.clone();
+        if let Some((stage, started)) = entry.in_flight {
+            let live_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let metrics = Self::stage_mut(&mut stages, stage);
+            metrics.steps = metrics.steps.saturating_add(1);
+            metrics.duration_micros = metrics.duration_micros.saturating_add(live_micros);
+        }
+        (!stages.is_empty()).then_some(stages)
+    }
+
+    pub(crate) fn log_terminal(
+        &self,
+        operation: &IndexOperationRecord,
+        outcome: CommittedOperationStep,
+    ) {
+        let Some(stages) = self.snapshot(operation.operation_id()) else {
+            return;
+        };
+        let total_duration_micros = stages
+            .iter()
+            .fold(0_u64, |acc, s| acc.saturating_add(s.duration_micros));
+        let total_source_bytes_read = stages
+            .iter()
+            .fold(0_u64, |acc, s| acc.saturating_add(s.source_bytes_read));
+        let total_output_bytes = stages
+            .iter()
+            .fold(0_u64, |acc, s| acc.saturating_add(s.output_bytes));
+        let total_upload_bytes = stages
+            .iter()
+            .fold(0_u64, |acc, s| acc.saturating_add(s.upload_bytes));
+        let breakdown = stages
+            .iter()
+            .map(|s| {
+                format!(
+                    "{:?}:steps={},dur_us={},src_b={},in_b={},out_ops={},out_b={},up_b={}",
+                    s.stage,
+                    s.steps,
+                    s.duration_micros,
+                    s.source_bytes_read,
+                    s.input_bytes,
+                    s.output_operations,
+                    s.output_bytes,
+                    s.upload_bytes
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            operation_id = %operation.operation_id().as_uuid(),
+            index_id = operation.index_id().get(),
+            generation = operation.generation().get(),
+            family = ?operation.family(),
+            ?outcome,
+            total_duration_micros,
+            total_source_bytes_read,
+            total_output_bytes,
+            total_upload_bytes,
+            stage_breakdown = %breakdown,
+            "index operation stage metrics summary"
+        );
+    }
+
+    fn entry_mut(
+        entries: &mut VecDeque<(IndexOperationId, OperationStageReportEntry)>,
+        operation_id: IndexOperationId,
+    ) -> &mut OperationStageReportEntry {
+        if let Some(position) = entries.iter().position(|(id, _)| *id == operation_id) {
+            return &mut entries[position].1;
+        }
+        if entries.len() == REMEMBERED_OPERATION_STAGE_REPORTS {
+            entries.pop_front();
+        }
+        entries.push_back((operation_id, OperationStageReportEntry::default()));
+        &mut entries
+            .back_mut()
+            .expect("pushed operation stage report exists")
+            .1
+    }
+
+    fn stage_mut(
+        stages: &mut Vec<IndexOperationStageMetrics>,
+        stage: IndexOperationStage,
+    ) -> &mut IndexOperationStageMetrics {
+        if let Some(position) = stages.iter().position(|entry| entry.stage == stage) {
+            return &mut stages[position];
+        }
+        stages.push(IndexOperationStageMetrics {
+            stage,
+            steps: 0,
+            duration_micros: 0,
+            source_bytes_read: 0,
+            input_bytes: 0,
+            output_operations: 0,
+            output_bytes: 0,
+            upload_bytes: 0,
+        });
+        stages
+            .last_mut()
+            .expect("pushed stage metrics entry exists")
+    }
+}
+
 /// One executed step and the claim it left for its worker.
 #[derive(Debug)]
 pub(crate) struct ExecutedOperationStep {
@@ -727,6 +917,7 @@ struct StagedOperationStep {
     operation: IndexOperationRecord,
     /// The next record when it keeps the step's claim.
     retained: Option<IndexOperationRecord>,
+    next_revision: Option<IndexOperationRevision>,
     committed: CommittedOperationStep,
     before_stage: IndexOperationStage,
     after_stage: IndexOperationStage,
@@ -1377,7 +1568,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
         let pointer_key = global_operation_key(operation.operation_id());
         let before_status = IndexOperationStatus::from_record(&operation);
         let before_stage = before_status.common().stage;
-        let (committed, after_stage, counter_resources, retained) = match step {
+        let (committed, after_stage, counter_resources, retained, next_revision) = match step {
             IndexOperationStepResult::Progressed(progress) => {
                 let next = operation
                     .progressed(progress, claim)
@@ -1393,6 +1584,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
                     )),
                 )?;
                 let after_status = IndexOperationStatus::from_record(&next);
+                let next_revision = Some(next.operation_revision());
                 (
                     CommittedOperationStep::Progressed,
                     after_status.common().stage,
@@ -1404,6 +1596,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
                         after_status.common().progress,
                     )?,
                     (claim == ClaimContinuation::Retain).then_some(next),
+                    next_revision,
                 )
             }
             IndexOperationStepResult::Blocked(blocker) => {
@@ -1417,6 +1610,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
                     CommittedOperationStep::Blocked,
                     IndexOperationStatus::from_record(&next).common().stage,
                     StepResourceUsage::default(),
+                    None,
                     None,
                 )
             }
@@ -1467,6 +1661,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
                         IndexOperationStatus::from_record(&next).common().progress,
                     )?,
                     None,
+                    None,
                 )
             }
             IndexOperationStepResult::TransientFailure
@@ -1486,6 +1681,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
             index,
             operation,
             retained,
+            next_revision,
             committed,
             before_stage,
             after_stage,
@@ -1503,6 +1699,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
         index,
         operation,
         retained,
+        next_revision,
         committed,
         before_stage,
         after_stage,
@@ -1546,11 +1743,11 @@ pub(crate) async fn execute_claimed_step_with_evidence(
     // A durable outcome forces its upload below rather than waiting for the
     // next WAL flush tick: a gated step holds writers, and an activation
     // planning too, until it is durable.
-    match transaction
+    let commit_seq = match transaction
         .commit_with_options(&CommitDurability::Applied.write_options())
         .await
     {
-        Ok(_) => {}
+        Ok(handle) => handle.map(|handle| handle.seqnum()),
         Err(commit) => {
             prepared.discard().await?;
             let error = HelixDbError::from(commit);
@@ -1574,7 +1771,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
                 },
             ));
         }
-    }
+    };
     if durability == CommitDurability::Durable {
         // A failed upload closes the database, like a failed durable commit.
         db.flush().await?;
@@ -1586,7 +1783,7 @@ pub(crate) async fn execute_claimed_step_with_evidence(
     if committed == CommittedOperationStep::Completed {
         dropped.operation_committed();
     }
-    prepared.after_commit().await;
+    prepared.after_commit(commit_seq, next_revision).await;
     driver
         .after_commit(
             claimed.scope,
@@ -3049,7 +3246,7 @@ mod tests {
         let prepared =
             PreparedIndexOperationStep::driver_owned(IndexOperationFamily::Secondary, Box::new(()));
         assert_eq!(prepared.family(), IndexOperationFamily::Secondary);
-        prepared.after_commit().await;
+        prepared.after_commit(None, None).await;
         PreparedIndexOperationStep::driver_owned(IndexOperationFamily::Vector, Box::new(()))
             .discard()
             .await

@@ -97,6 +97,7 @@ pub(crate) struct TextIndexDriver {
     /// document; source scans admit every document against them.
     document_limits: ActiveTextMutationLimits,
     scan_tuning: IndexLifecycleScanTuning,
+    quiescent: quiescent::QuiescentBuildRegistry,
 }
 
 impl core::fmt::Debug for TextIndexDriver {
@@ -126,6 +127,7 @@ impl TextIndexDriver {
             document_limits: crate::config::SearchIndexBackfillLimits::default()
                 .active_text_mutation(),
             scan_tuning: IndexLifecycleScanTuning::default(),
+            quiescent: quiescent::QuiescentBuildRegistry::default(),
         }
     }
 
@@ -149,6 +151,7 @@ impl TextIndexDriver {
             }),
             document_limits: limits.active_text_mutation(),
             scan_tuning: IndexLifecycleScanTuning::default(),
+            quiescent: quiescent::QuiescentBuildRegistry::default(),
         }
     }
 
@@ -197,8 +200,12 @@ impl crate::index_lifecycle::worker::ActiveTextCompactionDriver for TextIndexDri
 pub(crate) enum PreparedTextOperationStep {
     /// A pre-read selected a repository-only transition or blocker.
     Repository(Box<PreparedTextRepositoryStep>),
+    /// One bounded quiescent partition-ordered source batch.
+    QuiescentSource(Box<quiescent::PreparedQuiescentSourceStep>),
     /// One directly uploaded partition split and its transactional attachment.
     PartitionUpload(Box<PreparedTextBuildUpload>),
+    /// One directly uploaded quiescent partition split and its transactional attachment.
+    QuiescentPartitionUpload(Box<quiescent::PreparedQuiescentPartitionUpload>),
     /// One directly uploaded compaction replacement and its atomic retirement.
     CompactionUpload(Box<PreparedTextBuildUpload>),
     /// One all-stale compaction whose exact inputs can retire without a child.
@@ -231,6 +238,7 @@ pub(crate) struct PreparedTextRepositoryStep {
     expected_reads: Vec<PreparedTextExpectedRead>,
     writes: Vec<PreparedTextWrite>,
     result: IndexOperationStepResult,
+    source_bytes_read: u64,
 }
 
 /// Exact directly uploaded build output retained across its atomic attachment.
@@ -243,6 +251,7 @@ pub(crate) struct PreparedTextBuildUpload {
     lifecycle_writes: Vec<PreparedTextWrite>,
     retired_artifact_keys: Vec<IndexCursor>,
     uploaded_bytes: u64,
+    source_bytes_read: u64,
 }
 
 /// Exact all-stale input retirement retained across repository dispatch.
@@ -396,7 +405,17 @@ impl PreparedTextOperationStep {
     /// Returns disposable measurements retained by this closed preparation.
     pub(crate) fn resource_usage(&self) -> StepResourceUsage {
         match self {
+            Self::QuiescentSource(prepared) => StepResourceUsage {
+                source_bytes_read: prepared.source_bytes_read(),
+                ..StepResourceUsage::default()
+            },
+            Self::QuiescentPartitionUpload(prepared) => StepResourceUsage {
+                text_artifact_bytes: prepared.uploaded_bytes(),
+                text_upload_bytes: prepared.uploaded_bytes(),
+                ..StepResourceUsage::default()
+            },
             Self::PartitionUpload(prepared) => StepResourceUsage {
+                source_bytes_read: prepared.source_bytes_read,
                 text_artifact_bytes: prepared.uploaded_bytes,
                 text_upload_bytes: prepared.uploaded_bytes,
                 ..StepResourceUsage::default()
@@ -437,15 +456,18 @@ impl PreparedTextOperationStep {
                 manifest_root_bytes: prepared.prepared.manifest_root_bytes(),
                 ..StepResourceUsage::default()
             },
-            Self::Repository(_) | Self::ManifestRepository(_) | Self::Validation(_) => {
-                StepResourceUsage::default()
-            }
+            Self::Repository(prepared) => StepResourceUsage {
+                source_bytes_read: prepared.source_bytes_read,
+                ..StepResourceUsage::default()
+            },
+            Self::ManifestRepository(_) | Self::Validation(_) => StepResourceUsage::default(),
         }
     }
 
     /// Stages only the transition already authorized by this preparation.
     pub(crate) async fn stage(
         &self,
+        db: &Db,
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
@@ -480,16 +502,18 @@ impl PreparedTextOperationStep {
             ));
         }
         match self {
+            Self::QuiescentSource(prepared) => prepared.stage(db, transaction, operation),
+            Self::QuiescentPartitionUpload(prepared) => {
+                prepared.stage(db, transaction, operation).await
+            }
             Self::Repository(prepared) => {
                 if operation != &prepared.source_operation {
                     return Err(corruption(
                         "prepared text repository step no longer matches its claimed operation",
                     ));
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 for write in &prepared.writes {
                     write.stage(transaction)?;
@@ -507,10 +531,8 @@ impl PreparedTextOperationStep {
                         "prepared text partition upload targets an occupied artifact key",
                     ));
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 for write in &prepared.lifecycle_writes {
                     write.stage(transaction)?;
@@ -539,10 +561,8 @@ impl PreparedTextOperationStep {
                         "prepared text compaction retirement no longer matches its claimed operation",
                     ));
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 super::compaction::stage_input_retirement(
                     transaction,
@@ -564,10 +584,8 @@ impl PreparedTextOperationStep {
                 if !prepared.range.is_current(transaction).await? {
                     return Ok(IndexOperationStepResult::TransientFailure);
                 }
-                for expected in &prepared.expected_reads {
-                    if transaction.get(&expected.key).await? != expected.value {
-                        return Ok(IndexOperationStepResult::TransientFailure);
-                    }
+                if !expected_reads_are_current(transaction, &prepared.expected_reads).await? {
+                    return Ok(IndexOperationStepResult::TransientFailure);
                 }
                 Ok(prepared.result.clone())
             }
@@ -618,7 +636,27 @@ impl PreparedTextOperationStep {
     }
 
     /// Direct object I/O completed before the transaction was staged.
-    pub(crate) async fn after_commit(self) {}
+    pub(crate) async fn after_commit(
+        self,
+        commit_seq: Option<u64>,
+        next_revision: Option<crate::index_lifecycle::IndexOperationRevision>,
+    ) {
+        match self {
+            Self::QuiescentSource(prepared) => {
+                prepared.after_commit(commit_seq, next_revision);
+            }
+            Self::QuiescentPartitionUpload(prepared) => {
+                prepared.after_commit(commit_seq, next_revision);
+            }
+            Self::Repository(_)
+            | Self::PartitionUpload(_)
+            | Self::CompactionUpload(_)
+            | Self::CompactionRetirement(_)
+            | Self::ManifestRepository(_)
+            | Self::ManifestPage(_)
+            | Self::Validation(_) => {}
+        }
+    }
 }
 
 fn operation_input_delta(before: &IndexOperationRecord, after: &IndexOperationRecord) -> u64 {
@@ -696,6 +734,8 @@ impl IndexOperationDriver for TextIndexDriver {
         let progress = operation.progress();
         let IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(stage)) = progress
         else {
+            self.quiescent
+                .remove(quiescent::QuiescentGenerationKey::new(scope, operation));
             let permit = self.acquire_step_permit(db, scope, operation).await?;
             return Ok(PreparedIndexOperationStep::driver_owned(
                 IndexOperationFamily::Text,
@@ -712,10 +752,26 @@ impl IndexOperationDriver for TextIndexDriver {
                                 expected_reads: Vec::new(),
                                 writes: Vec::new(),
                                 result: IndexOperationStepResult::TransientFailure,
+                                source_bytes_read: 0,
                             },
                         )),
                     ));
                 };
+                if let Some(prepared) = quiescent::prepare_quiescent_partition_step(
+                    db,
+                    &self.quiescent,
+                    runtime,
+                    scope,
+                    operation,
+                    progress,
+                    limits,
+                )
+                .await?
+                {
+                    return Ok(PreparedIndexOperationStep::text(
+                        PreparedTextOperationStep::QuiescentPartitionUpload(Box::new(prepared)),
+                    ));
+                }
                 let step = prepare_partition_step_with_scan_tuning(
                     db,
                     scope,
@@ -738,6 +794,7 @@ impl IndexOperationDriver for TextIndexDriver {
                                 expected_reads: Vec::new(),
                                 writes: Vec::new(),
                                 result: IndexOperationStepResult::TransientFailure,
+                                source_bytes_read: 0,
                             },
                         )),
                     ));
@@ -755,6 +812,7 @@ impl IndexOperationDriver for TextIndexDriver {
                                 expected_reads: Vec::new(),
                                 writes: Vec::new(),
                                 result: IndexOperationStepResult::TransientFailure,
+                                source_bytes_read: 0,
                             },
                         )),
                     ));
@@ -772,6 +830,7 @@ impl IndexOperationDriver for TextIndexDriver {
                                 expected_reads: Vec::new(),
                                 writes: Vec::new(),
                                 result: IndexOperationStepResult::TransientFailure,
+                                source_bytes_read: 0,
                             },
                         )),
                     ));
@@ -780,9 +839,38 @@ impl IndexOperationDriver for TextIndexDriver {
                     .await?;
                 Ok(PreparedIndexOperationStep::text(step))
             }
-            TextBuildStage::ScanSource(_) | TextBuildStage::CatchUp(_) => Ok(
-                PreparedIndexOperationStep::driver_owned(IndexOperationFamily::Text, Box::new(())),
-            ),
+            TextBuildStage::ScanSource(progress) => {
+                if let Some(runtime) = &self.storage
+                    && let Some(prepared) = quiescent::prepare_quiescent_source_step(
+                        db,
+                        &self.quiescent,
+                        runtime,
+                        scope,
+                        operation,
+                        progress,
+                        limits,
+                        self.document_limits,
+                        self.scan_tuning,
+                    )
+                    .await?
+                {
+                    return Ok(PreparedIndexOperationStep::text(
+                        PreparedTextOperationStep::QuiescentSource(Box::new(prepared)),
+                    ));
+                }
+                Ok(PreparedIndexOperationStep::driver_owned(
+                    IndexOperationFamily::Text,
+                    Box::new(()),
+                ))
+            }
+            TextBuildStage::CatchUp(_) => {
+                self.quiescent
+                    .remove(quiescent::QuiescentGenerationKey::new(scope, operation));
+                Ok(PreparedIndexOperationStep::driver_owned(
+                    IndexOperationFamily::Text,
+                    Box::new(()),
+                ))
+            }
             // Activation publishes the index to planning, so like every other
             // family it holds the scope's exclusive lifecycle permit, which
             // also advances the scope's catalog version as it is released.
@@ -804,7 +892,7 @@ impl IndexOperationDriver for TextIndexDriver {
         let record = load_operation_index(transaction, scope, operation).await?;
         let definition = super::TextLifecycleDefinition::of(record.definition())
             .ok_or_else(|| corruption("text operation loaded another family"))?;
-        let result = match operation.progress() {
+        let execution = match operation.progress() {
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::ScanSource(progress),
             )) => {
@@ -822,7 +910,7 @@ impl IndexOperationDriver for TextIndexDriver {
                             self.document_limits,
                             self.scan_tuning,
                         )
-                        .await
+                        .await?
                     }
                     super::TextLifecycleDefinition::Substring(definition) => {
                         substring::scan_source(
@@ -835,53 +923,65 @@ impl IndexOperationDriver for TextIndexDriver {
                             limits,
                             self.scan_tuning,
                         )
-                        .await
+                        .await?
                     }
                 }
             }
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::CatchUp(progress),
-            )) => {
-                // Only builds started before operations were queued persist
-                // this stage; queued builds go from ScanPartitions to Compact.
+            )) => IndexOperationStepExecution::new(
                 if has_pre_queue_deltas(transaction, scope, operation).await? {
-                    Ok(IndexOperationStepResult::Blocked(
-                        IndexOperationBlocker::InvariantViolation,
-                    ))
+                    IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation)
                 } else {
-                    Ok(progressed_build(TextBuildStage::Compact(
-                        PrefixScanProgress {
-                            cursor: None,
-                            counters: progress.counters,
-                        },
-                    )))
-                }
-            }
+                    progressed_build(TextBuildStage::Compact(PrefixScanProgress {
+                        cursor: None,
+                        counters: progress.counters,
+                    }))
+                },
+            ),
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::Activate(progress),
-            )) => activate(transaction, scope, operation, progress.counters).await,
+            )) => IndexOperationStepExecution::new(
+                activate(transaction, scope, operation, progress.counters).await?,
+            ),
             IndexOperationProgress::TextBuild(TextBuildProgress::Constructing(
                 TextBuildStage::ScanPartitions(_)
                 | TextBuildStage::Compact(_)
                 | TextBuildStage::PrepareManifests(_)
                 | TextBuildStage::ValidateManifests(_),
-            )) => Ok(IndexOperationStepResult::TransientFailure),
+            )) => IndexOperationStepExecution::new(IndexOperationStepResult::TransientFailure),
             IndexOperationProgress::TextBuild(TextBuildProgress::Aborting(progress)) => {
-                super::cleanup::step_cleanup(transaction, scope, operation, progress, true, limits)
-                    .await
+                IndexOperationStepExecution::new(
+                    super::cleanup::step_cleanup(
+                        transaction,
+                        scope,
+                        operation,
+                        progress,
+                        true,
+                        limits,
+                    )
+                    .await?,
+                )
             }
-            IndexOperationProgress::TextCleanup(progress) => {
-                super::cleanup::step_cleanup(transaction, scope, operation, progress, false, limits)
-                    .await
-            }
+            IndexOperationProgress::TextCleanup(progress) => IndexOperationStepExecution::new(
+                super::cleanup::step_cleanup(
+                    transaction,
+                    scope,
+                    operation,
+                    progress,
+                    false,
+                    limits,
+                )
+                .await?,
+            ),
             IndexOperationProgress::SecondaryBuild(_)
             | IndexOperationProgress::VectorBuild(_)
             | IndexOperationProgress::SecondaryCleanup(_)
             | IndexOperationProgress::VectorCleanup(_) => {
-                Err(corruption("text driver received another family"))
+                return Err(corruption("text driver received another family"));
             }
-        }?;
-        Ok(IndexOperationStepExecution::new(result))
+        };
+        Ok(execution)
     }
 }
 
@@ -893,6 +993,7 @@ struct PartitionDocuments {
     documents: Vec<crate::search::text::TextDocumentInput>,
     completed_cursor: IndexCursor,
     completed_counters: OperationCounters,
+    source_bytes_read: u64,
 }
 
 /// Closed partition-scan decision with all writes needed by its transition.
@@ -900,12 +1001,17 @@ enum PartitionScanSelection {
     /// A durable blocker; nothing is staged. A blocker decided from an
     /// entity's graph row carries that row as observed, so a repair racing
     /// the step retries it instead of committing a stale blocker.
-    Blocked(IndexOperationBlocker, Option<PreparedTextExpectedRead>),
+    Blocked {
+        blocker: IndexOperationBlocker,
+        graph_read: Option<PreparedTextExpectedRead>,
+        source_bytes_read: u64,
+    },
     /// Progress without an upload: root creation, a run without documents, or exhaustion.
     Repository {
         empty_root: Option<PreparedEmptyManifestRoot>,
         reconciliation: PreparedPartitionReconciliation,
         result: IndexOperationStepResult,
+        source_bytes_read: u64,
     },
     Upload(PartitionDocuments),
 }
@@ -940,6 +1046,7 @@ struct PreparedTextSplitInput {
     completed_cursor: IndexCursor,
     expected_reads: Vec<PreparedTextExpectedRead>,
     lifecycle_writes: Vec<PreparedTextWrite>,
+    source_bytes_read: u64,
 }
 
 /// Prepares one partition-ordered step without retaining a database snapshot.
@@ -983,13 +1090,18 @@ async fn prepare_partition_step_with_scan_tuning(
     drop(snapshot);
 
     let documents = match prepared {
-        PartitionScanSelection::Blocked(blocker, graph_read) => {
+        PartitionScanSelection::Blocked {
+            blocker,
+            graph_read,
+            source_bytes_read,
+        } => {
             return Ok(PreparedTextOperationStep::Repository(Box::new(
                 PreparedTextRepositoryStep {
                     source_operation: operation.clone(),
                     expected_reads: graph_read.into_iter().collect(),
                     writes: Vec::new(),
                     result: IndexOperationStepResult::Blocked(blocker),
+                    source_bytes_read,
                 },
             )));
         }
@@ -997,6 +1109,7 @@ async fn prepare_partition_step_with_scan_tuning(
             empty_root,
             reconciliation,
             result,
+            source_bytes_read,
         } => {
             let (root_read, root_write) =
                 match empty_root.map(PreparedEmptyManifestRoot::into_parts) {
@@ -1015,6 +1128,7 @@ async fn prepare_partition_step_with_scan_tuning(
                         .chain(reconciliation.writes)
                         .collect(),
                     result,
+                    source_bytes_read,
                 },
             )));
         }
@@ -1040,6 +1154,7 @@ async fn prepare_partition_step_with_scan_tuning(
                 .into_iter()
                 .chain(documents.reconciliation.writes)
                 .collect(),
+            source_bytes_read: documents.source_bytes_read,
         },
     )
     .await
@@ -1112,6 +1227,7 @@ async fn prepare_build_upload(
                     observed: payload_bytes,
                     limit: payload_limit,
                 }),
+                source_bytes_read: input.source_bytes_read,
             },
         )));
     }
@@ -1131,6 +1247,7 @@ async fn prepare_build_upload(
                             limit: u64::from(u32::MAX),
                         },
                     ),
+                    source_bytes_read: input.source_bytes_read,
                 },
             )));
         }
@@ -1177,6 +1294,7 @@ async fn prepare_build_upload(
         lifecycle_writes: input.lifecycle_writes,
         retired_artifact_keys: Vec::new(),
         uploaded_bytes: payload_bytes,
+        source_bytes_read: input.source_bytes_read,
     });
     Ok(PreparedTextOperationStep::PartitionUpload(prepared))
 }
@@ -1294,6 +1412,7 @@ async fn prepare_compaction_step(
                             counters: progress.counters,
                         },
                     )),
+                    source_bytes_read: 0,
                 },
             )));
         }
@@ -1313,6 +1432,7 @@ async fn prepare_compaction_step(
                         cursor: Some(cursor),
                         counters: progress.counters,
                     })),
+                    source_bytes_read: 0,
                 },
             )));
         }
@@ -1379,6 +1499,7 @@ async fn prepare_compaction_step(
                             limit: limit.get(),
                         },
                     ),
+                    source_bytes_read: 0,
                 },
             )));
         }
@@ -1446,6 +1567,7 @@ async fn prepare_compaction_step(
                             limit: u64::from(u32::MAX),
                         },
                     ),
+                    source_bytes_read: 0,
                 },
             )));
         }
@@ -1470,6 +1592,7 @@ async fn prepare_compaction_step(
                     observed: artifact_bytes,
                     limit: batch_limits.max_output_bytes().get(),
                 }),
+                source_bytes_read: 0,
             },
         )));
     }
@@ -1511,8 +1634,33 @@ async fn prepare_compaction_step(
             lifecycle_writes: Vec::new(),
             retired_artifact_keys: selected.artifact_keys,
             uploaded_bytes: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            source_bytes_read: 0,
         },
     )))
+}
+
+const EXPECTED_READ_MULTI_GET_CHUNK: usize = 4_096;
+
+async fn expected_reads_are_current(
+    transaction: &impl Mutation,
+    expected_reads: &[PreparedTextExpectedRead],
+) -> Result<bool> {
+    if let [expected] = expected_reads {
+        return Ok(transaction.get(&expected.key).await? == expected.value);
+    }
+    for chunk in expected_reads.chunks(EXPECTED_READ_MULTI_GET_CHUNK) {
+        let keys = chunk
+            .iter()
+            .map(|expected| expected.key.clone())
+            .collect::<Vec<_>>();
+        let observed = transaction.multi_get(&keys).await?;
+        for (expected, value) in chunk.iter().zip(observed) {
+            if value != expected.value {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Converts physical compaction failures into retryable I/O or durable corruption.
@@ -1830,8 +1978,8 @@ async fn scan_partition_documents(
     let mut documents = Vec::new();
     let mut completed_cursor = progress.cursor.clone();
     let mut batch_entities = 0_usize;
-    // Source rows: the manifest root, entity states, and graph rows.
     let mut batch_input_bytes = 0_u64;
+    let mut batch_source_bytes_read = 0_u64;
     let mut batch_reconciliation_input_bytes = 0_u64;
     let mut batch_output_operations = 0_u64;
     let mut batch_output_bytes = 0_u64;
@@ -1871,26 +2019,28 @@ async fn scan_partition_documents(
                 .await?;
                 let root_input_bytes = root.input_bytes();
                 if root_input_bytes > batch.max_input_bytes().get() {
-                    return Ok(PartitionScanSelection::Blocked(
-                        IndexOperationBlocker::ManifestLimit {
+                    return Ok(PartitionScanSelection::Blocked {
+                        blocker: IndexOperationBlocker::ManifestLimit {
                             partition: row_partition,
                             observed: root_input_bytes,
                             limit: batch.max_input_bytes().get(),
                         },
-                        None,
-                    ));
+                        graph_read: None,
+                        source_bytes_read: batch_source_bytes_read,
+                    });
                 }
                 let root_output_operations = root.output_operations();
                 let root_output_bytes = root.output_bytes();
                 if root_output_bytes > batch.max_output_bytes().get() {
-                    return Ok(PartitionScanSelection::Blocked(
-                        IndexOperationBlocker::ManifestLimit {
+                    return Ok(PartitionScanSelection::Blocked {
+                        blocker: IndexOperationBlocker::ManifestLimit {
                             partition: row_partition,
                             observed: root_output_bytes,
                             limit: batch.max_output_bytes().get(),
                         },
-                        None,
-                    ));
+                        graph_read: None,
+                        source_bytes_read: batch_source_bytes_read,
+                    });
                 }
                 if root.requires_creation() {
                     let seed_input_bytes = root_input_bytes.saturating_add(
@@ -1898,14 +2048,15 @@ async fn scan_partition_documents(
                             .unwrap_or(u64::MAX),
                     );
                     if seed_input_bytes > batch.max_input_bytes().get() {
-                        return Ok(PartitionScanSelection::Blocked(
-                            IndexOperationBlocker::ManifestLimit {
+                        return Ok(PartitionScanSelection::Blocked {
+                            blocker: IndexOperationBlocker::ManifestLimit {
                                 partition: row_partition,
                                 observed: seed_input_bytes,
                                 limit: batch.max_input_bytes().get(),
                             },
-                            None,
-                        ));
+                            graph_read: None,
+                            source_bytes_read: batch_source_bytes_read,
+                        });
                     }
                     let counters = OperationCounters {
                         entities: progress.counters.entities,
@@ -1935,6 +2086,7 @@ async fn scan_partition_documents(
                                 counters,
                             },
                         )),
+                        source_bytes_read: batch_source_bytes_read,
                     });
                 }
                 batch_input_bytes = root_input_bytes;
@@ -1965,26 +2117,24 @@ async fn scan_partition_documents(
                 .await
             },
         )?;
-        // Every blocker below is decided from this graph row, so it carries
-        // the row as observed.
         let graph_read = PreparedTextExpectedRead {
             key: graph_key,
             value: graph_value,
         };
-        let source_bytes = u64::try_from(
-            row.key
+        let graph_read_bytes = u64::try_from(
+            graph_read
+                .key
                 .len()
-                .saturating_add(row.value.len())
-                .saturating_add(graph_read.key.len())
                 .saturating_add(graph_read.value.as_ref().map_or(0, Bytes::len)),
         )
         .unwrap_or(u64::MAX);
+        batch_source_bytes_read = batch_source_bytes_read.saturating_add(graph_read_bytes);
+        let source_bytes = u64::try_from(row.key.len().saturating_add(row.value.len()))
+            .unwrap_or(u64::MAX)
+            .saturating_add(graph_read_bytes);
         let admitted_input_bytes = batch_input_bytes.saturating_add(source_bytes);
         if admitted_input_bytes > batch.max_input_bytes().get() {
             match (batch_entities, definition) {
-                // Substring writes bound each indexed value, not the row, so
-                // a step builds its first substring row alone whatever its
-                // size.
                 (0, super::TextLifecycleDefinition::Substring(_)) => {}
                 (0, super::TextLifecycleDefinition::Ranked(_)) => {
                     let blocker = if source_bytes > batch.max_input_bytes().get() {
@@ -2001,7 +2151,11 @@ async fn scan_partition_documents(
                             limit: batch.max_input_bytes().get(),
                         }
                     };
-                    return Ok(PartitionScanSelection::Blocked(blocker, Some(graph_read)));
+                    return Ok(PartitionScanSelection::Blocked {
+                        blocker,
+                        graph_read: Some(graph_read),
+                        source_bytes_read: batch_source_bytes_read,
+                    });
                 }
                 _ => {
                     exhausted = false;
@@ -2014,7 +2168,6 @@ async fn scan_partition_documents(
             entity_kind: key.entity.kind,
             entity_id: key.entity.id,
         };
-        // The largest value a substring document indexes.
         let mut substring_value_bytes = 0_u64;
         let document = match &graph_read.value {
             Some(value) if state.live => {
@@ -2044,28 +2197,27 @@ async fn scan_partition_documents(
                     }
                 };
                 let Some(document) = document else {
-                    return Ok(PartitionScanSelection::Blocked(
-                        invalid_source,
-                        Some(graph_read),
-                    ));
+                    return Ok(PartitionScanSelection::Blocked {
+                        blocker: invalid_source,
+                        graph_read: Some(graph_read),
+                        source_bytes_read: batch_source_bytes_read,
+                    });
                 };
                 document
             }
             Some(_) | None => None,
         };
-        // Writes refuse a substring value over the per-value limit, so only
-        // a row that predates the index can hold one; it blocks the build as
-        // its source scan does.
         if substring_value_bytes > super::substring::MAX_VALUE_BYTES {
-            return Ok(PartitionScanSelection::Blocked(
-                IndexOperationBlocker::OversizedEntity {
+            return Ok(PartitionScanSelection::Blocked {
+                blocker: IndexOperationBlocker::OversizedEntity {
                     entity_kind: key.entity.kind,
                     entity_id: key.entity.id,
                     observed: substring_value_bytes,
                     limit: super::substring::MAX_VALUE_BYTES,
                 },
-                Some(graph_read),
-            ));
+                graph_read: Some(graph_read),
+                source_bytes_read: batch_source_bytes_read,
+            });
         }
         // Dead states come only from builds that predate queued operations.
         let reconciliation = match definition {
@@ -2143,7 +2295,11 @@ async fn scan_partition_documents(
                         limit,
                     }
                 };
-                return Ok(PartitionScanSelection::Blocked(blocker, Some(graph_read)));
+                return Ok(PartitionScanSelection::Blocked {
+                    blocker,
+                    graph_read: Some(graph_read),
+                    source_bytes_read: batch_source_bytes_read,
+                });
             }
             Some(_) => {
                 exhausted = false;
@@ -2186,26 +2342,28 @@ async fn scan_partition_documents(
         .await?;
         let root_input_bytes = root.input_bytes();
         if root_input_bytes > batch.max_input_bytes().get() {
-            return Ok(PartitionScanSelection::Blocked(
-                IndexOperationBlocker::ManifestLimit {
+            return Ok(PartitionScanSelection::Blocked {
+                blocker: IndexOperationBlocker::ManifestLimit {
                     partition: TextPartition::Unpartitioned,
                     observed: root_input_bytes,
                     limit: batch.max_input_bytes().get(),
                 },
-                None,
-            ));
+                graph_read: None,
+                source_bytes_read: batch_source_bytes_read,
+            });
         }
         let root_output_operations = root.output_operations();
         let root_output_bytes = root.output_bytes();
         if root_output_bytes > batch.max_output_bytes().get() {
-            return Ok(PartitionScanSelection::Blocked(
-                IndexOperationBlocker::ManifestLimit {
+            return Ok(PartitionScanSelection::Blocked {
+                blocker: IndexOperationBlocker::ManifestLimit {
                     partition: TextPartition::Unpartitioned,
                     observed: root_output_bytes,
                     limit: batch.max_output_bytes().get(),
                 },
-                None,
-            ));
+                graph_read: None,
+                source_bytes_read: batch_source_bytes_read,
+            });
         }
         if root.requires_creation() {
             let counters = OperationCounters {
@@ -2234,6 +2392,7 @@ async fn scan_partition_documents(
                     cursor: progress.cursor.clone(),
                     counters,
                 })),
+                source_bytes_read: batch_source_bytes_read,
             });
         }
         batch_input_bytes = root_input_bytes;
@@ -2300,6 +2459,7 @@ async fn scan_partition_documents(
                 cursor: None,
                 counters: completed_counters,
             })),
+            source_bytes_read: batch_source_bytes_read,
         });
     };
     if documents.is_empty() {
@@ -2319,6 +2479,7 @@ async fn scan_partition_documents(
             empty_root,
             reconciliation,
             result: progressed_build(next),
+            source_bytes_read: batch_source_bytes_read,
         });
     }
     let Some(partition) = partition else {
@@ -2338,6 +2499,7 @@ async fn scan_partition_documents(
         documents,
         completed_cursor,
         completed_counters,
+        source_bytes_read: batch_source_bytes_read,
     }))
 }
 
@@ -2658,7 +2820,7 @@ async fn scan_source(
     limits: SearchIndexBatchLimits,
     document_limits: ActiveTextMutationLimits,
     scan_tuning: IndexLifecycleScanTuning,
-) -> Result<IndexOperationStepResult> {
+) -> Result<IndexOperationStepExecution> {
     let ValidatedDynamicIndexDefinition::Text(definition) = record.definition() else {
         return Err(corruption("text source scan loaded another family"));
     };
@@ -2673,12 +2835,18 @@ async fn scan_source(
     )
     .await?
     else {
-        return Ok(progressed_build(TextBuildStage::ScanPartitions(
-            initial_partition_scan(operation, scope, progress.counters)?,
+        return Ok(IndexOperationStepExecution::new(progressed_build(
+            TextBuildStage::ScanPartitions(initial_partition_scan(
+                operation,
+                scope,
+                progress.counters,
+            )?),
         )));
     };
     let mut batch_entities = 0_usize;
+    let mut batch_counted_entities = 0_usize;
     let mut batch_input_bytes = 0_u64;
+    let mut batch_source_bytes_read = 0_u64;
     let mut batch_output_operations = 0_u64;
     let mut batch_output_bytes = 0_u64;
     let mut cursor = progress.cursor.clone();
@@ -2687,64 +2855,105 @@ async fn scan_source(
     let mut exhausted = true;
     let mut scratch = property::view::Scratch::new();
 
-    // The label source takes at most `max_entities` ids, so its end ends
-    // the step.
+    const SCAN_PREFETCH_CHUNK: usize = 256;
+
+    enum PreparedChunkItem {
+        OversizedGraphRow {
+            row_key: Bytes,
+            entity_id: IndexEntityId,
+            graph_input_bytes: u64,
+        },
+        InvalidSource {
+            row_key: Bytes,
+            entity_id: IndexEntityId,
+        },
+        OversizedDocument {
+            row_key: Bytes,
+            entity_id: IndexEntityId,
+            observed: u64,
+            limit: u64,
+        },
+        NotIndexed {
+            complete_cursor: IndexCursor,
+            graph_input_bytes: u64,
+        },
+        Indexed {
+            row_key: Bytes,
+            complete_cursor: IndexCursor,
+            entity: IndexEntity,
+            partition: TextPartition,
+            contribution: Box<work::TextStatisticsContribution>,
+            state_key: Bytes,
+            applied_key: Bytes,
+            graph_input_bytes: u64,
+        },
+    }
+
+    let with_source_bytes = |result, source_bytes_read| {
+        IndexOperationStepExecution::new(result).with_resources(StepResourceUsage {
+            source_bytes_read,
+            ..StepResourceUsage::default()
+        })
+    };
+
     'scan_rows: loop {
-        let row = match rows.next().await? {
-            crate::index_lifecycle::label_source::LabelRead::Row(row) => row,
-            crate::index_lifecycle::label_source::LabelRead::Exhausted => break,
-            crate::index_lifecycle::label_source::LabelRead::Paused(paused) => {
-                cursor = Some(paused);
-                exhausted = false;
+        let mut chunk = Vec::with_capacity(SCAN_PREFETCH_CHUNK);
+        let mut chunk_graph_bytes = batch_input_bytes;
+        let mut source_ended = false;
+        let mut paused_cursor = None;
+
+        while chunk.len() < SCAN_PREFETCH_CHUNK {
+            let row = match rows.next().await? {
+                crate::index_lifecycle::label_source::LabelRead::Row(row) => row,
+                crate::index_lifecycle::label_source::LabelRead::Exhausted => {
+                    source_ended = true;
+                    break;
+                }
+                crate::index_lifecycle::label_source::LabelRead::Paused(paused) => {
+                    paused_cursor = Some(paused);
+                    break;
+                }
+            };
+            let entity_id = row.entity_id;
+            let graph_input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
+            batch_source_bytes_read = batch_source_bytes_read.saturating_add(graph_input_bytes);
+            if chunk_graph_bytes.saturating_add(graph_input_bytes) > limits.max_input_bytes().get()
+            {
+                chunk.push(PreparedChunkItem::OversizedGraphRow {
+                    row_key: row.key,
+                    entity_id,
+                    graph_input_bytes,
+                });
                 break;
             }
-        };
-        let entity_id = row.entity_id;
-        let graph_input_bytes = row.key.len().saturating_add(row.value.len()) as u64;
-        if batch_input_bytes.saturating_add(graph_input_bytes) > limits.max_input_bytes().get() {
-            if batch_entities == 0 {
-                transaction.get(&row.key).await?;
-                return Ok(IndexOperationStepResult::Blocked(
-                    IndexOperationBlocker::OversizedEntity {
-                        entity_kind: definition.element_kind(),
-                        entity_id,
-                        observed: graph_input_bytes,
-                        limit: limits.max_input_bytes().get(),
-                    },
-                ));
-            }
-            exhausted = false;
-            break;
-        }
-
-        let complete_cursor = IndexCursor::try_new(row.key.clone()).map_err(operation_error)?;
-        let mut staged = None;
-        'stage_entity: {
+            chunk_graph_bytes = chunk_graph_bytes.saturating_add(graph_input_bytes);
+            let complete_cursor = IndexCursor::try_new(row.key.clone()).map_err(operation_error)?;
             let projection = decode_source(definition, &row.value, &mut scratch)
                 .ok()
                 .and_then(|properties| super::projection::project(definition, &properties).ok());
             let (partition, text) = match projection {
-                Some(super::projection::TextSourceProjection::NotIndexed) => break 'stage_entity,
+                Some(super::projection::TextSourceProjection::NotIndexed) => {
+                    chunk.push(PreparedChunkItem::NotIndexed {
+                        complete_cursor,
+                        graph_input_bytes,
+                    });
+                    continue;
+                }
                 Some(super::projection::TextSourceProjection::Indexed { partition, text }) => {
                     (partition, text)
                 }
                 None => {
-                    transaction.get(&row.key).await?;
-                    return Ok(IndexOperationStepResult::Blocked(
-                        IndexOperationBlocker::InvalidSourceData {
-                            entity_kind: definition.element_kind(),
-                            entity_id,
-                        },
-                    ));
+                    chunk.push(PreparedChunkItem::InvalidSource {
+                        row_key: row.key,
+                        entity_id,
+                    });
+                    break;
                 }
             };
             let entity = IndexEntity {
                 kind: definition.element_kind(),
                 id: entity_id,
             };
-            // Queued publication later replaces this document with any
-            // admitted document of the entity in one epoch, so it must fit
-            // the same per-document share queue producers enforce.
             let analyzed = match super::active_batch::admit_document(
                 scope,
                 record,
@@ -2760,7 +2969,6 @@ async fn scan_source(
                     observed,
                     limit,
                 }) => {
-                    // The durable blocker has no resource field; name it here.
                     tracing::warn!(
                         operation_id = %operation.operation_id().as_uuid(),
                         entity_id = entity_id.get(),
@@ -2769,15 +2977,13 @@ async fn scan_source(
                         limit,
                         "text build blocked on a document over its per-document allowance"
                     );
-                    transaction.get(&row.key).await?;
-                    return Ok(IndexOperationStepResult::Blocked(
-                        IndexOperationBlocker::OversizedEntity {
-                            entity_kind: definition.element_kind(),
-                            entity_id,
-                            observed,
-                            limit,
-                        },
-                    ));
+                    chunk.push(PreparedChunkItem::OversizedDocument {
+                        row_key: row.key,
+                        entity_id,
+                        observed,
+                        limit,
+                    });
+                    break;
                 }
                 Err(error) => return Err(error),
             };
@@ -2786,46 +2992,7 @@ async fn scan_source(
                 partition.clone(),
                 &analyzed,
             )?;
-            let Some(statistics) = super::statistics::prepare_source_scan_in_batch(
-                transaction,
-                &statistics_batch,
-                scope,
-                operation.index_id(),
-                operation.generation(),
-                entity,
-                contribution,
-            )
-            .await?
-            else {
-                break 'stage_entity;
-            };
-            let statistics_input_bytes = statistics.rows().iter().fold(0_u64, |bytes, row| {
-                bytes
-                    .saturating_add(u64::try_from(row.key.len()).unwrap_or(u64::MAX))
-                    .saturating_add(
-                        row.observed
-                            .as_ref()
-                            .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX)),
-                    )
-            });
-            let entity_input_bytes = graph_input_bytes.saturating_add(statistics_input_bytes);
-            if batch_input_bytes.saturating_add(entity_input_bytes) > limits.max_input_bytes().get()
-            {
-                if batch_entities == 0 {
-                    transaction.get(&row.key).await?;
-                    return Ok(IndexOperationStepResult::Blocked(
-                        IndexOperationBlocker::OversizedEntity {
-                            entity_kind: definition.element_kind(),
-                            entity_id,
-                            observed: entity_input_bytes,
-                            limit: limits.max_input_bytes().get(),
-                        },
-                    ));
-                }
-                exhausted = false;
-                break 'scan_rows;
-            }
-            let key = scoped_index_key(
+            let state_key = scoped_index_key(
                 scope,
                 ScopedKey::TextEntityState(TextEntityStateKey {
                     root: TextManifestRootKey {
@@ -2844,134 +3011,317 @@ async fn scan_source(
                     entity,
                 }),
             );
-            if transaction.get(&key).await?.is_some()
-                || transaction.get(&applied_key).await?.is_some()
-            {
-                return Err(corruption(
-                    "text source checkpoint has pre-existing entity or applied state",
-                ));
+            chunk.push(PreparedChunkItem::Indexed {
+                row_key: row.key,
+                complete_cursor,
+                entity,
+                partition,
+                contribution: Box::new(contribution),
+                state_key,
+                applied_key,
+                graph_input_bytes,
+            });
+        }
+
+        if chunk.is_empty() {
+            if let Some(paused) = paused_cursor {
+                cursor = Some(paused);
+                exhausted = false;
             }
-            let value = encode_text_entity_state(&TextEntityStateValue {
-                index_id: operation.index_id(),
-                generation: operation.generation(),
-                partition: partition.clone(),
-                entity_kind: definition.element_kind(),
-                entity_id,
-                logical_version: TextLogicalVersion::initial(),
-                live: true,
-            });
-            let applied_value = encode_applied_state(&AppliedEntityStateValue {
-                index_id: operation.index_id(),
-                generation: operation.generation(),
-                entity_kind: definition.element_kind(),
-                entity_id,
-                state: AppliedFamilyState::Text(Some((partition, TextLogicalVersion::initial()))),
-            });
-            let state_output_bytes = u64::try_from(
-                key.len()
-                    .saturating_add(value.len())
-                    .saturating_add(applied_key.len())
-                    .saturating_add(applied_value.len()),
-            )
-            .unwrap_or(u64::MAX);
-            let statistics_output_operations = statistics
-                .rows()
-                .iter()
-                .filter(|row| row.replacement != row.observed)
-                .count();
-            let statistics_output_bytes = statistics.rows().iter().fold(0_u64, |bytes, row| {
-                if row.replacement == row.observed {
-                    return bytes;
+            break;
+        }
+
+        let mut stats_prefetch_keys = Vec::new();
+        let mut state_prefetch_keys = Vec::new();
+        for item in &chunk {
+            let PreparedChunkItem::Indexed {
+                entity,
+                partition,
+                contribution,
+                state_key,
+                applied_key,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            stats_prefetch_keys.push(super::statistics::marker_key(
+                scope,
+                operation.index_id(),
+                operation.generation(),
+                *entity,
+            ));
+            stats_prefetch_keys.push(super::statistics::corpus_key(
+                scope,
+                operation.index_id(),
+                operation.generation(),
+                partition,
+            ));
+            if let work::TextStatisticsContribution::Present { terms, .. } = contribution.as_ref() {
+                for term in terms {
+                    stats_prefetch_keys.push(super::statistics::term_key(
+                        scope,
+                        operation.index_id(),
+                        operation.generation(),
+                        partition,
+                        term,
+                    ));
                 }
-                bytes
-                    .saturating_add(u64::try_from(row.key.len()).unwrap_or(u64::MAX))
-                    .saturating_add(
-                        row.replacement
-                            .as_ref()
-                            .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX)),
-                    )
-            });
-            let entity_output_operations = 2_u64
-                .saturating_add(u64::try_from(statistics_output_operations).unwrap_or(u64::MAX));
-            let entity_output_bytes = state_output_bytes.saturating_add(statistics_output_bytes);
-            let output_operations =
-                batch_output_operations.saturating_add(entity_output_operations);
-            if output_operations > limits.max_output_operations().get()
-                || batch_output_bytes.saturating_add(entity_output_bytes)
-                    > limits.max_output_bytes().get()
-            {
-                if batch_entities == 0 {
-                    let (observed, limit) =
-                        if output_operations > limits.max_output_operations().get() {
-                            (output_operations, limits.max_output_operations().get())
-                        } else {
-                            (entity_output_bytes, limits.max_output_bytes().get())
-                        };
-                    transaction.get(&row.key).await?;
-                    return Ok(IndexOperationStepResult::Blocked(
-                        IndexOperationBlocker::OversizedEntity {
+            }
+            state_prefetch_keys.push(state_key.clone());
+            state_prefetch_keys.push(applied_key.clone());
+        }
+        statistics_batch
+            .prefetch(transaction, stats_prefetch_keys)
+            .await?;
+        let state_observations = if state_prefetch_keys.is_empty() {
+            Vec::new()
+        } else {
+            transaction.multi_get(&state_prefetch_keys).await?
+        };
+        let mut state_obs_iter = state_observations.into_iter();
+
+        for item in chunk {
+            match item {
+                PreparedChunkItem::OversizedGraphRow {
+                    row_key,
+                    entity_id,
+                    graph_input_bytes,
+                } => {
+                    if batch_entities == 0 {
+                        transaction.get(&row_key).await?;
+                        return Ok(with_source_bytes(
+                            IndexOperationStepResult::Blocked(
+                                IndexOperationBlocker::OversizedEntity {
+                                    entity_kind: definition.element_kind(),
+                                    entity_id,
+                                    observed: graph_input_bytes,
+                                    limit: limits.max_input_bytes().get(),
+                                },
+                            ),
+                            batch_source_bytes_read,
+                        ));
+                    }
+                    exhausted = false;
+                    break 'scan_rows;
+                }
+                PreparedChunkItem::InvalidSource { row_key, entity_id } => {
+                    transaction.get(&row_key).await?;
+                    return Ok(with_source_bytes(
+                        IndexOperationStepResult::Blocked(
+                            IndexOperationBlocker::InvalidSourceData {
+                                entity_kind: definition.element_kind(),
+                                entity_id,
+                            },
+                        ),
+                        batch_source_bytes_read,
+                    ));
+                }
+                PreparedChunkItem::OversizedDocument {
+                    row_key,
+                    entity_id,
+                    observed,
+                    limit,
+                } => {
+                    transaction.get(&row_key).await?;
+                    return Ok(with_source_bytes(
+                        IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
                             entity_kind: definition.element_kind(),
                             entity_id,
                             observed,
                             limit,
-                        },
+                        }),
+                        batch_source_bytes_read,
                     ));
                 }
-                exhausted = false;
-                break 'scan_rows;
+                PreparedChunkItem::NotIndexed {
+                    complete_cursor,
+                    graph_input_bytes,
+                } => {
+                    if batch_input_bytes.saturating_add(graph_input_bytes)
+                        > limits.max_input_bytes().get()
+                    {
+                        exhausted = false;
+                        break 'scan_rows;
+                    }
+                    batch_entities = batch_entities
+                        .checked_add(1)
+                        .ok_or_else(|| corruption("text batch entity count overflowed"))?;
+                    batch_counted_entities = batch_counted_entities
+                        .checked_add(1)
+                        .ok_or_else(|| corruption("text batch entity count overflowed"))?;
+                    batch_input_bytes =
+                        checked_add(batch_input_bytes, graph_input_bytes, "batch input bytes")?;
+                    cursor = Some(complete_cursor);
+                }
+                PreparedChunkItem::Indexed {
+                    row_key,
+                    complete_cursor,
+                    entity,
+                    partition,
+                    contribution,
+                    state_key,
+                    applied_key,
+                    graph_input_bytes,
+                } => {
+                    let pre_existing_state = state_obs_iter.next().flatten().is_some();
+                    let pre_existing_applied = state_obs_iter.next().flatten().is_some();
+                    let Some(statistics) = super::statistics::prepare_source_scan_in_batch(
+                        transaction,
+                        &statistics_batch,
+                        scope,
+                        operation.index_id(),
+                        operation.generation(),
+                        entity,
+                        *contribution,
+                    )
+                    .await?
+                    else {
+                        if batch_input_bytes.saturating_add(graph_input_bytes)
+                            > limits.max_input_bytes().get()
+                        {
+                            exhausted = false;
+                            break 'scan_rows;
+                        }
+                        batch_entities = batch_entities
+                            .checked_add(1)
+                            .ok_or_else(|| corruption("text batch entity count overflowed"))?;
+                        batch_input_bytes =
+                            checked_add(batch_input_bytes, graph_input_bytes, "batch input bytes")?;
+                        cursor = Some(complete_cursor);
+                        continue;
+                    };
+                    let (
+                        statistics_input_bytes,
+                        statistics_output_operations,
+                        statistics_output_bytes,
+                    ) = statistics_batch.incremental_measurements(&statistics);
+                    let entity_input_bytes =
+                        graph_input_bytes.saturating_add(statistics_input_bytes);
+                    if batch_input_bytes.saturating_add(entity_input_bytes)
+                        > limits.max_input_bytes().get()
+                    {
+                        if batch_entities == 0 {
+                            transaction.get(&row_key).await?;
+                            return Ok(with_source_bytes(
+                                IndexOperationStepResult::Blocked(
+                                    IndexOperationBlocker::OversizedEntity {
+                                        entity_kind: definition.element_kind(),
+                                        entity_id: entity.id,
+                                        observed: entity_input_bytes,
+                                        limit: limits.max_input_bytes().get(),
+                                    },
+                                ),
+                                batch_source_bytes_read,
+                            ));
+                        }
+                        exhausted = false;
+                        break 'scan_rows;
+                    }
+                    if pre_existing_state || pre_existing_applied {
+                        return Err(corruption(
+                            "text source checkpoint has pre-existing entity or applied state",
+                        ));
+                    }
+                    let value = encode_text_entity_state(&TextEntityStateValue {
+                        index_id: operation.index_id(),
+                        generation: operation.generation(),
+                        partition: partition.clone(),
+                        entity_kind: definition.element_kind(),
+                        entity_id: entity.id,
+                        logical_version: TextLogicalVersion::initial(),
+                        live: true,
+                    });
+                    let applied_value = encode_applied_state(&AppliedEntityStateValue {
+                        index_id: operation.index_id(),
+                        generation: operation.generation(),
+                        entity_kind: definition.element_kind(),
+                        entity_id: entity.id,
+                        state: AppliedFamilyState::Text(Some((
+                            partition,
+                            TextLogicalVersion::initial(),
+                        ))),
+                    });
+                    let state_output_bytes = u64::try_from(
+                        state_key
+                            .len()
+                            .saturating_add(value.len())
+                            .saturating_add(applied_key.len())
+                            .saturating_add(applied_value.len()),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let entity_output_operations =
+                        2_u64.saturating_add(statistics_output_operations);
+                    let entity_output_bytes =
+                        state_output_bytes.saturating_add(statistics_output_bytes);
+                    let output_operations =
+                        batch_output_operations.saturating_add(entity_output_operations);
+                    if output_operations > limits.max_output_operations().get()
+                        || batch_output_bytes.saturating_add(entity_output_bytes)
+                            > limits.max_output_bytes().get()
+                    {
+                        if batch_entities == 0 {
+                            let (observed, limit) =
+                                if output_operations > limits.max_output_operations().get() {
+                                    (output_operations, limits.max_output_operations().get())
+                                } else {
+                                    (entity_output_bytes, limits.max_output_bytes().get())
+                                };
+                            transaction.get(&row_key).await?;
+                            return Ok(with_source_bytes(
+                                IndexOperationStepResult::Blocked(
+                                    IndexOperationBlocker::OversizedEntity {
+                                        entity_kind: definition.element_kind(),
+                                        entity_id: entity.id,
+                                        observed,
+                                        limit,
+                                    },
+                                ),
+                                batch_source_bytes_read,
+                            ));
+                        }
+                        exhausted = false;
+                        break 'scan_rows;
+                    }
+                    batch_entities = batch_entities
+                        .checked_add(1)
+                        .ok_or_else(|| corruption("text batch entity count overflowed"))?;
+                    batch_counted_entities = batch_counted_entities
+                        .checked_add(1)
+                        .ok_or_else(|| corruption("text batch entity count overflowed"))?;
+                    batch_input_bytes =
+                        checked_add(batch_input_bytes, entity_input_bytes, "batch input bytes")?;
+                    batch_output_operations = checked_add(
+                        batch_output_operations,
+                        entity_output_operations,
+                        "batch output operations",
+                    )?;
+                    batch_output_bytes = checked_add(
+                        batch_output_bytes,
+                        entity_output_bytes,
+                        "batch output bytes",
+                    )?;
+                    writes.push((state_key, value));
+                    writes.push((applied_key, applied_value));
+                    statistics_batch.push(statistics)?;
+                    cursor = Some(complete_cursor);
+                }
             }
-            staged = Some((
-                key,
-                value,
-                applied_key,
-                applied_value,
-                statistics,
-                entity_input_bytes,
-                entity_output_operations,
-                entity_output_bytes,
-            ));
         }
 
-        batch_entities = batch_entities
-            .checked_add(1)
-            .ok_or_else(|| corruption("text batch entity count overflowed"))?;
-        let Some((
-            key,
-            value,
-            applied_key,
-            applied_value,
-            statistics,
-            entity_input_bytes,
-            entity_output_operations,
-            entity_output_bytes,
-        )) = staged
-        else {
-            batch_input_bytes =
-                checked_add(batch_input_bytes, graph_input_bytes, "batch input bytes")?;
-            cursor = Some(complete_cursor);
-            continue;
-        };
-        batch_input_bytes =
-            checked_add(batch_input_bytes, entity_input_bytes, "batch input bytes")?;
-        batch_output_operations = checked_add(
-            batch_output_operations,
-            entity_output_operations,
-            "batch output operations",
-        )?;
-        batch_output_bytes = checked_add(
-            batch_output_bytes,
-            entity_output_bytes,
-            "batch output bytes",
-        )?;
-        writes.push((key, value));
-        writes.push((applied_key, applied_value));
-        statistics_batch.push(statistics)?;
-        cursor = Some(complete_cursor);
+        if source_ended {
+            break;
+        }
+        if let Some(paused) = paused_cursor {
+            cursor = Some(paused);
+            exhausted = false;
+            break;
+        }
     }
     let counters = OperationCounters {
         entities: checked_add(
             progress.counters.entities,
-            batch_entities as u64,
+            batch_counted_entities as u64,
             "cumulative entities",
         )?,
         input_bytes: checked_add(
@@ -3002,9 +3352,11 @@ async fn scan_source(
     for (key, value) in writes {
         Mutation::put(transaction, key, value)?;
     }
-    statistics_batch.validate(transaction).await?;
-    statistics_batch.stage_validated(transaction)?;
-    Ok(progressed_build(next))
+    statistics_batch.stage_transaction_observed(transaction)?;
+    Ok(with_source_bytes(
+        progressed_build(next),
+        batch_source_bytes_read,
+    ))
 }
 
 /// Captures the exact maximal key for the partition-ordered staging keyspace.
@@ -3293,6 +3645,7 @@ mod tests {
     }
 }
 
+mod quiescent;
 mod substring;
 
 #[cfg(test)]

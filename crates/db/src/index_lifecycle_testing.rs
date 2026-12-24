@@ -429,6 +429,8 @@ pub struct LifecycleVectorPlanningUsage {
 pub struct LifecycleStepResourceUsage {
     /// Authoritative source entities admitted by the step.
     pub entities: u64,
+    /// Authoritative graph source bytes (key + value) read by the step.
+    pub source_bytes_read: u64,
     /// Source bytes admitted by the step.
     pub input_bytes: u64,
     /// Physical write/delete operations staged by the step.
@@ -474,7 +476,7 @@ pub struct LifecycleStepEvidence {
 
 const OPERATION_STAGE_COUNT: usize = 22;
 const LIFECYCLE_STAGE_COUNT: usize = OPERATION_STAGE_COUNT;
-const RESOURCE_FIELD_COUNT: usize = 12;
+const RESOURCE_FIELD_COUNT: usize = 13;
 const VECTOR_PLANNING_FIELD_COUNT: usize = 14;
 const WORKER_TASK_KIND_COUNT: usize = 3;
 const LATENCY_BUCKET_UPPER_MICROS: [u64; 8] =
@@ -768,6 +770,7 @@ fn saturating_atomic_add(value: &AtomicU64, increment: u64) {
 fn resource_values(resources: LifecycleStepResourceUsage) -> [u64; RESOURCE_FIELD_COUNT] {
     [
         resources.entities,
+        resources.source_bytes_read,
         resources.input_bytes,
         resources.output_operations,
         resources.output_bytes,
@@ -785,17 +788,18 @@ fn resource_values(resources: LifecycleStepResourceUsage) -> [u64; RESOURCE_FIEL
 fn resource_values_to_usage(values: [u64; RESOURCE_FIELD_COUNT]) -> LifecycleStepResourceUsage {
     LifecycleStepResourceUsage {
         entities: values[0],
-        input_bytes: values[1],
-        output_operations: values[2],
-        output_bytes: values[3],
-        vector_output_bytes: values[4],
-        text_artifact_bytes: values[5],
-        text_upload_bytes: values[6],
-        text_compaction_fan_in: values[7],
-        text_compaction_input_bytes: values[8],
-        text_temporary_bytes: values[9],
-        text_manifest_page_bytes: values[10],
-        text_manifest_root_bytes: values[11],
+        source_bytes_read: values[1],
+        input_bytes: values[2],
+        output_operations: values[3],
+        output_bytes: values[4],
+        vector_output_bytes: values[5],
+        text_artifact_bytes: values[6],
+        text_upload_bytes: values[7],
+        text_compaction_fan_in: values[8],
+        text_compaction_input_bytes: values[9],
+        text_temporary_bytes: values[10],
+        text_manifest_page_bytes: values[11],
+        text_manifest_root_bytes: values[12],
         vector_planning: LifecycleVectorPlanningUsage::default(),
     }
 }
@@ -1783,6 +1787,19 @@ impl HelixDB {
         )
         .await?
         .evidence;
+        self.inner
+            .index_capabilities
+            .stage_reports()
+            .observe_step(operation_id, committed);
+        if matches!(
+            committed.outcome,
+            outbox::CommittedOperationStep::Blocked | outbox::CommittedOperationStep::Completed
+        ) {
+            self.inner
+                .index_capabilities
+                .stage_reports()
+                .log_terminal(&claimed.record, committed.outcome);
+        }
         let outcome = match committed.outcome {
             outbox::CommittedOperationStep::Progressed => LifecycleStepOutcome::Progressed,
             outbox::CommittedOperationStep::TransientFailure => {
@@ -1922,6 +1939,7 @@ impl From<outbox::StepResourceUsage> for LifecycleStepResourceUsage {
     fn from(value: outbox::StepResourceUsage) -> Self {
         Self {
             entities: value.source_entities,
+            source_bytes_read: value.source_bytes_read,
             input_bytes: value.input_bytes,
             output_operations: value.physical_operations,
             output_bytes: value.output_bytes,

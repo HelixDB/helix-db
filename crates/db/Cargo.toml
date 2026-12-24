@@ -163,6 +163,10 @@ required-features = [
 ]
 
 [[bench]]
+name = "text_backfill_quiescent"
+harness = false
+
+[[bench]]
 name = "fts_prefilter"
 harness = false
 required-features = ["bench-internals"]
@@ -181,6 +185,10 @@ required-features = ["index-lifecycle-testing"]
 
 [[test]]
 name = "production_text_queue_contracts"
+required-features = ["index-lifecycle-testing"]
+
+[[test]]
+name = "text_backfill_quiescent"
 required-features = ["index-lifecycle-testing"]
 
 [[test]]

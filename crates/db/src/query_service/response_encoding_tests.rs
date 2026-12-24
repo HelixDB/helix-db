@@ -298,6 +298,7 @@ fn status_common() -> lifecycle::IndexOperationStatusCommon {
         },
         vector_build_path: None,
         vector_bulk_build: None,
+        stage_metrics: None,
     }
 }
 

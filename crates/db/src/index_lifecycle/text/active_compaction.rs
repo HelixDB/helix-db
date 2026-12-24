@@ -430,9 +430,17 @@ async fn commit_replacement(
     limits: TextBackfillCompactionLimits,
 ) -> Result<()> {
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    for (key, value) in selected.observations.iter().chain(&state_observations) {
-        if transaction.get(key).await? != *value {
-            return Ok(());
+    let mut observations =
+        Vec::with_capacity(selected.observations.len() + state_observations.len());
+    observations.extend(selected.observations.iter());
+    observations.extend(state_observations.iter());
+    for chunk in observations.chunks(STATE_BATCH_SIZE) {
+        let keys = chunk.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        let observed = transaction.multi_get(&keys).await?;
+        for ((_, expected), actual) in chunk.iter().zip(observed) {
+            if actual != *expected {
+                return Ok(());
+            }
         }
     }
     let selected_indices = selected
