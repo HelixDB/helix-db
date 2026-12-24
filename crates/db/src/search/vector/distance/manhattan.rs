@@ -1,7 +1,5 @@
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
-
 use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
     distance::{ActiveVectorSemantics, Distance},
@@ -18,8 +16,7 @@ use crate::search::vector::{
 pub enum Manhattan {}
 
 /// The header of Manhattan item nodes.
-#[repr(C)]
-#[derive(Pod, Zeroable, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct NodeHeaderManhattan {
     /// An extra constant term to determine the offset of the plane
     bias: f32,
@@ -44,6 +41,10 @@ impl Distance for Manhattan {
 
     fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderManhattan { bias: 0.0 }
+    }
+
+    fn stored_header(header: &Self::Header) -> f32 {
+        header.bias
     }
 
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32 {

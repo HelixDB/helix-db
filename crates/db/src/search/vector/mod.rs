@@ -774,11 +774,22 @@ pub(crate) fn select_diverse<'a, D: Distance>(
 // Serialization helpers
 // =============================================================================
 
-/// Serialize an Item<D> (header + vector)
+/// Encodes an item as its stored row: the value its kernel stores in the
+/// header, then the vector's components, each a little-endian `f32`.
+///
+/// ```
+/// use db::search::vector::distance::{Cosine, Euclidean};
+/// use db::search::vector::{encode_item, Item};
+///
+/// let stored = |values: [f32; 3]| values.map(f32::to_le_bytes).concat();
+/// // A cosine row starts with the vector's norm, the others with a zero bias.
+/// let cosine = encode_item(&Item::<Cosine>::new(vec![3.0, 4.0]));
+/// assert_eq!(cosine.as_ref(), stored([5.0, 3.0, 4.0]));
+/// let euclidean = encode_item(&Item::<Euclidean>::new(vec![3.0, 4.0]));
+/// assert_eq!(euclidean.as_ref(), stored([0.0, 3.0, 4.0]));
+/// ```
 pub fn encode_item<D: Distance>(item: &Item<D>) -> Bytes {
-    use bytemuck::bytes_of;
-
-    vector_values::item::encode_item_parts(bytes_of(&item.header), item.vector.as_bytes())
+    vector_values::item::encode_item_row(D::stored_header(&item.header), item.vector.as_bytes())
 }
 
 /// Decodes a borrowed current-format item under an authoritative dimension.
@@ -795,28 +806,28 @@ pub(crate) fn decode_item_borrowed<'a, D: Distance>(
     data: &'a [u8],
     expected_dimension: VectorDimension,
 ) -> Result<Item<'a, D>, VectorItemDecodeError> {
-    use bytemuck::pod_read_unaligned;
+    use vector_values::item::{VectorItemRow, VectorItemRowError, HEADER_LEN};
 
-    let header_size = std::mem::size_of::<D::Header>();
-
-    let parts = vector_values::item::split_item_parts(data, header_size).map_err(|_| {
-        VectorItemDecodeError::HeaderTooShort {
-            expected: header_size,
-            actual: data.len(),
-        }
+    let row = VectorItemRow::decode(data).map_err(|error| match error {
+        VectorItemRowError::HeaderTooShort { actual } => VectorItemDecodeError::HeaderTooShort {
+            expected: HEADER_LEN,
+            actual,
+        },
+        VectorItemRowError::PartialComponent { rem } => VectorItemDecodeError::InvalidPayload(
+            unaligned_vector::SizeMismatch { rem }.to_string(),
+        ),
     })?;
 
-    // Deserialize header
-    let header = pod_read_unaligned::<D::Header>(parts.header());
-
-    let vector = unaligned_vector::UnalignedVector::from_bytes(parts.payload())
-        .map_err(|error| VectorItemDecodeError::InvalidPayload(error.to_string()))?;
-
+    // A decoded row's payload holds whole components.
+    let vector = std::borrow::Cow::Borrowed(
+        unaligned_vector::UnalignedVector::from_bytes_unchecked(row.payload()),
+    );
     let vector = ValidatedMetricVector::try_new(vector, D::SEMANTICS.metric(), expected_dimension)?
         .into_values();
 
-    let expected_header = D::new_header(&vector);
-    if bytemuck::bytes_of(&header) != bytemuck::bytes_of(&expected_header) {
+    // Compared by bits, as the stored bytes are: `-0.0` is not the zero bias.
+    let header = D::new_header(&vector);
+    if D::stored_header(&header).to_bits() != row.header().to_bits() {
         return Err(VectorItemDecodeError::HeaderMismatch);
     }
 
@@ -1080,8 +1091,8 @@ mod tests {
                 .unwrap();
 
         assert_eq!(
-            bytemuck::bytes_of(&decoded.header),
-            bytemuck::bytes_of(&item.header)
+            distance::Cosine::stored_header(&decoded.header).to_bits(),
+            distance::Cosine::stored_header(&item.header).to_bits()
         );
         assert_eq!(decoded.vector.as_bytes(), item.vector.as_bytes());
     }
@@ -1119,9 +1130,9 @@ mod tests {
         ));
 
         let mut non_finite = encoded.to_vec();
-        let header_size = core::mem::size_of::<<distance::Cosine as Distance>::Header>();
-        non_finite[header_size..header_size + core::mem::size_of::<f32>()]
-            .copy_from_slice(&f32::NAN.to_ne_bytes());
+        let first_component = vector_values::item::HEADER_LEN
+            ..vector_values::item::HEADER_LEN + vector_values::item::COMPONENT_LEN;
+        non_finite[first_component].copy_from_slice(&f32::NAN.to_ne_bytes());
         assert!(matches!(
             decode_item::<distance::Cosine>(&non_finite, dimension),
             Err(VectorItemDecodeError::InvalidVector(
