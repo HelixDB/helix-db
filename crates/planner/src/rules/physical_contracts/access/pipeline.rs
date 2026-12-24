@@ -126,6 +126,9 @@ pub(in crate::rules) fn access_pipeline_physical_contract(
     let access = access_path_contract_with_demand(pipeline.access(), demand_limit, storage, stats);
     let first = access_pipeline_op(pipeline.access(), access.access);
     let mut rest = Vec::new();
+    // Lowering only drops a sort of several rows the access itself reads in
+    // order: an earlier sort of the same keys does not make the access ordered.
+    let access_ordering = access.delivered.ordering.clone();
     let mut delivered = access.delivered;
     let mut rows = access.estimated_rows;
     let mut total_cost = access.cost;
@@ -141,8 +144,12 @@ pub(in crate::rules) fn access_pipeline_physical_contract(
                         .cardinality
                         .upper()
                         .is_some_and(|upper| upper <= 1)
-                        || delivered.ordering.satisfies(
-                            &properties::RequiredOrdering::ByKeys(ordering.clone()),
+                        || [&delivered.ordering, &access_ordering].into_iter().all(
+                            |delivered| {
+                                delivered.satisfies(&properties::RequiredOrdering::ByKeys(
+                                    ordering.clone(),
+                                ))
+                            },
                         )) =>
             {
                 physical_op = physical::PhysicalPipelineOp::OrderSatisfiedByAccess {

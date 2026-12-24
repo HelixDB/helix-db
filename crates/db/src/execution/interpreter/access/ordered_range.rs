@@ -193,7 +193,8 @@ impl OrderedRangeRows {
                     };
                 }
                 Phase::IndexedThenMissing { cursor, emitted } => {
-                    if let Some(id) = ctx.next_range_cursor(cursor).await? {
+                    let cursor_demand = demand.and_then(core::num::NonZeroUsize::new);
+                    if let Some(id) = ctx.next_range_cursor(cursor, cursor_demand).await? {
                         emitted.insert(id);
                         return Ok(Some(ExecutionRow::current(kv::element_ref(
                             self.keyspace,
@@ -283,7 +284,8 @@ impl OrderedRangeRows {
                     pending.extend(verified);
                 }
                 Phase::IndexedOnly { cursor } => {
-                    let Some(id) = ctx.next_range_cursor(cursor).await? else {
+                    let cursor_demand = demand.and_then(core::num::NonZeroUsize::new);
+                    let Some(id) = ctx.next_range_cursor(cursor, cursor_demand).await? else {
                         self.phase = Phase::Done;
                         return Ok(None);
                     };

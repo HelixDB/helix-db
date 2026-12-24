@@ -105,8 +105,6 @@ pub enum KnownRuleId {
     SeedRootIndexDdl,
     /// Implement root shortest path.
     SeedRootShortestPath,
-    /// Collapse root control flow with statically empty input.
-    RootControlFlowEmpty,
     /// Push access-filter rewrites through root-stream wrappers.
     RootStreamAccessRewrite,
     /// Implement root branch control flow.

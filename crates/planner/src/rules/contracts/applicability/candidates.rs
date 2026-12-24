@@ -38,18 +38,6 @@ pub(crate) fn access_path_has_contradiction_candidate(access_path: &logical::Acc
     access::access_path_has_contradiction_proof_candidate(access_path)
 }
 
-pub(crate) fn root_branch_has_empty_input(branch: &logical::RootBranch) -> bool {
-    logical_expr_is_direct_empty_access(branch.input())
-}
-
-pub(crate) fn root_repeat_has_empty_input(repeat: &logical::RootRepeat) -> bool {
-    logical_expr_is_direct_empty_access(repeat.input())
-}
-
-fn logical_expr_is_direct_empty_access(expr: &logical::LogicalExpr) -> bool {
-    matches!(expr, logical::LogicalExpr::AccessPath(access) if access.is_direct_empty())
-}
-
 pub(crate) fn access_filter_has_simplification_candidate(filter: &logical::AccessFilter) -> bool {
     let predicate = filter.predicate().as_ref();
     filter.access().is_direct_empty()

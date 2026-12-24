@@ -27,8 +27,10 @@
 //!   its pair rows [`BATCH_ROWS`] at a time, in parent order, and stops at
 //!   the first parent whose edge IDs pass the bound. The rows of parents past
 //!   either bound are read again by the next batch.
-//! - Under a row-memory budget every batch holds one parent, so the cursor
-//!   holds one parent's rows at a time.
+//! - Under a row-memory budget that charges memory every batch holds one
+//!   parent, so the cursor holds one parent's rows at a time. A
+//!   [reads-only](crate::query_resources::Budget::reads_only) budget batches
+//!   as no budget does.
 //! - The batches share one [`Scans`]: once a batch's scan of nearby rows costs
 //!   more than point gets would, the later batches read by point gets.
 //! - Errors keep their per-parent order: rows of the parents before the first
@@ -179,7 +181,8 @@ impl<'a> Expand<'a> {
             "a batch expands its first parent and no parent it does not hold"
         );
         let mut past = batch.split_off(expanded.len());
-        self.batch_rows = match ctx.row_memory {
+        // A reads-only budget charges nothing, so it batches as no budget does.
+        self.batch_rows = match ctx.row_memory.as_ref().filter(|budget| budget.is_metered()) {
             Some(_) => 1,
             None if past.is_empty() => self.batch_rows.saturating_mul(2).min(BATCH_ROWS),
             None => batch.len(),

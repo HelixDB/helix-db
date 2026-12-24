@@ -189,12 +189,14 @@ fn root_pipeline_count(
     pipeline: &logical::RootPipeline,
     rule: &optimizer::RuleInput<'_>,
 ) -> Result<exec::ExecCountPlan, RuleRejection> {
-    let (prefix, window) = trailing_count_window(pipeline.ops())?;
     let cursor = match pipeline.input() {
         logical::RootStream::Access(access) => access_stream_cursor(access, rule)?,
         logical::RootStream::VariableSource(source) => exec::ExecCountCursorPlan::RuntimeInput(
             exec::ExecRuntimeInputPlan::Variable(source.variable().clone()),
         ),
+        // Only a cursor with no input rows reads its own source. Any other
+        // count reads the rows of the whole pipeline, which has already run
+        // every step, so it counts them as they are.
         logical::RootStream::Mutation(_)
         | logical::RootStream::Branch(_)
         | logical::RootStream::Repeat(_)
@@ -203,8 +205,13 @@ fn root_pipeline_count(
         | logical::RootStream::Project(_)
         | logical::RootStream::Cardinality(_)
         | logical::RootStream::Aggregate(_)
-        | logical::RootStream::VariableWrite(_) => exec::ExecCountCursorPlan::InputRows,
+        | logical::RootStream::VariableWrite(_) => {
+            return Ok(exec::ExecCountPlan::InputRows {
+                window: exec::ExecCountWindowPlan::identity(),
+            });
+        }
     };
+    let (prefix, window) = trailing_count_window(pipeline.ops())?;
     let cursor = fold_cursor(cursor, prefix)?;
     Ok(exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
         cursor,
@@ -258,16 +265,7 @@ fn trailing_count_window(
 ) -> Result<(&[logical::StreamPipelineOp], exec::ExecCountWindowPlan), RuleRejection> {
     let suffix_start = ops
         .iter()
-        .rposition(|op| {
-            !matches!(
-                op,
-                logical::StreamPipelineOp::Window { .. }
-                    | logical::StreamPipelineOp::Limit { .. }
-                    | logical::StreamPipelineOp::Skip { .. }
-                    | logical::StreamPipelineOp::Range { .. }
-                    | logical::StreamPipelineOp::Order { .. }
-            )
-        })
+        .rposition(|op| !op.ends_as_count_window())
         .map_or(0, |position| position.saturating_add(1));
     let window = ops[suffix_start..]
         .iter()
@@ -3656,19 +3654,17 @@ mod tests {
             ),
         )
         .unwrap();
-        let [plan] = plans(apply(
-            logical::RootStream::Access(logical::AccessStream::Pipeline(positioned)),
-            context::ParamBindings::default(),
-            BTreeSet::new(),
-        ))
-        .try_into()
-        .unwrap();
+        // The filter reads the rows the limit keeps, so the count counts the
+        // IDs the query's own plan returns.
         assert!(matches!(
-            plan,
-            exec::ExecCountPlan::Stream(exec::ExecCountStreamPlan {
-                cursor: exec::ExecCountCursorPlan::Filter { input, .. },
-                ..
-            }) if matches!(input.as_ref(), exec::ExecCountCursorPlan::Window { .. })
+            plans(apply(
+                logical::RootStream::Access(logical::AccessStream::Pipeline(positioned)),
+                context::ParamBindings::default(),
+                BTreeSet::new(),
+            ))
+            .as_slice(),
+            [exec::ExecCountPlan::InputScalars { window }]
+                if *window == exec::ExecCountWindowPlan::identity()
         ));
 
         let distinct = logical::AccessDistinct::new(node_path(ir::NodeAccessPlan::AllScan));

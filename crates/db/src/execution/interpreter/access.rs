@@ -22,8 +22,7 @@ pub(in crate::execution::interpreter) use ordered_range::OrderedRangeRows;
 pub(in crate::execution::interpreter) use restricted_vector::IdSetVectorSearch;
 pub(in crate::execution::interpreter) use search::{run_blocking, PendingSets, SearchReadLimit};
 pub(in crate::execution::interpreter) use secondary_set::{
-    intersection, union, LabelVerifiedLeaf, OrderedFilters, OrderedResidual, SharedIndexReads,
-    PARALLEL_INDEX_READS,
+    intersection, union, LabelVerifiedLeaf, OrderedFilters, OrderedResidual, PARALLEL_INDEX_READS,
 };
 #[cfg(test)]
 pub(crate) use substring::SubstringCandidateSource;
