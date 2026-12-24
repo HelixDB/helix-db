@@ -34,6 +34,7 @@ fn validate_ast_context(root: &AstNode, scope: NativeAstScope) -> Result<(), err
         | AstNode::HybridSearchEdges { .. }
         | AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
+        | AstNode::GetIndexBuild { .. }
         | AstNode::GetIndexOperation { .. }
         | AstNode::RetryIndexOperation { .. }
         | AstNode::AbortIndexOperation { .. }
@@ -232,6 +233,7 @@ fn validate_after_bind_with_context(
         | AstNode::HybridSearchEdges { .. } => Ok(BindState::unbound(BoundCurrentKind::Edge)),
         AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
+        | AstNode::GetIndexBuild { .. }
         | AstNode::GetIndexOperation { .. }
         | AstNode::RetryIndexOperation { .. }
         | AstNode::AbortIndexOperation { .. }

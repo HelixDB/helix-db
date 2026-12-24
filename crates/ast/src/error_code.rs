@@ -39,7 +39,8 @@ pub enum QueryErrorCode {
     /// Reserved. A query that reads an unbound parameter fails with
     /// [`Self::UnboundParameter`] when it runs.
     MissingPlanningEqualityParameter,
-    /// A bound equality parameter cannot be represented by an index literal.
+    /// Reserved. A query whose equality parameter holds a value no index can
+    /// represent matches the rows equal to it, which may be none.
     UnsupportedPlanningEqualityParameter,
     /// A search tenant was supplied for an unscoped index, or a hybrid
     /// search's indexes do not share one tenant scope.
