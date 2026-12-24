@@ -92,13 +92,27 @@ impl Lease {
         )
     }
 
-    /// Wait until no other live migrator owns `state_key`, then take it.
-    pub async fn acquire(sink: &Sink, state_key: &str) -> anyhow::Result<Self> {
+    /// Stop promptly while a different owner is live. Once we issue a
+    /// conditional take, finish confirming it so our caller can release it.
+    pub async fn acquire(
+        sink: &Sink,
+        state_key: &str,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<Option<Self>> {
         let owner = Self::new_owner();
+        let mut delay = Duration::ZERO;
         loop {
-            let response = sink
-                .send_unfenced(&requests::read_lease(state_key), false)
-                .await?;
+            let response = tokio::select! {
+                biased;
+                Ok(_) = stop.wait_for(|stop| *stop) => return Ok(None),
+                result = async {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    sink.send_unfenced(&requests::read_lease(state_key), false).await
+                } => result?,
+            };
+            delay = Duration::ZERO;
             let row = response["heartbeat"]
                 .as_array()
                 .and_then(|rows| rows.first());
@@ -126,7 +140,7 @@ impl Lease {
                         wait = ?(TAKEOVER_AFTER - age),
                         "waiting for the previous migrator's lease to expire"
                     );
-                    tokio::time::sleep(RENEW_EVERY).await;
+                    delay = RENEW_EVERY.min(TAKEOVER_AFTER - age);
                     continue;
                 }
                 Some((holder, age)) => {
@@ -146,7 +160,7 @@ impl Lease {
                 // Two first takes created the same lease node: the other won.
                 Err(err) if err.code() == Some("unique_constraint_violation") => {
                     tracing::info!("another migrator took the lease first");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    delay = Duration::from_secs(1);
                     continue;
                 }
                 Err(err) => return Err(err.into()),
@@ -167,7 +181,7 @@ impl Lease {
                 match lease.renew(sink).await {
                     Ok(()) => {
                         tracing::info!(owner = %lease.owner, "lease acquired");
-                        return Ok(lease);
+                        return Ok(Some(lease));
                     }
                     Err(LeaseError::Lost) => break,
                     Err(err) if started.elapsed() < sink.config().retry_budget => {
