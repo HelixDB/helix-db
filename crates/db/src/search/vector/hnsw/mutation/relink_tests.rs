@@ -18,6 +18,7 @@ use slatedb::{DbReadOps, IsolationLevel};
 
 use super::*;
 use crate::search::vector::distance::{Cosine, Euclidean};
+use crate::search::vector::test_support;
 use crate::search::vector::VectorIndexConfig;
 
 /// First ID of nodes that appear in rows but have no vector.
@@ -170,9 +171,7 @@ async fn reference_relink_neighbor<D: Distance>(
         )?;
     }
 
-    index
-        .stage_neighbors_for_mutation(txn, layer, neighbor_id, &current_neighbors, mutation_cache)
-        .await?;
+    index.stage_neighbors_for_mutation(layer, neighbor_id, &current_neighbors, mutation_cache)?;
     for &new_neighbor_id in &current_neighbors {
         if old_neighbors.contains(&new_neighbor_id) {
             continue;
@@ -190,15 +189,12 @@ async fn reference_relink_neighbor<D: Distance>(
                 .get_item_for_layer_cached(txn, layer, new_neighbor_id, mutation_cache)
                 .await?
             else {
-                index
-                    .stage_neighbors_for_mutation(
-                        txn,
-                        layer,
-                        new_neighbor_id,
-                        &reverse_neighbors,
-                        mutation_cache,
-                    )
-                    .await?;
+                index.stage_neighbors_for_mutation(
+                    layer,
+                    new_neighbor_id,
+                    &reverse_neighbors,
+                    mutation_cache,
+                )?;
                 continue;
             };
             let mut reverse_distances = Vec::new();
@@ -225,15 +221,12 @@ async fn reference_relink_neighbor<D: Distance>(
                 maximum_neighbors,
             )?;
         }
-        index
-            .stage_neighbors_for_mutation(
-                txn,
-                layer,
-                new_neighbor_id,
-                &reverse_neighbors,
-                mutation_cache,
-            )
-            .await?;
+        index.stage_neighbors_for_mutation(
+            layer,
+            new_neighbor_id,
+            &reverse_neighbors,
+            mutation_cache,
+        )?;
     }
     Ok(())
 }
@@ -281,11 +274,11 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
     let limit = |layer: u16| if layer == 0 { layer0_limit } else { m };
 
     let db = open_db(&format!("relink-parity-{seed}")).await;
-    let index = VectorIndex::<D>::new("relink-parity");
+    let index = test_support::index::<D>("relink-parity", dimension);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", dimension)
                 .with_m(m)
                 .with_m0(layer0_limit)
@@ -306,14 +299,7 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
             1..=2 => 1,
             _ => 0,
         };
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
     }
@@ -348,8 +334,15 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
     let reference_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let hydrated = MeasuredVectorTransaction::new(&hydrated_txn);
     let reference = MeasuredVectorTransaction::new(&reference_txn);
-    let mut hydrated_cache = MutationOpCache::<D>::with_degree_limits(layer0_limit, m).unwrap();
-    let mut reference_cache = MutationOpCache::<D>::with_degree_limits(layer0_limit, m).unwrap();
+    let identity = index.build_session_identity().unwrap().clone();
+    let mut hydrated_session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 34).unwrap());
+    let mut reference_session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 34).unwrap());
+    let mut hydrated_cache = hydrated_session
+        .take_cache(&identity, layer0_limit, m)
+        .unwrap();
+    let mut reference_cache = reference_session
+        .take_cache(&identity, layer0_limit, m)
+        .unwrap();
     let deletions = rng.random_range(1..=3);
     for target in sample(&mut rng, &real, deletions) {
         for layer in (0..=TOP_LAYER).rev() {
@@ -384,14 +377,10 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
             );
         }
     }
-    index
-        .flush_mutation_cache(&reference, &mut reference_cache)
-        .await
-        .unwrap();
-    index
-        .flush_mutation_cache(&hydrated, &mut hydrated_cache)
-        .await
-        .unwrap();
+    reference_session.restore_cache(identity.clone(), reference_cache);
+    reference_session.flush_all(&reference).unwrap();
+    hydrated_session.restore_cache(identity, hydrated_cache);
+    hydrated_session.flush_all(&hydrated).unwrap();
     let actual = all_rows(&hydrated_txn).await;
     let expected = all_rows(&reference_txn).await;
     let first_difference = actual
@@ -429,11 +418,11 @@ async fn upper_layer_fixture(
     rows: &[(NodeId, &[NodeId])],
 ) -> (slatedb::Db, VectorIndex<Cosine>) {
     let db = open_db(name).await;
-    let index = VectorIndex::<Cosine>::new(name);
+    let index = test_support::index::<Cosine>(name, 2);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 2)
                 .with_m(2)
                 .with_m0(4)
@@ -443,14 +432,7 @@ async fn upper_layer_fixture(
         .unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     for (node_id, vector) in nodes {
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                *node_id,
-                vector,
-                VectorInsertContract::Upsert,
-                Some(1),
-            )
+        test_support::upsert(&index, &measured, *node_id, vector, Some(1))
             .await
             .unwrap();
     }
@@ -474,7 +456,9 @@ async fn relink_reads_no_candidate_when_no_source_has_an_item() {
     .await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
+    let identity = index.build_session_identity().unwrap().clone();
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 34).unwrap());
+    let mut cache = session.take_cache(&identity, 4, 2).unwrap();
 
     let outgoing = index
         .delete_from_layer(
@@ -492,10 +476,8 @@ async fn relink_reads_no_candidate_when_no_source_has_an_item() {
     assert_eq!(outgoing, vec![50]);
     assert!(cache.item_is_known_absent(1, 50));
     assert!(!cache.items.contains_key(&(1, 3)));
-    index
-        .flush_mutation_cache(&measured, &mut cache)
-        .await
-        .unwrap();
+    session.restore_cache(identity, cache);
+    session.flush_all(&measured).unwrap();
     assert_eq!(
         index.load_upper_neighbors(&txn, 1, 50).await.unwrap(),
         Some(vec![3])
@@ -514,7 +496,9 @@ async fn relink_skips_candidates_without_an_item() {
     .await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
+    let identity = index.build_session_identity().unwrap().clone();
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 34).unwrap());
+    let mut cache = session.take_cache(&identity, 4, 2).unwrap();
 
     let candidates = index
         .load_relink_candidates(&measured, 1, &HashSet::from([2, 3, 60]), &mut cache)
@@ -537,10 +521,8 @@ async fn relink_skips_candidates_without_an_item() {
         )
         .await
         .unwrap();
-    index
-        .flush_mutation_cache(&measured, &mut cache)
-        .await
-        .unwrap();
+    session.restore_cache(identity, cache);
+    session.flush_all(&measured).unwrap();
     // Node 2 keeps its surviving dangling edge but links only node 3 anew.
     assert_eq!(
         index.load_upper_neighbors(&txn, 1, 2).await.unwrap(),

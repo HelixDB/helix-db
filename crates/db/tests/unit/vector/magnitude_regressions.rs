@@ -10,7 +10,6 @@ use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, DbReadOps, IsolationLevel};
 
 use super::distance::{Cosine, Distance, Euclidean, Manhattan};
-use super::hnsw::mutation::VectorInsertContract;
 use super::magnitude_oracle;
 use super::storage::{
     LegacyVectorValidationMode, LegacyVectorValidationOutcome, VectorRowKeyspace, VectorRows,
@@ -43,13 +42,13 @@ async fn create_index<D: Distance>(name: &str) -> (Db, VectorIndex<D>) {
     let db = Db::open(name, Arc::new(InMemory::new()))
         .await
         .expect("magnitude fixture database opens");
-    let index = VectorIndex::<D>::new(format!("{name}-index"));
+    let index = test_support::index::<D>(format!("{name}-index"), DIMENSION);
     let transaction = db
         .begin(IsolationLevel::Snapshot)
         .expect("magnitude fixture create transaction opens");
     index
-        .create(
-            &transaction,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&transaction),
             VectorIndexConfig::new(index.name(), "embedding", DIMENSION),
         )
         .await
@@ -70,10 +69,15 @@ async fn insert_committed<D: Distance>(
     let transaction = db
         .begin(IsolationLevel::Snapshot)
         .expect("magnitude fixture insert transaction opens");
-    index
-        .insert(&transaction, entity_id, vector)
-        .await
-        .expect("magnitude fixture vector inserts");
+    test_support::upsert(
+        index,
+        &MeasuredVectorTransaction::new(&transaction),
+        entity_id,
+        vector,
+        None,
+    )
+    .await
+    .expect("magnitude fixture vector inserts");
     transaction
         .commit()
         .await
@@ -424,7 +428,14 @@ async fn exercise_mutation_rejection<D: Distance>(
     let before = namespace_rows(&db, base_index.row_keyspace()).await;
     let index = VectorIndex::<D>::new(base_index.name());
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let result = index.insert(&transaction, 1, &[outside, 0.0]).await;
+    let result = test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&transaction),
+        1,
+        &[outside, 0.0],
+        None,
+    )
+    .await;
     let staged = namespace_rows(&transaction, index.row_keyspace()).await;
     transaction.rollback();
     let durable_after = namespace_rows(&db, index.row_keyspace()).await;
@@ -453,15 +464,7 @@ async fn exercise_mutation_rejection<D: Distance>(
     let index = VectorIndex::<D>::new(base_index.name());
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    let result = index
-        .insert_with_measured_transaction(
-            &measured,
-            2,
-            &[outside, 0.0],
-            VectorInsertContract::Upsert,
-            Some(0),
-        )
-        .await;
+    let result = test_support::upsert(&index, &measured, 2, &[outside, 0.0], Some(0)).await;
     let staged = namespace_rows(&transaction, index.row_keyspace()).await;
     let measurement = measured.measurement().unwrap();
     transaction.rollback();

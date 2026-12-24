@@ -632,8 +632,8 @@ mod tests {
         let index = VectorIndex::<D>::from_generation(&generation);
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(
                     &target.definition,
                     generation.physical_name(),
@@ -898,8 +898,8 @@ mod tests {
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(
                     &target.definition,
                     generation.physical_name(),
@@ -1204,8 +1204,8 @@ mod tests {
         let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(
                     &target.definition,
                     generation.physical_name(),

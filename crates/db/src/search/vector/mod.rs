@@ -128,6 +128,8 @@ mod result;
 pub mod simhash;
 pub mod spaces;
 mod storage;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod unaligned_vector;
 
 use std::num::NonZeroUsize;
@@ -148,7 +150,6 @@ pub(crate) use access::read_view::VectorReadView;
 pub(crate) use benchmarks::{
     observe_retained_payload as observe_benchmark_retained_payload,
     record_cache_stats as record_benchmark_cache_stats, record_delete as record_benchmark_delete,
-    record_dirty_neighbor_flush as record_benchmark_dirty_neighbor_flush,
     record_multi_get as record_benchmark_multi_get, record_point_get as record_benchmark_point_get,
     record_put as record_benchmark_put, record_scan as record_benchmark_scan,
     reset as reset_benchmark_telemetry, snapshot as benchmark_telemetry_snapshot,

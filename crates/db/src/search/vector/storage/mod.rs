@@ -47,7 +47,7 @@ use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
 // Legacy item validation delegates metric semantics to the central decoder.
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(test)]
 use super::index_id_from_name;
 use super::{
     decode_item_borrowed, decode_metadata, encode_metadata, Distance, MeasuredVectorTransaction,
@@ -173,7 +173,7 @@ impl VectorRowKeyspace {
     /// Derivation inside this constructor, together with private fields,
     /// prevents a full name and its persisted `u64` namespace from disagreeing
     /// at any storage call site.
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(test)]
     pub(crate) fn new(physical_name: String, scope: DataScope) -> Self {
         let index_id = index_id_from_name(&physical_name);
         Self {

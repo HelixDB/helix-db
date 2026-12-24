@@ -1436,8 +1436,8 @@ mod tests {
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("create transaction opens");
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(&definition, validated.physical_name()),
             )
             .await
@@ -1447,10 +1447,15 @@ mod tests {
             let insert = db
                 .begin(IsolationLevel::SerializableSnapshot)
                 .expect("insert transaction opens");
-            index
-                .insert(&insert, *entity_id, vector)
-                .await
-                .expect("legacy vector inserts");
+            crate::search::vector::test_support::upsert(
+                &index,
+                &crate::search::vector::MeasuredVectorTransaction::new(&insert),
+                *entity_id,
+                vector,
+                None,
+            )
+            .await
+            .expect("legacy vector inserts");
             insert.commit().await.expect("legacy insert commits");
         }
 

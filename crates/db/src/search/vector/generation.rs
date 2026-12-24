@@ -624,6 +624,24 @@ pub(crate) enum VectorGenerationValidationError {
     InvalidDimension(#[from] VectorDimensionError),
 }
 
+/// Test fixtures that set this module's private capability fields.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Builds the capability of an adopted generation: the current semantics
+    /// of `D` and no SimHash directory.
+    pub(crate) fn adopted<D: Distance>(
+        identity: VectorGenerationIdentity,
+    ) -> ValidatedVectorGenerationHandle {
+        ValidatedVectorGenerationHandle {
+            routing_layout: VectorRoutingLayoutV2::LegacyHnsw,
+            ..ValidatedVectorGenerationHandle::create_current::<D>(identity)
+                .expect("test distance has current semantics")
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/vector/generation.rs"]
 mod contract_tests;

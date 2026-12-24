@@ -24,10 +24,10 @@ use crate::index_lifecycle::IndexElementKind;
 
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
 use crate::search::vector::{
-    benchmark_telemetry_snapshot, record_benchmark_cache_stats, reset_benchmark_telemetry, Item,
-    SearchParams, SearchResult, ValidatedVectorGenerationHandle, VectorBuildSession,
-    VectorDimension, VectorGenerationIdentity, VectorIndex, VectorIndexConfig,
-    VectorMutationBenchmarkTelemetry, VectorWriteRecorder,
+    benchmark_telemetry_snapshot, index_id_from_name, record_benchmark_cache_stats,
+    reset_benchmark_telemetry, Item, MeasuredVectorTransaction, SearchParams, SearchResult,
+    ValidatedVectorGenerationHandle, VectorBuildSession, VectorDimension, VectorGenerationIdentity,
+    VectorIndex, VectorIndexConfig, VectorMutationBenchmarkTelemetry, VectorWriteRecorder,
 };
 
 const PHYSICAL_NAME: &str = "vector-batch-insert-benchmark";
@@ -182,24 +182,20 @@ enum BenchmarkIndex {
 }
 
 impl BenchmarkIndex {
-    fn new(metric: VectorBatchBenchmarkMetric, layers: Vec<u16>) -> Result<Self> {
-        let map_error =
-            |error: crate::search::vector::hnsw::randomness::ScriptedLayerSelectorError| {
-                HelixDbError::Config(format!("invalid benchmark layer script: {error:?}"))
-            };
+    fn new(
+        metric: VectorBatchBenchmarkMetric,
+        generation: &ValidatedVectorGenerationHandle,
+    ) -> Self {
         match metric {
-            VectorBatchBenchmarkMetric::Cosine => VectorIndex::new(PHYSICAL_NAME)
-                .with_batch_benchmark_contract(layers)
-                .map(Self::Cosine)
-                .map_err(map_error),
-            VectorBatchBenchmarkMetric::Euclidean => VectorIndex::new(PHYSICAL_NAME)
-                .with_batch_benchmark_contract(layers)
-                .map(Self::Euclidean)
-                .map_err(map_error),
-            VectorBatchBenchmarkMetric::Manhattan => VectorIndex::new(PHYSICAL_NAME)
-                .with_batch_benchmark_contract(layers)
-                .map(Self::Manhattan)
-                .map_err(map_error),
+            VectorBatchBenchmarkMetric::Cosine => {
+                Self::Cosine(VectorIndex::from_generation(generation))
+            }
+            VectorBatchBenchmarkMetric::Euclidean => {
+                Self::Euclidean(VectorIndex::from_generation(generation))
+            }
+            VectorBatchBenchmarkMetric::Manhattan => {
+                Self::Manhattan(VectorIndex::from_generation(generation))
+            }
         }
     }
 
@@ -216,23 +212,26 @@ impl BenchmarkIndex {
             .with_m(16)
             .with_m0(32)
             .with_ef_construction(200);
+        let write = MeasuredVectorTransaction::new(transaction);
         match self {
-            Self::Cosine(index) => index.create(transaction, config).await,
-            Self::Euclidean(index) => index.create(transaction, config).await,
-            Self::Manhattan(index) => index.create(transaction, config).await,
+            Self::Cosine(index) => index.stage_create(&write, config).await,
+            Self::Euclidean(index) => index.stage_create(&write, config).await,
+            Self::Manhattan(index) => index.stage_create(&write, config).await,
         }
     }
 
-    async fn insert(
+    /// Stores the vectors of `ordinals` before measurement, each planned as
+    /// queue publication plans one entity.
+    async fn seed(
         &self,
         transaction: &DbTransaction,
-        entity_id: u64,
-        vector: &[f32],
+        ordinals: std::ops::Range<usize>,
+        dimension: usize,
     ) -> Result<()> {
         match self {
-            Self::Cosine(index) => index.insert(transaction, entity_id, vector).await,
-            Self::Euclidean(index) => index.insert(transaction, entity_id, vector).await,
-            Self::Manhattan(index) => index.insert(transaction, entity_id, vector).await,
+            Self::Cosine(index) => seed(index, transaction, ordinals, dimension).await,
+            Self::Euclidean(index) => seed(index, transaction, ordinals, dimension).await,
+            Self::Manhattan(index) => seed(index, transaction, ordinals, dimension).await,
         }
     }
 
@@ -288,43 +287,11 @@ impl VectorBatchBenchmarkFixture {
                     "vector batch benchmark setup population overflowed".to_string(),
                 )
             })?;
-        let layers = (0..setup_insertions.saturating_add(case.batch_size))
-            .map(scripted_layer)
-            .collect();
-        let index = BenchmarkIndex::new(case.metric, layers)?;
-        let db = Arc::new(
-            Db::open(PHYSICAL_NAME, Arc::new(InMemory::new()))
-                .await
-                .map_err(HelixDbError::from)?,
-        );
-        let create = db
-            .begin(IsolationLevel::SerializableSnapshot)
-            .map_err(HelixDbError::from)?;
-        index.create(&create, case.dimension).await?;
-        create.commit().await.map_err(HelixDbError::from)?;
-
-        if setup_insertions > 0 {
-            let seed = db
-                .begin(IsolationLevel::SerializableSnapshot)
-                .map_err(HelixDbError::from)?;
-            for ordinal in 0..case.batch_size {
-                let vector = fixed_vector(ordinal, case.dimension, false);
-                index
-                    .insert(
-                        &seed,
-                        u64::try_from(ordinal).expect("benchmark ordinal fits u64"),
-                        &vector,
-                    )
-                    .await?;
-            }
-            seed.commit().await.map_err(HelixDbError::from)?;
-        }
-
         let generation_identity = VectorGenerationIdentity::try_new(
             DataScope::LegacyUnscoped,
             1,
             PHYSICAL_NAME.to_string(),
-            index.index_id(),
+            index_id_from_name(PHYSICAL_NAME),
             NonZeroU64::MIN,
             1,
             IndexElementKind::Node,
@@ -344,6 +311,28 @@ impl VectorBatchBenchmarkFixture {
             }
         }
         .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
+        let index = BenchmarkIndex::new(case.metric, &generation);
+        let db = Arc::new(
+            Db::open(PHYSICAL_NAME, Arc::new(InMemory::new()))
+                .await
+                .map_err(HelixDbError::from)?,
+        );
+        let create = db
+            .begin(IsolationLevel::SerializableSnapshot)
+            .map_err(HelixDbError::from)?;
+        index.create(&create, case.dimension).await?;
+        create.commit().await.map_err(HelixDbError::from)?;
+
+        if setup_insertions > 0 {
+            let transaction = db
+                .begin(IsolationLevel::SerializableSnapshot)
+                .map_err(HelixDbError::from)?;
+            index
+                .seed(&transaction, 0..case.batch_size, case.dimension)
+                .await?;
+            transaction.commit().await.map_err(HelixDbError::from)?;
+        }
+
         let layers = (setup_insertions..setup_insertions.saturating_add(case.batch_size))
             .map(scripted_layer)
             .collect();
@@ -547,6 +536,33 @@ impl VectorBatchBenchmarkFixture {
     pub async fn close(self) -> Result<()> {
         self.db.close().await.map_err(HelixDbError::from)
     }
+}
+
+async fn seed<D: Distance>(
+    index: &VectorIndex<D>,
+    transaction: &DbTransaction,
+    ordinals: std::ops::Range<usize>,
+    dimension: usize,
+) -> Result<()> {
+    let write = MeasuredVectorTransaction::new(transaction);
+    let mut session = VectorBuildSession::<D>::new(
+        NonZeroU64::new(DEFAULT_MAX_PAYLOAD_BYTES).expect("default payload limit is non-zero"),
+    );
+    for ordinal in ordinals {
+        index
+            .stage_upsert_at_layer_with_session(
+                &write,
+                u64::try_from(ordinal).expect("benchmark ordinal fits u64"),
+                &fixed_vector(ordinal, dimension, false),
+                scripted_layer(ordinal),
+                &mut session,
+            )
+            .await?;
+        session.flush_all(&write)?;
+        session.enforce_limits(&write)?;
+        session.admit_entity();
+    }
+    Ok(())
 }
 
 fn scripted_layer(ordinal: usize) -> u16 {

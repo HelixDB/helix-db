@@ -32,6 +32,7 @@ use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::test_support;
 use crate::search::vector::{
     SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorIndexConfig,
 };
@@ -59,7 +60,8 @@ enum Planner {
     TinySession,
     /// One build session whose budget never evicts.
     LargeSession,
-    /// A cache per operation, as direct index writes plan.
+    /// A session of its own per operation, so nothing is retained between
+    /// entities.
     OneOff,
     /// Fresh inserts only, through one bounded session, as backfill plans.
     Backfill,
@@ -359,12 +361,11 @@ async fn run<D: Distance>(dimension: usize, seeds: &[u64], planner: Planner) -> 
                             vector,
                             layer,
                         },
-                    ) => index
-                        .stage_upsert_at_layer(&measured, node, &vector, layer)
+                    ) => test_support::upsert(index, &measured, node, &vector, Some(layer))
                         .await
                         .unwrap(),
                     (Planner::OneOff, Operation::Delete(node)) => {
-                        index.stage_delete(&measured, node).await.unwrap();
+                        test_support::delete(index, &measured, node).await.unwrap();
                     }
                     (
                         _,
