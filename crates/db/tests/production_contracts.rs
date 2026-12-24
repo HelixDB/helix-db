@@ -33,6 +33,8 @@ use slatedb::object_store::memory::InMemory;
 mod arithmetic;
 #[path = "production_contracts/counts_after_root_steps.rs"]
 mod counts_after_root_steps;
+#[path = "production_contracts/empty_sources.rs"]
+mod empty_sources;
 #[path = "production_contracts/filter_hoisting.rs"]
 mod filter_hoisting;
 #[path = "production_contracts/grep.rs"]
