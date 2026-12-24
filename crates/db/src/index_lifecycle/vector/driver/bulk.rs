@@ -1,6 +1,6 @@
 //! In-memory bulk build of one unpartitioned vector generation.
 //!
-//! A serial build ([`super::scan_source`]) inserts one source entity at a time
+//! A serial build ([`super::scan::scan_source`]) inserts one source entity at a time
 //! and reads the stored graph for every insertion. A bulk build does the work
 //! of the serial `Scan` stage under a stage of its own, in three passes:
 //!
@@ -447,12 +447,16 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use slatedb::{Db, DbTransaction, IsolationLevel};
 
-use super::{
-    corruption, delete_delta_and_applied_rows, delete_physical_namespace, deterministic_layer,
-    lifecycle_write_measurement, measurement_error, operation_error, progressed_build, source_row,
-    stage_applied, AppliedStateTransition, CleanupWorkOutcome, PhysicalCleanupOutcome,
-    PhysicalRows, VectorBatchAccounting, VectorCleanupResume, VectorPlanTarget, VectorStepResult,
+use super::cleanup::{
+    delete_delta_and_applied_rows, delete_physical_namespace, CleanupWorkOutcome,
+    PhysicalCleanupOutcome, PhysicalRows, VectorCleanupResume,
 };
+use super::planner::{
+    deterministic_layer, lifecycle_write_measurement, AppliedStateTransition,
+    VectorBatchAccounting, VectorPlanTarget,
+};
+use super::rows::{corruption, measurement_error, operation_error, stage_applied};
+use super::{progressed_build, source_row, VectorStepResult};
 use crate::config::{
     self, IndexLifecycleScanTuning, SearchIndexBatchLimits, VectorBulkBuildMemory,
     VectorBulkBuildTuning,
@@ -3926,7 +3930,7 @@ enum Written {
 /// Pass 3: stages the next nodes of `graph` in source order and the scan
 /// progress that covers them.
 ///
-/// Blockers follow [`super::scan_source`]: a row that cannot be admitted
+/// Blockers follow [`super::scan::scan_source`]: a row that cannot be admitted
 /// blocks only a step that staged nothing, which the step reports instead of
 /// a result ([`Written::Blocked`]): the build leaves the bulk stage before it
 /// blocks.

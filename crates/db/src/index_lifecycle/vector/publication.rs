@@ -4,9 +4,9 @@
 //! prefix into one physical effect: remove the entity from every other
 //! partition any selected operation's `previous` routing names, then upsert
 //! the last operation's replacement. Effects are planned in order exactly as a
-//! build plans source entities ([`super::driver::plan_and_apply`]): in one
+//! build plans source entities ([`super::driver::planner::plan_and_apply`]): in one
 //! disposable snapshot transaction through one session checked out of the
-//! planning budget builds share ([`super::driver::VectorBuildCache`]), at
+//! planning budget builds share ([`super::VectorBuildCache`]), at
 //! deterministic layers, each admitted against the publication budget beside
 //! the acknowledgement. The first effect that does not fit ends the batch, and
 //! the captured writes of the admitted prefix are applied to the serializable
@@ -59,15 +59,16 @@ use crate::search::vector::{
 use super::super::queue::publication::VectorPublicationResources;
 use super::super::queue::storage::AcknowledgementOutput;
 use super::super::queue::QueueTarget;
-use super::super::IndexGenerationPublicationPermit;
-use super::driver::{
-    plan_and_apply, EntityPlanOutcome, EntityTransition, OfferedVectorBuild, VectorBatchAccounting,
-    VectorPlanTarget, VectorPlanner, VectorPublicationCheckpoint,
+use super::super::{
+    ActiveIndexHandle, IndexEntityId, IndexGenerationPublicationPermit, TextPartition,
+    ValidatedVectorIndexDefinition,
 };
-use super::{
-    corruption, ActiveIndexHandle, IndexEntityId, TextPartition, ValidatedVectorIndexDefinition,
-    VectorIndexedDocument,
+use super::driver::planner::{
+    plan_and_apply, start_presearch, EntityPlanOutcome, EntityTransition, VectorBatchAccounting,
+    VectorPlanTarget, VectorPlanner,
 };
+use super::driver::planning_cache::{OfferedVectorBuild, VectorPublicationCheckpoint};
+use super::VectorIndexedDocument;
 
 /// One entity's collapsed queued effect.
 #[derive(Debug, Clone)]
@@ -203,15 +204,8 @@ async fn stage_with_distance<D: Distance + 'static>(
         .planning_cache
         .checkout_publication::<D>(permit, reuse.as_ref(), limits.max_input_bytes())
         .await;
-    let presearch = super::driver::start_presearch::<D>(
-        db,
-        target,
-        definition,
-        effects,
-        resources,
-        &mut session,
-    )
-    .await;
+    let presearch =
+        start_presearch::<D>(db, target, definition, effects, resources, &mut session).await;
     let planner = VectorPlanner {
         planning: &planning,
         recorder: &recorder,
@@ -363,4 +357,8 @@ pub(super) async fn stage_empty_tenant_reclamation(
     write.delete(metadata_key)?;
     write.delete(guard_key)?;
     Ok(true)
+}
+
+fn corruption(reason: impl Into<String>) -> HelixDbError {
+    HelixDbError::IndexCatalogCorruption(reason.into())
 }

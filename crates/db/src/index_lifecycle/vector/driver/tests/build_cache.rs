@@ -8,9 +8,36 @@
 //! retained-cache contracts prove that failed, stale, blocked, and aborted
 //! steps never let planning state outlive the rows it mirrors.
 
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use slatedb::object_store::memory::InMemory;
+use slatedb::{Db, IsolationLevel};
+
+use super::super::driver_contracts::{
+    create_build, drive_one, drive_to_terminal, driver, mapping_values, read_index, read_operation,
+    source_cursor, source_key, test_db,
+};
+use super::super::VectorIndexDriver;
 use super::*;
+use crate::config::{SearchIndexBackfillLimits, SearchIndexBatchLimits, VectorIndexDefinition};
+use crate::encoding::property::property_value::PropertyValue;
+use crate::encoding::property::Property;
+use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
+use crate::encoding::v2::keys::scope::DataScope;
+use crate::encoding::v2::keys::{DataKey, DataKeyKind, IndexEntity};
+use crate::encoding::v2::values::property::encode_properties;
+use crate::index_lifecycle::lifecycle::drop_index_operation;
+use crate::index_lifecycle::outbox::{DriverPreparation, IndexOperationDriver};
+use crate::index_lifecycle::{
+    IndexCursor, IndexDdlReceipt, IndexElementKind, IndexEntityId, IndexId, IndexScopeGates,
+    IndexStateV2, OperationCounters, PhysicalGeneration, SourceScanProgress, TextPartition,
+    ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorBuildProgress,
+    VectorBuildStage, VectorPhysicalIndexId, VectorPhysicalLayout,
+};
+use crate::migrations::startup::bootstrap_writer;
 use crate::search::vector::VectorDistanceMetric;
 
 /// Source entities in [`euclidean_golden_fixture`].
