@@ -203,7 +203,7 @@ impl Elements {
                         .with_residual(self.raced(&wanted.ages));
                 let mut served = Vec::new();
                 while served.len() < limit.unwrap_or(usize::MAX) {
-                    let Some(id) = cursor.next(reader, progress).await? else {
+                    let Some(id) = cursor.next(reader, None, progress).await? else {
                         break;
                     };
                     served.push(id);
@@ -213,23 +213,25 @@ impl Elements {
         }
     }
 
-    fn raced(&self, ages: &[RangeInclusive<i64>]) -> Vec<ResidualRange> {
+    fn raced(&self, ages: &[RangeInclusive<i64>]) -> Vec<ResidualCheck> {
         ages.iter()
             .map(|ages| {
-                ResidualRange::new(
-                    "age".to_string(),
-                    storage_direction(&self.age),
-                    Some(SecondaryRangeQuery::Between {
-                        lower: PropertyValue::I64(*ages.start()),
-                        lower_inclusive: true,
-                        upper: PropertyValue::I64(*ages.end()),
-                        upper_inclusive: true,
-                    }),
+                ResidualCheck::Range(
+                    ResidualRange::new(
+                        "age".to_string(),
+                        storage_direction(&self.age),
+                        Some(SecondaryRangeQuery::Between {
+                            lower: PropertyValue::I64(*ages.start()),
+                            lower_inclusive: true,
+                            upper: PropertyValue::I64(*ages.end()),
+                            upper_inclusive: true,
+                        }),
+                    )
+                    .unwrap()
+                    .expect("servable residual")
+                    .raced(self.age.clone())
+                    .unwrap(),
                 )
-                .unwrap()
-                .expect("servable residual")
-                .raced(self.age.clone())
-                .unwrap()
             })
             .collect()
     }
@@ -526,7 +528,7 @@ async fn a_reopened_cursor_does_not_see_rows_written_while_it_is_consumed() {
                 .unwrap()
                 .with_residual(elements.raced(&[i64::MIN..=i64::MAX]));
         let mut served = vec![cursor
-            .next(&transaction, &progress)
+            .next(&transaction, None, &progress)
             .await
             .unwrap()
             .expect("a first row")];
@@ -539,7 +541,7 @@ async fn a_reopened_cursor_does_not_see_rows_written_while_it_is_consumed() {
                 transaction.put(key, value).unwrap();
             }
         }
-        while let Some(id) = cursor.next(&transaction, &progress).await.unwrap() {
+        while let Some(id) = cursor.next(&transaction, None, &progress).await.unwrap() {
             served.push(id);
         }
         assert_eq!(
@@ -614,12 +616,15 @@ async fn a_cursor_whose_race_fails_serves_no_partial_range() {
                     .unwrap()
                     .with_residual(elements.raced(&[i64::MIN..=i64::MAX]));
             progress.checkpoints.store(checkpoints, Ordering::Relaxed);
-            let error = cursor.next(&elements.db, &progress).await.unwrap_err();
+            let error = cursor
+                .next(&elements.db, None, &progress)
+                .await
+                .unwrap_err();
             assert!(matches!(error, HelixDbError::QueryDeadlineExceeded));
             assert!(progress.released(limit), "{iteration:?} {checkpoints}");
             progress.checkpoints.store(usize::MAX, Ordering::Relaxed);
             assert_eq!(
-                cursor.next(&elements.db, &progress).await.unwrap(),
+                cursor.next(&elements.db, None, &progress).await.unwrap(),
                 None,
                 "{iteration:?} {checkpoints}"
             );
