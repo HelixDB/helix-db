@@ -3163,6 +3163,46 @@ impl HelixDB {
         &self.inner.config
     }
 
+    /// Recover a lost create receipt without enqueuing DDL. A shared property
+    /// key alone is insufficient to identify a build after a schema change.
+    async fn get_index_build(
+        &self,
+        scope: DataScope,
+        spec: &ir::IndexDdlCreateSpec,
+    ) -> Result<index_lifecycle::IndexOperationStatus> {
+        use index_lifecycle::{repository::load_index_record, IndexStateV2};
+
+        let definition = runtime_catalog::dynamic_index_definition_from_create_spec(spec)?;
+        let identity = definition.identity();
+        let record = match self.storage() {
+            HelixStorage::Reader(reader) => {
+                load_index_record(reader.as_ref(), scope, &identity).await?
+            }
+            HelixStorage::Writer(writer) => {
+                let snapshot = writer.db().snapshot()?;
+                load_index_record(snapshot.as_ref(), scope, &identity).await?
+            }
+        };
+        let missing = || HelixDbError::IndexNotFound(format!("{identity:?}"));
+        let record = record
+            .filter(|index| index.definition() == &definition)
+            .ok_or_else(missing)?;
+        let id = match record.state() {
+            IndexStateV2::Building {
+                build_operation_id, ..
+            }
+            | IndexStateV2::Aborting {
+                build_operation_id, ..
+            } => *build_operation_id,
+            IndexStateV2::Active {
+                completed_build_operation_id,
+                ..
+            } => *completed_build_operation_id,
+            IndexStateV2::Dropping { .. } | IndexStateV2::Dropped { .. } => return Err(missing()),
+        };
+        self.get_index_operation(scope, id).await
+    }
+
     /// Reads one retained index operation in exactly `scope`.
     ///
     /// A wrong scope is intentionally indistinguishable from an unknown or
@@ -3439,18 +3479,39 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             });
         };
-        let receipt =
-            index_lifecycle::lifecycle::create_index_operation_from_current_source_with_control(
-                writer.db(),
-                scope,
-                definition,
-                mode,
-                durability,
-                execution_control,
-            )
-            .await?;
-        self.notify_index_worker();
-        Ok(receipt)
+        let create = index_lifecycle::lifecycle::stage_index_create_from_current_source(
+            writer.db(),
+            scope,
+            definition,
+            mode,
+            execution_control,
+        )
+        .await?;
+        self.commit_and_wake_index_worker(create, durability).await
+    }
+
+    /// Commits one request's lifecycle change and wakes the worker for it. A
+    /// settled change wakes the worker too, which costs one queue scan.
+    ///
+    /// Cancelling the request before this call commits nothing. From here the
+    /// commit can land even if the caller stops waiting, and nothing else is
+    /// certain to wake an idle worker, so `commit_completions` finishes both
+    /// as a spawned task that [`Self::close`] waits for.
+    async fn commit_and_wake_index_worker<T: Send + 'static>(
+        &self,
+        change: index_lifecycle::outbox::LifecycleChange<T>,
+        durability: transaction::CommitDurability,
+    ) -> Result<T> {
+        let worker = self.inner.index_worker_wake.clone();
+        let commit = async move {
+            let outcome = change.commit(durability).await?;
+            let Some(worker) = &worker else {
+                return Ok(outcome);
+            };
+            worker.wake();
+            Ok(outcome)
+        };
+        self.inner.commit_completions.run(commit)?.await
     }
 
     /// Resolves canonical settings and atomically enqueues one public DROP or abort.
@@ -3586,19 +3647,16 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             });
         };
-        let operation = index_lifecycle::outbox::retry_operation_with_control(
+        let retry = index_lifecycle::outbox::stage_operation_retry(
             writer.db(),
             scope,
             operation_id,
             execution_control,
         )
         .await?;
-        if matches!(
-            operation.execution_state(),
-            index_lifecycle::IndexOperationExecutionState::Queued { .. }
-        ) {
-            self.notify_index_worker();
-        }
+        let operation = self
+            .commit_and_wake_index_worker(retry, transaction::CommitDurability::Durable)
+            .await?;
         Ok(
             self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
                 &operation,
@@ -3634,13 +3692,16 @@ impl HelixDB {
         // back; see [`Self::DDL_CONFLICT_RETRIES`].
         let mut retries = 0;
         let operation = loop {
-            match index_lifecycle::outbox::abort_operation_with_control(
+            let abort = index_lifecycle::outbox::stage_operation_abort(
                 writer.db(),
                 scope,
                 operation_id,
                 execution_control,
             )
-            .await
+            .await?;
+            match self
+                .commit_and_wake_index_worker(abort, transaction::CommitDurability::Durable)
+                .await
             {
                 Err(error)
                     if error.is_transaction_conflict() && retries < Self::DDL_CONFLICT_RETRIES =>
@@ -3651,12 +3712,6 @@ impl HelixDB {
                 outcome => break outcome,
             }
         }?;
-        if matches!(
-            operation.execution_state(),
-            index_lifecycle::IndexOperationExecutionState::Queued { .. }
-        ) {
-            self.notify_index_worker();
-        }
         Ok(
             self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
                 &operation,
@@ -3742,7 +3797,7 @@ impl HelixDB {
         // operations.
         match self.storage() {
             HelixStorage::Writer(writer) => {
-                self.repair_legacy_reader_blockers_once(writer.db(), tenant_scope)
+                self.repair_legacy_reader_blockers_once(writer, tenant_scope)
                     .await?;
             }
             HelixStorage::Reader(_) => {}
@@ -3860,9 +3915,12 @@ impl HelixDB {
     /// Concurrent first requests in a scope run one pass: the scope's refresh
     /// permit serializes them and each re-checks after acquiring it. Callers
     /// must not already hold that permit.
+    ///
+    /// Every requeue a pass commits wakes the worker, even if the pass then
+    /// fails or its caller is cancelled: the next pass finds nothing to requeue.
     async fn repair_legacy_reader_blockers_once(
         &self,
-        db: &slatedb::Db,
+        writer: &Arc<HelixWriter>,
         scope: DataScope,
     ) -> Result<()> {
         let repaired = || {
@@ -3876,7 +3934,7 @@ impl HelixDB {
         if repaired() {
             return Ok(());
         }
-        let _refresh_permit = self
+        let refresh_permit = self
             .inner
             .index_scope_gates
             .catalog_refresh_permit(scope)
@@ -3888,19 +3946,33 @@ impl HelixDB {
         self.inner
             .legacy_blocker_repair_passes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let repaired =
-            index_lifecycle::outbox::reconcile_legacy_reader_coordination_operations(db, scope)
-                .await?;
-        if repaired > 0 {
-            self.notify_index_worker();
-        }
-        self.inner
-            .runtime_state
-            .write()
-            .expect("runtime state lock is not poisoned")
-            .legacy_blockers_repaired
-            .insert(scope);
-        Ok(())
+        let db = Self {
+            inner: Arc::clone(&self.inner),
+        };
+        let writer = Arc::clone(writer);
+        let repair = async move {
+            let _refresh_permit = refresh_permit;
+            let repaired =
+                index_lifecycle::outbox::reconcile_legacy_reader_coordination_operations(
+                    writer.db(),
+                    scope,
+                )
+                .await;
+            // Each requeue commits on its own, so a failed pass may have
+            // committed some.
+            if !matches!(repaired, Ok(0)) {
+                db.notify_index_worker();
+            }
+            repaired?;
+            db.inner
+                .runtime_state
+                .write()
+                .expect("runtime state lock is not poisoned")
+                .legacy_blockers_repaired
+                .insert(scope);
+            Ok(())
+        };
+        self.inner.commit_completions.run(repair)?.await
     }
 
     /// Execute a physical plan exactly as emitted by the planner.
@@ -5461,7 +5533,7 @@ impl HelixDB {
         // The repair takes the refresh permit itself, so it runs first.
         match self.storage() {
             HelixStorage::Writer(writer) => {
-                self.repair_legacy_reader_blockers_once(writer.db(), scope)
+                self.repair_legacy_reader_blockers_once(writer, scope)
                     .await?;
             }
             HelixStorage::Reader(_) => {}
@@ -5527,7 +5599,7 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             });
         };
-        self.repair_legacy_reader_blockers_once(writer.db(), scope)
+        self.repair_legacy_reader_blockers_once(writer, scope)
             .await?;
         let observation = CatalogObservation::WriterVersion(permit.version());
         // A reused catalog needs no storage view; only a miss opens one.
@@ -5675,6 +5747,8 @@ mod tests {
     use helix_ast::query::QueryRequest;
     use helix_ast::traversal::g;
     use helix_ast::value::PropertyInput;
+    use helix_db_testkit::gated_wal::GatedWalStore;
+    use index_lifecycle::outbox::step_pause::StepPause;
 
     fn tenant_scope(value: &str) -> DataScope {
         DataScope::Tenant(TenantId::from_ulid_str(value).expect("valid tenant"))
@@ -7843,8 +7917,6 @@ mod tests {
     /// running ahead of durability for as long as the upload stays held.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_build_runs_at_most_one_slice_ahead_of_its_upload() {
-        use helix_db_testkit::gated_wal::GatedWalStore;
-
         let scope = DataScope::LegacyUnscoped;
         let store = Arc::new(GatedWalStore::default());
         // One entity per step keeps the build running for many slices.
@@ -8689,6 +8761,507 @@ mod tests {
         close_shared(db).await;
     }
 
+    /// Longest a cancelled request's work may take to finish by itself.
+    const CANCELLED_WORK_BOUND: Duration = Duration::from_secs(20);
+
+    /// Opens a writer over `store` whose worker is idle behind one blocked
+    /// build: a unique index over two users that share an email.
+    async fn open_with_blocked_unique_build(
+        database: &str,
+        store: &Arc<GatedWalStore>,
+    ) -> (HelixDB, index_lifecycle::IndexOperationId) {
+        let db = HelixDB::open_with_object_store_for_tests(
+            database,
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        db.cypher(cypher::Request::new(
+            "UNWIND range(0, 1) AS i CREATE (:User {email: 'shared'})",
+        ))
+        .await
+        .expect("users load");
+        let operation_id = accepted_operation(
+            db.enqueue_index_create(
+                DataScope::LegacyUnscoped,
+                &user_email_create(helix_planner::catalog::IndexUniqueness::Unique),
+                ir::IndexCreateMode::ErrorIfExists,
+            )
+            .await
+            .expect("create is enqueued"),
+        );
+        wait_for_operation_status(&db, operation_id, |status| {
+            matches!(
+                status,
+                index_lifecycle::IndexOperationStatus::Blocked { .. }
+            )
+        })
+        .await;
+        let_worker_go_idle(&db).await;
+        (db, operation_id)
+    }
+
+    fn user_email_create(
+        uniqueness: helix_planner::catalog::IndexUniqueness,
+    ) -> ir::IndexDdlCreateSpec {
+        ir::IndexDdlCreateSpec::NodeEquality {
+            key: helix_planner::catalog::ScopedPropertyKey::try_new("User", "email")
+                .expect("valid index key"),
+            uniqueness,
+        }
+    }
+
+    /// Lets the worker finish the scans earlier wakes asked for. One that is
+    /// still scanning would find the next request's work without its wake.
+    async fn let_worker_go_idle(db: &HelixDB) {
+        let worker = db
+            .inner
+            .index_worker_wake
+            .as_ref()
+            .expect("a writer runs the worker");
+        tokio::time::timeout(CANCELLED_WORK_BOUND, worker.idle())
+            .await
+            .expect("the worker goes idle");
+    }
+
+    async fn wait_for_operation_status(
+        db: &HelixDB,
+        operation_id: index_lifecycle::IndexOperationId,
+        expected: fn(&index_lifecycle::IndexOperationStatus) -> bool,
+    ) {
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while !expected(
+                &db.get_index_operation(DataScope::LegacyUnscoped, operation_id)
+                    .await
+                    .expect("operation status loads"),
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker brings the operation to the expected status");
+    }
+
+    /// The record this writer has applied, durable or not.
+    async fn applied_operation(
+        db: &HelixDB,
+        scope: DataScope,
+        operation_id: index_lifecycle::IndexOperationId,
+    ) -> index_lifecycle::IndexOperationRecord {
+        let snapshot = db.inner_db().snapshot().expect("snapshot opens");
+        index_lifecycle::outbox::read_operation(snapshot.as_ref(), scope, operation_id)
+            .await
+            .expect("operation reads")
+            .expect("the operation exists")
+    }
+
+    /// Drives `request` until its commit is applied, then drops it.
+    ///
+    /// The commit's WAL upload is held meanwhile, so the request is still
+    /// waiting for its durable commit when it is dropped. Uploads stay held.
+    async fn cancel_once_applied<T>(
+        store: &GatedWalStore,
+        request: impl std::future::Future<Output = T>,
+        applied: impl AsyncFn() -> bool,
+    ) {
+        store.hold();
+        let mut request = Box::pin(request);
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            loop {
+                assert!(
+                    futures::poll!(request.as_mut()).is_pending(),
+                    "no request finishes before its upload"
+                );
+                if applied().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the request's commit is applied");
+    }
+
+    /// An abort whose caller goes away after the commit applied, but before
+    /// it is acknowledged, still wakes the idle worker: cleanup finishes with
+    /// nothing else asking for it.
+    #[tokio::test]
+    async fn abort_cancelled_during_its_commit_still_cleans_up() {
+        let store = Arc::new(GatedWalStore::default());
+        let (db, operation_id) =
+            open_with_blocked_unique_build("cancelled-abort-cleans-up", &store).await;
+        let scope = DataScope::LegacyUnscoped;
+        cancel_once_applied(
+            &store,
+            db.abort_index_operation(scope, operation_id),
+            async || {
+                applied_operation(&db, scope, operation_id)
+                    .await
+                    .progress()
+                    .is_aborting_build()
+            },
+        )
+        .await;
+        store.release();
+        wait_for_operation_status(&db, operation_id, |status| {
+            matches!(
+                status,
+                index_lifecycle::IndexOperationStatus::Aborted { .. }
+            )
+        })
+        .await;
+        db.close().await.expect("writer closes");
+    }
+
+    /// A retry whose caller goes away after the commit applied still wakes
+    /// the idle worker, which finishes the repaired build.
+    #[tokio::test]
+    async fn retry_cancelled_during_its_commit_still_finishes_the_build() {
+        let store = Arc::new(GatedWalStore::default());
+        let (db, operation_id) =
+            open_with_blocked_unique_build("cancelled-retry-finishes", &store).await;
+        let scope = DataScope::LegacyUnscoped;
+        db.cypher(cypher::Request::new("MATCH (user:User) DETACH DELETE user"))
+            .await
+            .expect("the duplicates are deleted");
+        let_worker_go_idle(&db).await;
+        cancel_once_applied(
+            &store,
+            db.retry_index_operation(scope, operation_id),
+            async || {
+                !matches!(
+                    applied_operation(&db, scope, operation_id)
+                        .await
+                        .execution_state(),
+                    index_lifecycle::IndexOperationExecutionState::Blocked(_)
+                )
+            },
+        )
+        .await;
+        store.release();
+        wait_for_operation_status(&db, operation_id, |status| {
+            matches!(
+                status,
+                index_lifecycle::IndexOperationStatus::Succeeded { .. }
+            )
+        })
+        .await;
+        db.close().await.expect("writer closes");
+    }
+
+    /// A CREATE whose caller goes away after the commit applied still wakes
+    /// the idle worker, which builds the index.
+    #[tokio::test]
+    async fn create_cancelled_during_its_commit_still_builds_the_index() {
+        let store = Arc::new(GatedWalStore::default());
+        let db = HelixDB::open_with_object_store_for_tests(
+            "cancelled-create-builds",
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let_worker_go_idle(&db).await;
+        let scope = DataScope::LegacyUnscoped;
+        let identity = index_lifecycle::ValidatedDynamicIndexDefinition::try_from(
+            crate::config::SecondaryIndexDefinition::node_equality("User", "email")
+                .expect("secondary definition validates"),
+        )
+        .expect("secondary definition enters V2")
+        .identity();
+        let record = async || {
+            index_lifecycle::repository::load_index_record(db.inner_db().as_ref(), scope, &identity)
+                .await
+                .expect("index record reads")
+        };
+        let spec = user_email_create(helix_planner::catalog::IndexUniqueness::NonUnique);
+        cancel_once_applied(
+            &store,
+            db.enqueue_index_create(scope, &spec, ir::IndexCreateMode::ErrorIfExists),
+            async || record().await.is_some(),
+        )
+        .await;
+        store.release();
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while !matches!(
+                record().await.expect("the index stays recorded").state(),
+                index_lifecycle::IndexStateV2::Active { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the detached create wakes the worker, which builds the index");
+        db.close().await.expect("writer closes");
+    }
+
+    /// The two requests that settle a blocked build.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Resolution {
+        Abort,
+        Retry,
+    }
+
+    impl Resolution {
+        const ALL: [Self; 2] = [Self::Abort, Self::Retry];
+
+        async fn request(
+            self,
+            db: &HelixDB,
+            operation_id: index_lifecycle::IndexOperationId,
+            control: &execution_control::ExecutionControl,
+        ) -> Result<index_lifecycle::IndexOperationStatus> {
+            let scope = DataScope::LegacyUnscoped;
+            match self {
+                Self::Abort => {
+                    db.abort_index_operation_with_control(scope, operation_id, control)
+                        .await
+                }
+                Self::Retry => {
+                    db.retry_index_operation_with_control(scope, operation_id, control)
+                        .await
+                }
+            }
+        }
+
+        /// Holds the next request of this kind once it has staged its change,
+        /// before it commits.
+        fn pause_before_commit(self, db: &HelixDB) -> StepPause {
+            StepPause::arm(
+                &db.inner_db(),
+                match self {
+                    Self::Abort => index_lifecycle::IndexOperationProgress::is_aborting_build,
+                    Self::Retry => index_lifecycle::IndexOperationProgress::is_constructing_build,
+                },
+            )
+        }
+
+        /// Waits until the worker has nothing left to do for the request. The
+        /// users still share their email, so a retried build blocks again.
+        async fn wait_for_worker(
+            self,
+            db: &HelixDB,
+            operation_id: index_lifecycle::IndexOperationId,
+        ) {
+            wait_for_operation_status(
+                db,
+                operation_id,
+                match self {
+                    Self::Abort => |status| {
+                        matches!(
+                            status,
+                            index_lifecycle::IndexOperationStatus::Aborted { .. }
+                        )
+                    },
+                    Self::Retry => |status| {
+                        matches!(
+                            status,
+                            index_lifecycle::IndexOperationStatus::Blocked { .. }
+                        )
+                    },
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Rewrites the operation's record with its own bytes, so a request that
+    /// has read it can no longer commit.
+    async fn conflict_with_readers_of(
+        db: &HelixDB,
+        operation_id: index_lifecycle::IndexOperationId,
+    ) {
+        let key = encoding::v2::keys::ManagedIndexKey::Data {
+            scope: DataScope::LegacyUnscoped,
+            kind: encoding::v2::keys::ScopedKey::operation(operation_id),
+        }
+        .to_bytes();
+        let record = db
+            .inner_db()
+            .get(&key)
+            .await
+            .expect("operation reads")
+            .expect("the operation exists");
+        db.inner_db()
+            .put(&key, record)
+            .await
+            .expect("the unchanged record is rewritten");
+    }
+
+    /// A request cancelled or expired before its commit changes nothing, and
+    /// neither does one cancelled while its commit loses a conflict. The same
+    /// request sent again still works.
+    #[tokio::test]
+    async fn abort_or_retry_cancelled_before_its_commit_changes_nothing() {
+        let unlimited = execution_control::ExecutionControl::unlimited();
+        for resolution in Resolution::ALL {
+            let store = Arc::new(GatedWalStore::default());
+            let (db, operation_id) =
+                open_with_blocked_unique_build("cancelled-before-commit", &store).await;
+            let applied = || applied_operation(&db, DataScope::LegacyUnscoped, operation_id);
+            let blocked = applied().await;
+
+            drop(resolution.request(&db, operation_id, &unlimited));
+            let expired = execution_control::ExecutionControl::from_timeout(Duration::ZERO);
+            assert!(matches!(
+                resolution.request(&db, operation_id, &expired).await,
+                Err(HelixDbError::QueryDeadlineExceeded)
+            ));
+            assert_eq!(applied().await, blocked, "{resolution:?}");
+
+            for conflicting in [false, true] {
+                let pause = resolution.pause_before_commit(&db);
+                let mut request = Box::pin(resolution.request(&db, operation_id, &unlimited));
+                tokio::select! {
+                    _ = request.as_mut() => panic!("the request is held before its commit"),
+                    () = pause.reached() => {}
+                }
+                if conflicting {
+                    conflict_with_readers_of(&db, operation_id).await;
+                    pause.release();
+                    assert!(futures::poll!(request.as_mut()).is_pending());
+                }
+                drop(request);
+                drop(pause);
+                // Time for a commit left behind to land, were there one.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(
+                    applied().await,
+                    blocked,
+                    "{resolution:?}, conflicting: {conflicting}"
+                );
+            }
+
+            resolution
+                .request(&db, operation_id, &unlimited)
+                .await
+                .expect("the request still works");
+            assert_ne!(
+                applied().await.operation_revision(),
+                blocked.operation_revision(),
+                "{resolution:?}"
+            );
+            resolution.wait_for_worker(&db, operation_id).await;
+            db.close().await.expect("writer closes");
+        }
+    }
+
+    /// A cancelled abort or retry leaves its commit where close() waits for
+    /// it. Close then ends, releases the runtime, and a reopened writer finds
+    /// the change.
+    #[tokio::test]
+    async fn close_finishes_a_cancelled_abort_or_retry() {
+        for resolution in Resolution::ALL {
+            let store = Arc::new(GatedWalStore::default());
+            let (db, operation_id) =
+                open_with_blocked_unique_build("cancelled-then-closed", &store).await;
+            let scope = DataScope::LegacyUnscoped;
+            let blocked = applied_operation(&db, scope, operation_id).await;
+            cancel_once_applied(
+                &store,
+                resolution.request(
+                    &db,
+                    operation_id,
+                    &execution_control::ExecutionControl::unlimited(),
+                ),
+                async || applied_operation(&db, scope, operation_id).await != blocked,
+            )
+            .await;
+
+            let runtime = Arc::downgrade(&db.inner);
+            let mut close = Box::pin(db.close());
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            assert!(matches!(
+                db.inner.commit_completions.run(async {}),
+                Err(HelixDbError::DatabaseClosed)
+            ));
+            // The held upload blocks storage's own close too, so look at the
+            // completions close waits for rather than at close itself.
+            assert!(
+                futures::poll!(Box::pin(db.inner.commit_completions.seal_and_wait())).is_pending(),
+                "{resolution:?}: the detached commit is tracked until it finishes"
+            );
+            store.release();
+            tokio::time::timeout(CANCELLED_WORK_BOUND, close)
+                .await
+                .expect("close ends once the commit does")
+                .expect("writer closes");
+            drop(db);
+            assert!(
+                runtime.upgrade().is_none(),
+                "{resolution:?}: the finished commit retained its runtime"
+            );
+
+            let reopened = HelixDB::open_with_object_store_for_tests(
+                "cancelled-then-closed",
+                Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
+            )
+            .await
+            .expect("writer reopens");
+            resolution.wait_for_worker(&reopened, operation_id).await;
+            assert!(
+                applied_operation(&reopened, scope, operation_id)
+                    .await
+                    .operation_revision()
+                    > blocked.operation_revision(),
+                "{resolution:?}: the change outlived the close"
+            );
+            reopened.close().await.expect("reopened writer closes");
+        }
+    }
+
+    /// An abort retries a commit that lost a conflict up to
+    /// [`HelixDB::DDL_CONFLICT_RETRIES`] times. A retry reports its first
+    /// conflict to the caller. Neither changes anything until it commits.
+    #[tokio::test]
+    async fn abort_and_retry_keep_their_conflict_handling() {
+        let unlimited = execution_control::ExecutionControl::unlimited();
+        for (resolution, retries) in [
+            (Resolution::Abort, HelixDB::DDL_CONFLICT_RETRIES),
+            (Resolution::Retry, 0),
+        ] {
+            let store = Arc::new(GatedWalStore::default());
+            let (db, operation_id) =
+                open_with_blocked_unique_build("conflicting-resolution", &store).await;
+            let applied = || applied_operation(&db, DataScope::LegacyUnscoped, operation_id);
+            let blocked = applied().await;
+            // One conflict more than the request absorbs, then exactly as many.
+            for conflicts in [retries + 1, retries] {
+                let mut pause = resolution.pause_before_commit(&db);
+                let request = resolution.request(&db, operation_id, &unlimited);
+                let conflict_attempts = async {
+                    for _ in 0..conflicts {
+                        pause.reached().await;
+                        assert_eq!(applied().await, blocked, "{resolution:?}");
+                        conflict_with_readers_of(&db, operation_id).await;
+                        let next = resolution.pause_before_commit(&db);
+                        drop(std::mem::replace(&mut pause, next));
+                    }
+                    drop(pause);
+                };
+                let (outcome, ()) = tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+                    tokio::join!(request, conflict_attempts)
+                })
+                .await
+                .expect("the request stages once per conflict");
+                if conflicts > retries {
+                    assert!(
+                        outcome
+                            .expect_err("every attempt conflicted")
+                            .is_transaction_conflict(),
+                        "{resolution:?}"
+                    );
+                    assert_eq!(applied().await, blocked, "{resolution:?}");
+                } else {
+                    outcome.expect("the last attempt commits");
+                }
+            }
+            resolution.wait_for_worker(&db, operation_id).await;
+            db.close().await.expect("writer closes");
+        }
+    }
+
     fn manual_secondary_lifecycle_config() -> DbConfig {
         DbConfig::new().with_secondary_index_lifecycle_tuning(
             config::SecondaryIndexLifecycleTuning::default()
@@ -9297,19 +9870,12 @@ mod tests {
         writer.close().await.expect("writer closes");
     }
 
-    /// The first planning in a scope requeues obsolete reader-coordination
-    /// blockers; later planning, reloads, and explicit refreshes never rescan.
-    #[tokio::test]
-    async fn planning_repairs_obsolete_reader_blockers_once_per_scope() {
-        let db = HelixDB::open(HelixDbSource::InMemory {
-            database: "planning-legacy-blocker-repair".to_string(),
-        })
-        .await
-        .expect("writer opens");
-        db.wait_for_startup_cache_warm().await;
-        let scope = tenant_scope("0000000000000000000000000D");
-        let other_scope = tenant_scope("0000000000000000000000000E");
-
+    /// Stores a `User.email` build one step from activation that is blocked on
+    /// the obsolete reader coordination, and returns its id and record key.
+    async fn seed_legacy_reader_blocker(
+        db: &HelixDB,
+        scope: DataScope,
+    ) -> (index_lifecycle::IndexOperationId, bytes::Bytes) {
         let definition = index_lifecycle::ValidatedDynamicIndexDefinition::try_from(
             crate::config::SecondaryIndexDefinition::node_equality("User", "email")
                 .expect("secondary definition validates"),
@@ -9384,6 +9950,23 @@ mod tests {
             .put(&operation_key, legacy)
             .await
             .expect("legacy blocked operation is seeded");
+        (operation_id, operation_key)
+    }
+
+    /// The first planning in a scope requeues obsolete reader-coordination
+    /// blockers; later planning, reloads, and explicit refreshes never rescan.
+    #[tokio::test]
+    async fn planning_repairs_obsolete_reader_blockers_once_per_scope() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "planning-legacy-blocker-repair".to_string(),
+        })
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let other_scope = tenant_scope("0000000000000000000000000E");
+
+        let (_, operation_key) = seed_legacy_reader_blocker(&db, scope).await;
 
         let passes = || {
             db.inner
@@ -9432,6 +10015,109 @@ mod tests {
             before + 2,
             "concurrent first requests in a scope run one repair pass"
         );
+        db.close().await.expect("writer closes");
+    }
+
+    /// A repair whose planning request goes away after a requeue applied
+    /// still wakes the idle worker for the requeued operation.
+    #[tokio::test]
+    async fn repair_cancelled_during_its_commit_still_wakes_the_worker() {
+        let store = Arc::new(GatedWalStore::default());
+        let db = HelixDB::open_with_object_store_for_tests(
+            "cancelled-repair-wakes",
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let (operation_id, _) = seed_legacy_reader_blocker(&db, scope).await;
+        let blocked = applied_operation(&db, scope, operation_id)
+            .await
+            .operation_revision();
+        let_worker_go_idle(&db).await;
+        cancel_once_applied(
+            &store,
+            db.planner_context_scoped_prepared(ParamBindings::default(), scope),
+            async || {
+                applied_operation(&db, scope, operation_id)
+                    .await
+                    .operation_revision()
+                    != blocked
+            },
+        )
+        .await;
+        let requeued = applied_operation(&db, scope, operation_id).await;
+        assert!(matches!(
+            requeued.execution_state(),
+            index_lifecycle::IndexOperationExecutionState::Queued { .. }
+        ));
+        store.release();
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while applied_operation(&db, scope, operation_id)
+                .await
+                .operation_revision()
+                == requeued.operation_revision()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the detached repair wakes the worker, which claims the operation");
+        db.close().await.expect("writer closes");
+    }
+
+    /// A repair that requeues one operation and then fails on a later one
+    /// still wakes the idle worker for the requeued operation.
+    #[tokio::test]
+    async fn repair_failing_after_a_requeue_still_wakes_the_worker() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "failed-repair-wakes".to_string(),
+        })
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let (operation_id, _) = seed_legacy_reader_blocker(&db, scope).await;
+        let undecodable_id = index_lifecycle::IndexOperationId::from_bytes([0x5E; 16])
+            .expect("operation id is valid");
+        assert!(undecodable_id.as_bytes() > operation_id.as_bytes());
+        db.inner_db()
+            .put(
+                encoding::v2::keys::ManagedIndexKey::Data {
+                    scope,
+                    kind: encoding::v2::keys::ScopedKey::operation(undecodable_id),
+                }
+                .to_bytes(),
+                b"undecodable",
+            )
+            .await
+            .expect("undecodable operation is seeded");
+        let blocked = applied_operation(&db, scope, operation_id)
+            .await
+            .operation_revision()
+            .get();
+        let_worker_go_idle(&db).await;
+
+        assert!(
+            db.planner_context_scoped_prepared(ParamBindings::default(), scope)
+                .await
+                .is_err(),
+            "the pass fails on the undecodable operation"
+        );
+        // The requeue advances the revision once; the worker's claim again.
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while applied_operation(&db, scope, operation_id)
+                .await
+                .operation_revision()
+                .get()
+                <= blocked + 1
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed repair wakes the worker, which claims the operation");
         db.close().await.expect("writer closes");
     }
 }
