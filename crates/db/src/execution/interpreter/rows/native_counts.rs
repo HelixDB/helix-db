@@ -1,7 +1,10 @@
 //! A leading MATCH and count projection answered by a native count program
 //! ([`r::NativeCounts`]): its count fills every projection cell of one row,
 //! from which the remaining operators continue.
-use super::{memory::Rows, ExecutionContext, Result, RowBuffer};
+use super::{
+    memory::{self, Rows},
+    ExecutionContext, Result, RowBuffer,
+};
 use crate::execution::interpreter::{ExecutionValue, ReturnedValue};
 use helix_planner::relational as r;
 
@@ -13,18 +16,20 @@ impl ExecutionContext<'_> {
         width: usize,
     ) -> Result<Rows> {
         let plan = counts.plan();
-        // The program runs outside the request's row budget, exactly as the
-        // same count runs on the native frontend. Its native count paths hold
-        // their id bitmaps unbudgeted and assert that none carries a
-        // reservation (`Bitmap::into_unbudgeted`), so they cannot run under the
-        // budget until they hold budgeted bitmaps. Until then:
-        // - `Limits::memory_bytes` does not bound the program;
-        // - `peak_memory_bytes` and `reads` leave it out, reporting only the
-        //   count row.
+        // The program runs outside the request's row memory budget, exactly
+        // as the same count runs on the native frontend. Its native count
+        // paths hold their id bitmaps unbudgeted and assert that none carries
+        // a charge (`Bitmap::into_unbudgeted`), so they cannot run under the
+        // budget until they hold budgeted bitmaps. Until then
+        // `Limits::memory_bytes` does not bound the program, and
+        // `peak_memory_bytes` leaves it out. A reads-only budget charges
+        // nothing and bounds nothing, so the program runs under one as it
+        // would with none, and its reads are added to the request's.
         // The program holds the label, edge-type or index bitmaps it decodes,
         // and a one-hop count streams adjacency from its anchor's bitmap. It
         // holds no row or record per counted element, unlike row mode.
-        let budget = self.row_memory.take();
+        let counted = memory::Budget::reads_only();
+        let request = self.row_memory.replace(counted.clone());
         let executed = self
             .execute_steps(
                 plan.steps(),
@@ -33,7 +38,8 @@ impl ExecutionContext<'_> {
                 plan.execution_program(),
             )
             .await;
-        self.row_memory = budget;
+        self.row_memory = request;
+        self.row_budget().record_reads(counted.reads());
         executed?;
         let mut returns = self.finish_returns(plan.executable_returns())?;
         let Some(ReturnedValue::Present(ExecutionValue::Count(count))) =

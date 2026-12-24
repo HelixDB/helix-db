@@ -313,7 +313,8 @@ pub(in crate::execution::interpreter) struct ExecutionContext<'db> {
     pub(in crate::execution::interpreter) commit_timings: crate::query_resources::CommitTimings,
     /// Concurrent secondary-set child reads shared by every step context of
     /// the request.
-    pub(in crate::execution::interpreter) shared_index_reads: Arc<super::access::SharedIndexReads>,
+    pub(in crate::execution::interpreter) shared_index_reads:
+        Arc<crate::query_resources::shared_reads::SharedIndexReads>,
     /// Server-Timing totals of the request's substring filters, shared by
     /// every step context of the request.
     pub(in crate::execution::interpreter) substring_timings:
