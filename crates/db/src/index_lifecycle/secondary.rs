@@ -5798,7 +5798,7 @@ mod tests {
                 "User",
                 "embedding",
                 2,
-                crate::search::vector::VectorDistanceMetric::Cosine,
+                crate::vector_model::VectorDistanceMetric::Cosine,
             )
             .expect("vector fixture validates"),
         )

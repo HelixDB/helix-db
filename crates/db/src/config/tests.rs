@@ -17,7 +17,7 @@ use crate::index_lifecycle::{
     IndexElementKind, IndexIdentityFamily, ValidatedDynamicIndexDefinition,
     ValidatedSecondaryIndexDefinition,
 };
-use crate::search::vector::VectorDistanceMetric;
+use crate::vector_model::VectorDistanceMetric;
 use helix_planner::{catalog, ir};
 
 fn v2_secondary(definition: SecondaryIndexDefinition) -> ValidatedDynamicIndexDefinition {

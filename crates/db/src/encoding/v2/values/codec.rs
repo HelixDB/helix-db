@@ -27,7 +27,7 @@ use crate::index_lifecycle::{
     ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
     VectorPhysicalLayout, VectorRoutingLayoutV2, WriterEpoch,
 };
-use crate::search::vector::VectorDistanceMetric;
+use crate::vector_model::VectorDistanceMetric;
 
 pub(super) const ENCODING_TYPE_LEN: usize = core::mem::size_of::<u8>();
 pub(super) const U8_LEN: usize = core::mem::size_of::<u8>();

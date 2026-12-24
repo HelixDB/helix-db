@@ -53,6 +53,7 @@ mod runtime_dependencies;
 pub mod search;
 mod slate_cache;
 mod transaction;
+mod vector_model;
 mod write_runtime;
 
 pub use runtime_dependencies::{IndexRuntimeReadiness, ProcessLocalDatabaseToken};
