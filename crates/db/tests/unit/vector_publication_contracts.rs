@@ -22,6 +22,7 @@ use crate::encoding::property::Property;
 use crate::encoding::v2::legacy::vector::transaction_guard::{
     encode_active_txn_guard, LegacyVectorTxnGuardKey,
 };
+use crate::encoding::v2::values::indexes::vector::metadata::{decode_metadata, encode_metadata};
 use crate::index_lifecycle::mutation_catalog::MutationCatalogEntry;
 use crate::index_lifecycle::outbox::CommittedOperationStep;
 use crate::index_lifecycle::queue::publication::VectorPublicationResources;
@@ -114,7 +115,7 @@ async fn empty_tenant_reclamation_fails_closed() {
         .await
         .expect("partition metadata is readable")
         .expect("partition metadata exists");
-    let metadata = || vector::decode_metadata(&stored).expect("partition metadata decodes");
+    let metadata = || decode_metadata(&stored).expect("partition metadata decodes");
 
     // Stages `metadata`, optionally clears every other row of the namespace,
     // and stages an optional guard in a transaction that is never committed,
@@ -143,7 +144,7 @@ async fn empty_tenant_reclamation_fails_closed() {
                 }
             }
             transaction
-                .put(metadata_key, vector::encode_metadata(&metadata).as_slice())
+                .put(metadata_key, encode_metadata(&metadata).as_slice())
                 .expect("fixture metadata stages");
             if let Some(guard) = guard {
                 transaction

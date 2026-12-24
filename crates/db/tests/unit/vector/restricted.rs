@@ -21,18 +21,21 @@ use slatedb::object_store::{
 use slatedb::IsolationLevel;
 
 use super::*;
+use crate::encoding::keys::scope::DataScope;
 use crate::encoding::v2::keys::indexes::vector::{
     VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorLayer0NeighborsKey,
     VectorSimHashDirectoryKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::markers::encode_simhash_directory_marker_v1;
+use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    encode_item, encode_metadata, MeasuredVectorTransaction, VectorIndexConfig, VectorIndexMetadata,
+    encode_item, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
+    VectorIndexMetadata,
 };
 
 /// Distance type without an active persisted semantic binding.
@@ -185,7 +188,13 @@ async fn seed_index_on_store(
 ) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
     let db = Arc::new(slatedb::Db::open(name, object_store).await.unwrap());
     let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
-    let simhash = SimHashCache::new(index.id(), dimension);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        dimension,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     const WRITE_BATCH: u64 = 5_000;
     let mut first = 1_u64;
     while first <= entity_count {
@@ -254,7 +263,13 @@ async fn seed_empty_graph_directory(
             .unwrap(),
     );
     let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
-    let simhash = SimHashCache::new(index.id(), dimension);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        dimension,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for entity_id in 1..=entity_count {
         let mut vector = vec![0.0; dimension];
@@ -323,7 +338,13 @@ async fn seed_filtered_graph<D: Distance>(
             .unwrap(),
     );
     let index = VectorIndex::<D>::new(name);
-    let simhash = SimHashCache::new(index.id(), 2);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        2,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for (entity_id, vector, neighbors) in rows {
         let hash = simhash.compute_and_cache(&txn, *entity_id, vector).unwrap();
@@ -800,7 +821,13 @@ async fn assert_exact_metric<D: Distance>(name: &str) {
             .unwrap(),
     );
     let index = VectorIndex::<D>::new(name);
-    let simhash = SimHashCache::new(index.id(), 2);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        2,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for (entity_id, vector) in [
         (2, vec![1.0, 0.0]),

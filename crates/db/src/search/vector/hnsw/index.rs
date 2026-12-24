@@ -61,6 +61,8 @@ use super::randomness::{LayerSelector, SearchRandomness};
 #[cfg(test)]
 use super::search;
 use super::search::{SearchObserver, SearchSession};
+#[cfg(test)]
+use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::cache::store::{
     SimHashReadStats, VectorMemoryAccess, VectorMemoryPendingDirtyRows, VectorMemoryStore,
 };
@@ -78,7 +80,7 @@ use crate::search::vector::{
     VectorIndexMetadata, VectorWriteMeasurement,
 };
 #[cfg(test)]
-use crate::search::vector::{encode_item, encode_metadata, index_id_from_name, SimHashMode};
+use crate::search::vector::{encode_item, index_id_from_name, SimHashMode};
 
 /// Read accounting for one canonical vector payload lookup.
 #[derive(Debug, Default, Clone, Copy)]

@@ -20,11 +20,12 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorLayer0NeighborsKey,
 };
 use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
+use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::search::vector::distance::{Cosine, Distance};
 use crate::search::vector::item::Item;
 use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
 use crate::search::vector::{
-    encode_item, encode_metadata, SearchParams, SimHashMode, VectorIndexConfig, VectorIndexMetadata,
+    encode_item, SearchParams, SimHashMode, VectorIndexConfig, VectorIndexMetadata,
 };
 
 const DIMENSION: usize = 2;
@@ -105,7 +106,13 @@ async fn seed_scale_index(entity_count: u64) -> (std::sync::Arc<slatedb::Db>, Ve
         .with_m(32)
         .with_m0(64)
         .with_ef_construction(200);
-    let simhash = SimHashCache::new(index.scale_index_id(), DIMENSION);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.scale_index_id(),
+        DIMENSION,
+        crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+        &crate::search::vector::SimHasherRegistry::default(),
+    )
+    .expect("the scale dimension fits the default registry");
 
     let mut first_entity = 1_u64;
     while first_entity <= entity_count {

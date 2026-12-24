@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use super::hnsw::{model, neighbor_set};
 use super::*;
 use crate::encoding::v2::values::indexes::vector::{
-    ActiveScoreSemantic, CosineNormPolicyId, MetricKind, VectorCodecKind,
+    ActiveMetricKind, ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId,
 };
 
 /// Unsupported in-memory kernel used to prove durable semantics fail closed.
@@ -52,24 +52,24 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     assert!(spaces::simple::is_forced_scalar_kernel());
 
     let cosine = distance::ActiveVectorSemantics::for_distance::<distance::Cosine>().unwrap();
-    assert_eq!(cosine.metric().kind(), MetricKind::Cosine);
-    assert_eq!(cosine.codec().kind(), VectorCodecKind::F32V1);
+    assert_eq!(cosine.metric(), ActiveMetricKind::Cosine);
+    assert_eq!(cosine.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(cosine.score(), ActiveScoreSemantic::CosineHalfF32V1);
     assert_eq!(
         cosine.cosine_norm(),
         Some(CosineNormPolicyId::RejectZeroScaledL2V1)
     );
     let euclidean = distance::ActiveVectorSemantics::for_distance::<distance::Euclidean>().unwrap();
-    assert_eq!(euclidean.metric().kind(), MetricKind::Euclidean);
-    assert_eq!(euclidean.codec().kind(), VectorCodecKind::F32V1);
+    assert_eq!(euclidean.metric(), ActiveMetricKind::Euclidean);
+    assert_eq!(euclidean.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(
         euclidean.score(),
         ActiveScoreSemantic::SquaredEuclideanF32V1
     );
     assert_eq!(euclidean.cosine_norm(), None);
     let manhattan = distance::ActiveVectorSemantics::for_distance::<distance::Manhattan>().unwrap();
-    assert_eq!(manhattan.metric().kind(), MetricKind::Manhattan);
-    assert_eq!(manhattan.codec().kind(), VectorCodecKind::F32V1);
+    assert_eq!(manhattan.metric(), ActiveMetricKind::Manhattan);
+    assert_eq!(manhattan.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(manhattan.score(), ActiveScoreSemantic::ManhattanF32V1);
     assert_eq!(manhattan.cosine_norm(), None);
     assert_eq!(
