@@ -556,7 +556,9 @@ fn validate_legacy_row<D: Distance>(
         VectorKey::UpperVector(_) | VectorKey::Vector(_) => {
             match decode_item_borrowed::<D>(value, dimension) {
                 Ok(_) => {}
-                Err(super::VectorItemDecodeError::ZeroNormCosineVector) => {
+                Err(super::VectorItemDecodeError::InvalidVector(
+                    super::VectorValidationError::ZeroNormCosineVector,
+                )) => {
                     return Err("legacy cosine vector payload has zero norm".to_string());
                 }
                 Err(error) => {

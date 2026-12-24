@@ -17,7 +17,7 @@ use crate::search::vector::storage::transaction::MeasuredVectorTransaction;
 use crate::transaction::Mutation;
 
 use self::registry::SimHasherRegistryError;
-use super::ValidatedMetricVector;
+use super::{ValidatedMetricVector, VectorDimensionMismatch, VectorValidationError};
 
 pub(crate) use registry::{SimHashIdentity, SimHasherRegistry, SimHasherRegistryLimits};
 
@@ -202,9 +202,8 @@ impl SimHashCache {
         vector: &[f32],
     ) -> Result<SimHash, HelixDbError> {
         let simhash = self.simhasher.hash_from_slice(vector).map_err(
-            |SimHashError::DimensionMismatch { expected, actual }| HelixDbError::InvalidDimension {
-                expected,
-                got: actual,
+            |SimHashError::DimensionMismatch { expected, actual }| {
+                VectorValidationError::from(VectorDimensionMismatch { expected, actual })
             },
         )?;
         self.set(txn, node_id, simhash)?;
@@ -222,9 +221,8 @@ impl SimHashCache {
         vector: &ValidatedMetricVector<'_>,
     ) -> Result<SimHash, HelixDbError> {
         let simhash = vector.values().compute_simhash(&self.simhasher).map_err(
-            |SimHashError::DimensionMismatch { expected, actual }| HelixDbError::InvalidDimension {
-                expected,
-                got: actual,
+            |SimHashError::DimensionMismatch { expected, actual }| {
+                VectorValidationError::from(VectorDimensionMismatch { expected, actual })
             },
         )?;
         let key = self.make_simhash_key(node_id);

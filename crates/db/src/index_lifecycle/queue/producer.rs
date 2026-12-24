@@ -29,6 +29,7 @@ use crate::index_lifecycle::work::TextPartition;
 use crate::index_lifecycle::{
     outbox, IndexOperationBlocker, IndexOperationExecutionState, IndexOperationId, IndexRecordV2,
 };
+use crate::search::vector::VectorValidationError;
 
 use super::backlog::{
     BacklogReservation, BlockedBuild, BlockerRepair, IndexOperationBacklog, OperationCharge,
@@ -257,7 +258,9 @@ impl QueuedMutationCollector {
                         Err(_) if target.build_operation.is_some() => None,
                         // An already-invalid Active row stays untouched until a
                         // rebuild.
-                        Err(HelixDbError::VectorComponentMagnitudeExceeded { .. }) => continue,
+                        Err(HelixDbError::InvalidVector(
+                            VectorValidationError::ComponentMagnitudeExceeded { .. },
+                        )) => continue,
                         Err(error) => return Err(error),
                     };
                     let queue_target =

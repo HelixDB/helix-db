@@ -17,7 +17,7 @@ use db::execution::interpreter::{
     ElementRef, ExecutionResult, ExecutionRow, ExecutionScalar, ExecutionValue,
 };
 use db::index_lifecycle::{IndexDdlReceipt, IndexOperationBlockerCode, IndexOperationStatus};
-use db::search::{vector::VectorDistanceMetric, vector_index_name};
+use db::search::{vector, vector::VectorDistanceMetric, vector_index_name};
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch;
 use helix_ast::expr::Expr;
@@ -690,31 +690,41 @@ impl InvalidVectorUpdate {
             Self::WrongDimension => assert!(
                 matches!(
                     error,
-                    db::error::HelixDbError::InvalidDimension {
-                        expected: 2,
-                        got: 1
-                    }
+                    db::error::HelixDbError::InvalidVector(
+                        vector::VectorValidationError::DimensionMismatch(
+                            vector::VectorDimensionMismatch {
+                                expected: 2,
+                                actual: 1
+                            }
+                        )
+                    )
                 ),
                 "wrong-dimension update returned {error:?}"
             ),
             Self::NotANumber => assert!(
                 matches!(
                     error,
-                    db::error::HelixDbError::InvalidVectorComponent { index: 0 }
+                    db::error::HelixDbError::InvalidVector(
+                        vector::VectorValidationError::NonFiniteComponent { index: 0 }
+                    )
                 ),
                 "NaN update returned {error:?}"
             ),
             Self::PositiveInfinity => assert!(
                 matches!(
                     error,
-                    db::error::HelixDbError::InvalidVectorComponent { index: 1 }
+                    db::error::HelixDbError::InvalidVector(
+                        vector::VectorValidationError::NonFiniteComponent { index: 1 }
+                    )
                 ),
                 "positive-infinity update returned {error:?}"
             ),
             Self::NegativeInfinity => assert!(
                 matches!(
                     error,
-                    db::error::HelixDbError::InvalidVectorComponent { index: 0 }
+                    db::error::HelixDbError::InvalidVector(
+                        vector::VectorValidationError::NonFiniteComponent { index: 0 }
+                    )
                 ),
                 "negative-infinity update returned {error:?}"
             ),
@@ -1123,13 +1133,13 @@ fn record_public_rejection<T>(
         2,
     );
     match result {
-        Err(db::error::HelixDbError::VectorComponentMagnitudeExceeded {
+        Err(db::error::HelixDbError::InvalidVector(vector::VectorValidationError::ComponentMagnitudeExceeded {
             metric: actual_metric,
             dimension,
             component_index,
             observed_magnitude: actual_magnitude,
             inclusive_maximum: actual_maximum,
-        }) if actual_metric == metric
+        })) if actual_metric == metric
             && dimension == 2
             && component_index == 0
             && actual_magnitude == observed_magnitude
@@ -1604,7 +1614,12 @@ async fn public_managed_search_executes_every_active_vector_metric() {
         .await
         .expect_err("zero-norm cosine update fails closed");
     assert!(
-        matches!(error, db::error::HelixDbError::ZeroNormCosineVector),
+        matches!(
+            error,
+            db::error::HelixDbError::InvalidVector(
+                vector::VectorValidationError::ZeroNormCosineVector
+            )
+        ),
         "zero-norm cosine update returned {error:?}"
     );
     assert_eq!(

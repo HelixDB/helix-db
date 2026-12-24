@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use super::unaligned_vector::UnalignedVector;
-use super::{VectorDimension, VectorDistanceMetric};
+use super::{VectorDimension, VectorDimensionMismatch, VectorDistanceMetric, VectorRef};
 
 /// Inclusive component magnitude limit for a bounded active metric.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,12 +109,7 @@ impl<'a> ValidatedMetricVector<'a> {
         metric: VectorDistanceMetric,
         dimension: VectorDimension,
     ) -> Result<Self, VectorValidationError> {
-        if values.len() != dimension.get() {
-            return Err(VectorValidationError::DimensionMismatch {
-                expected: dimension.get(),
-                actual: values.len(),
-            });
-        }
+        VectorRef::try_new(&values, dimension)?;
         for (index, component) in values.iter().enumerate() {
             if !component.is_finite() {
                 return Err(VectorValidationError::NonFiniteComponent { index });
@@ -194,7 +189,7 @@ impl<'a> ValidatedMetricVector<'a> {
 
 /// Failure to derive a finite positive component limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum VectorMagnitudeDomainError {
+pub enum VectorMagnitudeDomainError {
     /// Integer arithmetic could not represent the dimension divisor.
     #[error("vector magnitude limit arithmetic overflowed for dimension {dimension}")]
     DimensionArithmeticOverflow {
@@ -211,25 +206,38 @@ pub(crate) enum VectorMagnitudeDomainError {
     },
 }
 
-/// Complete metric-vector boundary validation failure.
+/// Why a vector cannot be bound to an index's metric and dimension.
+///
+/// This is the one declaration of the validation cases. `HelixDbError` holds
+/// it for a rejected query argument or written property, and
+/// `VectorItemDecodeError` holds it for a stored row. Each message is the
+/// text a rejected request shows its client; a stored row words the same
+/// cases itself.
+///
+/// ```
+/// use db::error::HelixDbError;
+/// use db::search::vector::VectorValidationError;
+///
+/// let error = HelixDbError::from(VectorValidationError::NonFiniteComponent { index: 1 });
+/// assert_eq!(
+///     error.to_string(),
+///     "Invalid vector component at index 1: value must be finite"
+/// );
+/// assert!(error.is_invalid_vector_input());
+/// ```
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub(crate) enum VectorValidationError {
+pub enum VectorValidationError {
     /// The vector length did not match authoritative metadata.
-    #[error("vector dimension mismatch: expected {expected}, got {actual}")]
-    DimensionMismatch {
-        /// Authoritative component count.
-        expected: usize,
-        /// Observed component count.
-        actual: usize,
-    },
+    #[error("Invalid vector dimension: expected {}, got {}", .0.expected, .0.actual)]
+    DimensionMismatch(#[from] VectorDimensionMismatch),
     /// One component was NaN or infinite.
-    #[error("vector component {index} is not finite")]
+    #[error("Invalid vector component at index {index}: value must be finite")]
     NonFiniteComponent {
         /// Zero-based component offset.
         index: usize,
     },
     /// Cosine distance received a true zero vector.
-    #[error("cosine vector norm must be non-zero")]
+    #[error("Invalid cosine vector: norm must be non-zero")]
     ZeroNormCosineVector,
     /// A finite component exceeded the inclusive metric/dimension limit.
     #[error(
@@ -248,7 +256,9 @@ pub(crate) enum VectorValidationError {
         inclusive_maximum: f32,
     },
     /// The limit formula could not be evaluated safely.
-    #[error(transparent)]
+    // A request reports this as a storage invariant failure with its cause.
+    // A stored row words it differently: see `VectorItemDecodeError`.
+    #[error("Storage invariant violated: {0}")]
     MagnitudeDomain(#[from] VectorMagnitudeDomainError),
 }
 
@@ -344,7 +354,7 @@ mod tests {
                 VectorDistanceMetric::Euclidean,
                 dimension
             ),
-            Err(VectorValidationError::DimensionMismatch { .. })
+            Err(VectorValidationError::DimensionMismatch(_))
         ));
         assert!(matches!(
             ValidatedMetricVector::try_from_slice(

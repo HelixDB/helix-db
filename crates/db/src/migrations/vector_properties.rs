@@ -350,9 +350,9 @@ async fn materialize_properties(
                 .await
         );
         let read = match read {
-            Err(HelixDbError::InvalidVectorItem(
-                vector::VectorItemDecodeError::ZeroNormCosineVector,
-            )) => {
+            Err(HelixDbError::InvalidVectorItem(vector::VectorItemDecodeError::InvalidVector(
+                vector::VectorValidationError::ZeroNormCosineVector,
+            ))) => {
                 return Err(HelixDbError::LegacyZeroNormCosineVector {
                     element_kind,
                     label: definition.label().as_str().to_string(),

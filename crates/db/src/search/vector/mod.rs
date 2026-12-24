@@ -131,6 +131,9 @@ mod storage;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod unaligned_vector;
+#[cfg(test)]
+#[path = "../../../tests/unit/vector/validation_error_contracts.rs"]
+mod validation_error_contract_tests;
 
 use std::num::NonZeroUsize;
 
@@ -176,9 +179,12 @@ pub(crate) use cache::registry::{VectorCacheRegistry, VectorCacheVisibility};
 pub(crate) use cache::store::VectorMemoryStore;
 pub use configuration::VectorConfigError;
 pub(crate) use configuration::VectorIndexState;
-pub use dimension::{SameDimensionPair, VectorDimension, VectorDimensionError, VectorRef};
+pub use dimension::{
+    SameDimensionPair, VectorDimension, VectorDimensionError, VectorDimensionMismatch, VectorRef,
+};
 pub use distance::Distance;
-pub(crate) use domain::{ValidatedMetricVector, VectorValidationError};
+pub(crate) use domain::ValidatedMetricVector;
+pub use domain::{VectorMagnitudeDomainError, VectorValidationError};
 pub(crate) use generation::ValidatedVectorCleanupAuthority;
 pub(crate) use generation::{ValidatedVectorBuildGenerationHandle, VectorGenerationIdentity};
 pub(crate) use generation::{ValidatedVectorGenerationHandle, VectorGenerationValidationError};
@@ -806,14 +812,7 @@ pub(crate) fn decode_item_borrowed<'a, D: Distance>(
     let vector = unaligned_vector::UnalignedVector::from_bytes(parts.payload())
         .map_err(|error| VectorItemDecodeError::InvalidPayload(error.to_string()))?;
 
-    if vector.len() != expected_dimension.get() {
-        return Err(VectorItemDecodeError::DimensionMismatch {
-            expected: expected_dimension.get(),
-            actual: vector.len(),
-        });
-    }
-    let vector = ValidatedMetricVector::try_new(vector, D::SEMANTICS.metric(), expected_dimension)
-        .map_err(VectorItemDecodeError::from)?
+    let vector = ValidatedMetricVector::try_new(vector, D::SEMANTICS.metric(), expected_dimension)?
         .into_values();
 
     let expected_header = D::new_header(&vector);
@@ -857,72 +856,50 @@ pub enum VectorItemDecodeError {
     /// The payload bytes do not hold whole `f32` components.
     #[error("invalid vector item payload: {0}")]
     InvalidPayload(String),
-    /// The metric's component magnitude limit could not be derived for the
-    /// bound dimension.
-    #[error("vector item dimension arithmetic overflow")]
-    DimensionArithmeticOverflow,
-    /// The payload length did not match the bound dimension.
-    #[error("vector item dimension mismatch: expected {expected}, got {actual}")]
-    DimensionMismatch {
-        /// Component count required by the bound dimension.
-        expected: usize,
-        /// Component count present in the row.
-        actual: usize,
-    },
-    /// A logical vector component was NaN or infinite.
-    #[error("vector item component {index} is not finite")]
-    NonFiniteComponent {
-        /// Zero-based logical component offset.
-        index: usize,
-    },
-    /// A persisted cosine vector had true zero norm.
-    #[error("cosine vector item norm must be non-zero")]
-    ZeroNormCosineVector,
-    /// A finite logical component exceeded its metric/dimension score-safe domain.
-    #[error(
-        "{metric:?} vector item dimension {dimension} component {component_index} magnitude {observed_magnitude} exceeds inclusive maximum {inclusive_maximum}"
-    )]
-    ComponentMagnitudeExceeded {
-        /// Bound distance metric.
-        metric: VectorDistanceMetric,
-        /// Authoritative component count.
-        dimension: usize,
-        /// Zero-based logical component offset.
-        component_index: usize,
-        /// Absolute observed component value.
-        observed_magnitude: f32,
-        /// Inclusive accepted maximum.
-        inclusive_maximum: f32,
-    },
+    /// The decoded vector is outside its index's metric and dimension domain.
+    #[error(fmt = fmt_stored_vector_rejection)]
+    InvalidVector(#[from] VectorValidationError),
     /// The stored header was not the canonical header for the payload and metric.
     #[error("vector item header does not match its payload and bound metric semantic")]
     HeaderMismatch,
 }
 
-impl From<VectorValidationError> for VectorItemDecodeError {
-    fn from(error: VectorValidationError) -> Self {
-        match error {
-            VectorValidationError::DimensionMismatch { expected, actual } => {
-                Self::DimensionMismatch { expected, actual }
-            }
-            VectorValidationError::NonFiniteComponent { index } => {
-                Self::NonFiniteComponent { index }
-            }
-            VectorValidationError::ZeroNormCosineVector => Self::ZeroNormCosineVector,
-            VectorValidationError::ComponentMagnitudeExceeded {
-                metric,
-                dimension,
-                component_index,
-                observed_magnitude,
-                inclusive_maximum,
-            } => Self::ComponentMagnitudeExceeded {
-                metric,
-                dimension,
-                component_index,
-                observed_magnitude,
-                inclusive_maximum,
-            },
-            VectorValidationError::MagnitudeDomain(_) => Self::DimensionArithmeticOverflow,
+/// Words a validation failure the way a stored row reports it.
+///
+/// Stored rows had these messages before they shared
+/// [`VectorValidationError`] with requests, and clients read them after
+/// `Invalid vector item: `, so they stay apart from the request wording.
+fn fmt_stored_vector_rejection(
+    rejection: &VectorValidationError,
+    formatter: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    match rejection {
+        VectorValidationError::DimensionMismatch(VectorDimensionMismatch { expected, actual }) => {
+            write!(
+                formatter,
+                "vector item dimension mismatch: expected {expected}, got {actual}"
+            )
+        }
+        VectorValidationError::NonFiniteComponent { index } => {
+            write!(formatter, "vector item component {index} is not finite")
+        }
+        VectorValidationError::ZeroNormCosineVector => {
+            formatter.write_str("cosine vector item norm must be non-zero")
+        }
+        VectorValidationError::ComponentMagnitudeExceeded {
+            metric,
+            dimension,
+            component_index,
+            observed_magnitude,
+            inclusive_maximum,
+        } => write!(
+            formatter,
+            "{metric:?} vector item dimension {dimension} component {component_index} magnitude {observed_magnitude} exceeds inclusive maximum {inclusive_maximum}"
+        ),
+        // Differs from a request, which reports a storage invariant failure
+        // and keeps the cause.
+        VectorValidationError::MagnitudeDomain(_) => {
+            formatter.write_str("vector item dimension arithmetic overflow")
         }
     }
 }
@@ -1121,20 +1098,24 @@ mod tests {
 
         assert!(matches!(
             decode_item::<distance::Cosine>(&encoded, VectorDimension::try_new(2).unwrap()),
-            Err(VectorItemDecodeError::DimensionMismatch {
-                expected: 2,
-                actual: 3
-            })
+            Err(VectorItemDecodeError::InvalidVector(
+                VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                    expected: 2,
+                    actual: 3
+                })
+            ))
         ));
 
         let mut trailing = encoded.to_vec();
         trailing.extend_from_slice(&4.0_f32.to_ne_bytes());
         assert!(matches!(
             decode_item::<distance::Cosine>(&trailing, dimension),
-            Err(VectorItemDecodeError::DimensionMismatch {
-                expected: 3,
-                actual: 4
-            })
+            Err(VectorItemDecodeError::InvalidVector(
+                VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 4
+                })
+            ))
         ));
 
         let mut non_finite = encoded.to_vec();
@@ -1143,7 +1124,9 @@ mod tests {
             .copy_from_slice(&f32::NAN.to_ne_bytes());
         assert!(matches!(
             decode_item::<distance::Cosine>(&non_finite, dimension),
-            Err(VectorItemDecodeError::NonFiniteComponent { index: 0 })
+            Err(VectorItemDecodeError::InvalidVector(
+                VectorValidationError::NonFiniteComponent { index: 0 }
+            ))
         ));
 
         let mut wrong_header = encoded.to_vec();

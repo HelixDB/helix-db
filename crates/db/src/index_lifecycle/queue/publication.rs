@@ -2629,10 +2629,7 @@ impl FailureKind {
             | HelixDbError::IndexNotFound(_)
             | HelixDbError::UniqueConstraintViolation { .. }
             | HelixDbError::UnsupportedUniqueIndexValueType { .. }
-            | HelixDbError::InvalidDimension { .. }
-            | HelixDbError::InvalidVectorComponent { .. }
-            | HelixDbError::VectorComponentMagnitudeExceeded { .. }
-            | HelixDbError::ZeroNormCosineVector
+            | HelixDbError::InvalidVector(_)
             | HelixDbError::LegacyZeroNormCosineVector { .. }
             | HelixDbError::InvariantViolation(_) => Self::Deterministic,
         }

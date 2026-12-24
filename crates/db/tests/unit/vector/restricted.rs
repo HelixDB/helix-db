@@ -34,7 +34,7 @@ use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    encode_item, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
+    self, encode_item, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
     VectorIndexMetadata,
 };
 
@@ -2337,7 +2337,9 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
                 &validation_candidates,
             )
             .await,
-        Err(HelixDbError::InvalidDimension { .. })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(_)
+        ))
     ));
     let mut non_finite = vec![0.0; 8];
     non_finite[3] = f32::INFINITY;
@@ -2350,7 +2352,9 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
                 &validation_candidates,
             )
             .await,
-        Err(HelixDbError::InvalidVectorComponent { index: 3 })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::NonFiniteComponent { index: 3 }
+        ))
     ));
     assert!(matches!(
         exact_index
@@ -2361,7 +2365,9 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
                 &validation_candidates,
             )
             .await,
-        Err(HelixDbError::ZeroNormCosineVector)
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::ZeroNormCosineVector
+        ))
     ));
 
     let db = Arc::new(
