@@ -287,19 +287,18 @@ pub(crate) async fn upsert<D: Distance>(
     layer: Option<u16>,
 ) -> Result<(), HelixDbError> {
     let mut session = VectorBuildSession::new(SESSION_BYTES);
-    index
-        .insert_with_build_session(
+    let mut staging = session.begin_entity(None);
+    staging
+        .insert(
+            index,
             txn,
             node_id,
             vector,
             VectorInsertContract::Upsert,
             layer,
-            &mut session,
         )
         .await?;
-    session.flush_all(txn)?;
-    session.enforce_limits(txn)?;
-    session.admit_entity();
+    staging.flush(txn)?.enforce_limits(txn)?.admit();
     Ok(())
 }
 
@@ -313,19 +312,18 @@ pub(in crate::search::vector) async fn insert_fresh<D: Distance>(
     layer: Option<u16>,
 ) -> Result<(), HelixDbError> {
     let mut session = VectorBuildSession::new(SESSION_BYTES);
-    index
-        .insert_with_build_session(
+    let mut staging = session.begin_entity(None);
+    staging
+        .insert(
+            index,
             txn,
             node_id,
             vector,
             VectorInsertContract::ProvenFresh(FreshVectorBuildProof::for_test()),
             layer,
-            &mut session,
         )
         .await?;
-    session.flush_all(txn)?;
-    session.enforce_limits(txn)?;
-    session.admit_entity();
+    staging.flush(txn)?.enforce_limits(txn)?.admit();
     Ok(())
 }
 
@@ -336,11 +334,8 @@ pub(crate) async fn delete<D: Distance>(
     node_id: NodeId,
 ) -> Result<(), HelixDbError> {
     let mut session = VectorBuildSession::new(SESSION_BYTES);
-    index
-        .stage_delete_with_build_session(txn, node_id, &mut session)
-        .await?;
-    session.flush_all(txn)?;
-    session.enforce_limits(txn)?;
-    session.admit_entity();
+    let mut staging = session.begin_entity(None);
+    staging.delete(index, txn, node_id).await?;
+    staging.flush(txn)?.enforce_limits(txn)?.admit();
     Ok(())
 }

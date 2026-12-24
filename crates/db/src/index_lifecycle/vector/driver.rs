@@ -50,11 +50,11 @@ use crate::encoding::v2::keys::{
 use crate::encoding::v2::values::property::view;
 use crate::encoding::v2::values::{
     decode_applied_state, decode_build_delta, decode_index_record, decode_partition_mapping,
-    encode_applied_state, encode_metadata_value, encode_partition_mapping,
+    encode_applied_state, encode_metadata_value,
 };
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
-    self, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
+    self, shrink_off_executor, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
     ValidatedVectorBuildGenerationHandle, ValidatedVectorCleanupAuthority,
     ValidatedVectorGenerationHandle, VectorBuildSession, VectorBuildSessionStats,
     VectorCleanupFrom, VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteMeasurement,
@@ -82,8 +82,8 @@ use crate::index_lifecycle::{
     LegacyVectorValidationProgress, NoCursorProgress, OperationCounters, PhysicalGeneration,
     PrefixScanProgress, SourceScanProgress, StepGate, TextPartition,
     ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorBuildProgress,
-    VectorBuildStage, VectorCleanupProgress, VectorPhysicalIdWatermark, VectorPhysicalIndexId,
-    VectorPhysicalLayout, VectorRoutingLayoutV2,
+    VectorBuildStage, VectorCleanupProgress, VectorPhysicalIndexId, VectorPhysicalLayout,
+    VectorRoutingLayoutV2,
 };
 use crate::transaction::Mutation;
 
@@ -623,25 +623,12 @@ impl<D: Distance> CheckedOutSession<D> {
 
     /// Binds the session to its latest share of the budget.
     ///
-    /// Call between entities, with every dirty row flushed. When the share
-    /// fell below what the session holds, the session shrinks on the blocking
-    /// pool. One that cannot shrink is replaced by a fresh session, which
-    /// plans alike because the planning transaction holds every flushed row.
+    /// Call between entities, with every dirty row flushed.
+    #[cfg(test)]
     async fn rebind(&mut self) {
-        let share = self.lease.share();
-        if share == self.bound {
-            return;
-        }
-        let fell = share < self.bound;
-        self.bound = share;
-        self.session.set_max_retained_bytes(share);
-        if !fell || !self.session.exceeds_limits() {
-            return;
-        }
-        let session = core::mem::replace(&mut self.session, VectorBuildSession::new(share));
-        self.session = shrink_off_executor(session, |session| session.shrink_to(usize::MAX))
-            .await
-            .unwrap_or_else(|| VectorBuildSession::new(share));
+        self.session
+            .rebind(&mut self.bound, self.lease.share())
+            .await;
     }
 
     /// Offers the session for retention at `checkpoint`, keeping its lease
@@ -674,24 +661,6 @@ impl<D: Distance> core::ops::Deref for CheckedOutSession<D> {
 impl<D: Distance> core::ops::DerefMut for CheckedOutSession<D> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.session
-    }
-}
-
-/// Runs `shrink` on `session` on the blocking pool.
-///
-/// Returns `None` when the session could not shrink or runtime shutdown
-/// cancelled the shrink; the session was then dropped on the blocking pool.
-async fn shrink_off_executor<S: Send + 'static>(
-    mut session: S,
-    shrink: impl FnOnce(&mut S) -> Result<()> + Send + 'static,
-) -> Option<S> {
-    let shrunk = tokio::task::spawn_blocking(move || shrink(&mut session).map(|()| session)).await;
-    match shrunk {
-        Ok(shrunk) => shrunk.ok(),
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => None,
-        },
     }
 }
 
@@ -3097,10 +3066,6 @@ async fn has_pre_queue_deltas(
     Ok(found)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "legacy validation binds exact catalog, operation, namespace, and batch authorities"
-)]
 async fn adopt_legacy<D: Distance>(
     transaction: &DbTransaction,
     scope: DataScope,
@@ -3306,10 +3271,6 @@ async fn adopt_legacy<D: Distance>(
     ))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "directory validation binds exact catalog, operation, namespace, and batch authorities"
-)]
 async fn validate_adopted_directory<D: Distance>(
     transaction: &DbTransaction,
     scope: DataScope,
@@ -3542,6 +3503,15 @@ async fn scan_source<D: Distance>(
     };
     let target = VectorPlanTarget::build(scope, operation, record)?;
     let planning_recorder = VectorWriteRecorder::new();
+    let planner = VectorPlanner {
+        planning: &planning,
+        recorder: &planning_recorder,
+        transaction,
+        target: &target,
+        definition,
+        simhasher_registry: &simhasher_registry,
+        batch_reads,
+    };
     let mut accounting = VectorBatchAccounting::new(progress.counters, limits);
     let mut cursor = progress.cursor.clone();
     let mut exhausted = true;
@@ -3603,16 +3573,13 @@ async fn scan_source<D: Distance>(
             ));
         }
         let outcome = plan_and_apply::<D>(
-            &planning,
-            &planning_recorder,
-            transaction,
-            &target,
-            definition,
-            Arc::clone(&simhasher_registry),
-            batch_reads,
-            entity_id,
-            &[],
-            document.as_ref(),
+            &planner,
+            EntityTransition {
+                entity_id,
+                previous: &[],
+                next_document: document.as_ref(),
+                memo: None,
+            },
             &accounting,
             build_session,
         )
@@ -3626,7 +3593,6 @@ async fn scan_source<D: Distance>(
             next_partition,
         } = outcome
         else {
-            build_session.discard_entity();
             // A full batch, or a blocker behind admitted entities, ends the step.
             let (EntityPlanOutcome::Blocked(blocker), true) = (outcome, accounting.is_empty())
             else {
@@ -3869,31 +3835,62 @@ async fn try_start_presearch<D: Distance + 'static>(
         .await
 }
 
+/// What planning every entity of one step shares.
+pub(super) struct VectorPlanner<'a, 't> {
+    /// The disposable transaction planning reads and writes.
+    pub(super) planning: &'a DbTransaction,
+    pub(super) recorder: &'a VectorWriteRecorder,
+    /// The transaction an admitted entity's writes commit in.
+    pub(super) transaction: &'a DbTransaction,
+    pub(super) target: &'a VectorPlanTarget<'t>,
+    pub(super) definition: &'a ValidatedVectorIndexDefinition,
+    pub(super) simhasher_registry: &'a Arc<vector::SimHasherRegistry>,
+    pub(super) batch_reads: crate::batch_reads::BatchReads,
+}
+
+/// One entity's transition: out of every `previous` partition other than the
+/// next one, then into `next_document`'s, its insert replaying `memo`.
+pub(super) struct EntityTransition<'a> {
+    pub(super) entity_id: IndexEntityId,
+    pub(super) previous: &'a [TextPartition],
+    pub(super) next_document: Option<&'a VectorIndexedDocument>,
+    pub(super) memo: Option<vector::DistanceMemo>,
+}
+
 /// Plans one entity's transition and applies it to `transaction` if it fits.
 ///
 /// The entity is removed from every `previous` partition other than its next
 /// one, then inserted at its deterministic layer. Planning reads and writes
 /// only the disposable `planning` transaction; `transaction` receives new
 /// tenant mappings, publication's reclamations, and the captured plan only
-/// once `accounting` admits the entity.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "planning binds the exact target, descriptor, entity transition, and both transactions"
-)]
+/// once `accounting` admits the entity. The session admits exactly the
+/// entities that return [`EntityPlanOutcome::Admitted`] and discards every
+/// other planned one; one that fails leaves the session to be discarded.
 pub(super) async fn plan_and_apply<D: Distance>(
-    planning: &DbTransaction,
-    planning_recorder: &VectorWriteRecorder,
-    transaction: &DbTransaction,
-    target: &VectorPlanTarget<'_>,
-    definition: &ValidatedVectorIndexDefinition,
-    simhasher_registry: Arc<vector::SimHasherRegistry>,
-    batch_reads: crate::batch_reads::BatchReads,
-    entity_id: IndexEntityId,
-    previous: &[TextPartition],
-    next_document: Option<&VectorIndexedDocument>,
+    planner: &VectorPlanner<'_, '_>,
+    transition: EntityTransition<'_>,
     accounting: &VectorBatchAccounting,
     build_session: &mut CheckedOutSession<D>,
 ) -> Result<EntityPlanOutcome> {
+    let VectorPlanner {
+        planning,
+        recorder: planning_recorder,
+        transaction,
+        target,
+        definition,
+        ..
+    } = *planner;
+    let EntityTransition {
+        entity_id,
+        previous,
+        next_document,
+        memo,
+    } = transition;
+    let CheckedOutSession {
+        session,
+        bound,
+        lease,
+    } = build_session;
     let next_partition = next_document.map(|document| document.partition().clone());
     let next = match next_document {
         Some(document) => {
@@ -3931,23 +3928,26 @@ pub(super) async fn plan_and_apply<D: Distance>(
     });
     let planning_write = planning_recorder.bind(planning);
     let checkpoint = planning_write.checkpoint();
+    let mut staging = session.begin_entity(memo);
     apply_planned_change::<D>(
+        planner,
         &planning_write,
-        target,
-        definition,
-        Arc::clone(&simhasher_registry),
-        batch_reads,
         entity_id,
         &removals,
-        next.as_ref(),
-        next_document,
-        layer,
-        build_session,
+        next.as_ref().zip(next_document).zip(layer).map(
+            |(((resolution, handle), document), layer)| PlannedInsertion {
+                resolution,
+                handle,
+                document,
+                layer,
+            },
+        ),
+        &mut staging,
     )
     .await?;
-    build_session.flush_all(&planning_write)?;
-    build_session.rebind().await;
-    build_session.enforce_limits(&planning_write)?;
+    let mut flushed = staging.flush(&planning_write)?;
+    flushed.rebind(bound, lease.share()).await;
+    let settled = flushed.enforce_limits(&planning_write)?;
     let reclaimed = match target.owner {
         VectorPlanOwner::Build { .. } => Vec::new(),
         VectorPlanOwner::Publication { .. } => {
@@ -3994,6 +3994,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
         &reclaimed,
     )?;
     if entity_vector.encoded_bytes() > accounting.limits.max_single_vector_output_bytes().get() {
+        settled.discard();
         return Ok(EntityPlanOutcome::Blocked(
             IndexOperationBlocker::OversizedEntity {
                 entity_kind: definition.element_kind(),
@@ -4004,6 +4005,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
         ));
     }
     if !accounting.can_admit_output(cumulative_vector, lifecycle_operations, lifecycle_bytes) {
+        settled.discard();
         if accounting.is_empty() {
             return Ok(EntityPlanOutcome::Blocked(
                 IndexOperationBlocker::OversizedEntity {
@@ -4066,7 +4068,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
         }
     }
     plan.apply_to(transaction)?;
-    build_session.admit_entity();
+    settled.admit();
     Ok(EntityPlanOutcome::Admitted {
         vector_writes: cumulative_vector,
         single_vector_output_bytes: entity_vector.encoded_bytes(),
@@ -4076,23 +4078,32 @@ pub(super) async fn plan_and_apply<D: Distance>(
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one deterministic HNSW plan binds every partition endpoint and the exact owner"
-)]
+/// The insertion that ends an entity's transition: its document at `layer` of
+/// the namespace `resolution` resolved.
+struct PlannedInsertion<'a> {
+    resolution: &'a BuildPhysicalResolution,
+    handle: &'a ValidatedVectorGenerationHandle,
+    document: &'a VectorIndexedDocument,
+    layer: u16,
+}
+
+/// Stages through `staging` the deletion of the entity from every removed
+/// namespace, then its insertion at `layer` into the next one.
 async fn apply_planned_change<D: Distance>(
+    planner: &VectorPlanner<'_, '_>,
     write: &MeasuredVectorTransaction<'_>,
-    target: &VectorPlanTarget<'_>,
-    definition: &ValidatedVectorIndexDefinition,
-    simhasher_registry: Arc<vector::SimHasherRegistry>,
-    batch_reads: crate::batch_reads::BatchReads,
     entity_id: IndexEntityId,
     removals: &[(&TextPartition, ValidatedVectorGenerationHandle)],
-    next: Option<&(BuildPhysicalResolution, ValidatedVectorGenerationHandle)>,
-    next_document: Option<&VectorIndexedDocument>,
-    layer: Option<u16>,
-    build_session: &mut VectorBuildSession<D>,
+    next: Option<PlannedInsertion<'_>>,
+    staging: &mut vector::EntityStaging<'_, D>,
 ) -> Result<()> {
+    let VectorPlanner {
+        target,
+        definition,
+        simhasher_registry,
+        batch_reads,
+        ..
+    } = *planner;
     // Every existing namespace is checked against the canonical definition
     // before planning reads its degree limits or entry point, so corrupt
     // metadata fails closed instead of being planned under.
@@ -4106,17 +4117,21 @@ async fn apply_planned_change<D: Distance>(
                 return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
             }
         }
-        VectorIndex::<D>::from_generation(handle, Arc::clone(&simhasher_registry))
-            .with_batch_reads(batch_reads)
-            .stage_delete_with_build_session(write, entity_id.get(), build_session)
-            .await?;
+        let index = VectorIndex::<D>::from_generation(handle, Arc::clone(simhasher_registry))
+            .with_batch_reads(batch_reads);
+        staging.delete(&index, write, entity_id.get()).await?;
     }
-    let (Some((resolution, handle)), Some(document), Some(layer)) = (next, next_document, layer)
+    let Some(PlannedInsertion {
+        resolution,
+        handle,
+        document,
+        layer,
+    }) = next
     else {
         return Ok(());
     };
-    let index =
-        VectorIndex::<D>::from_generation(handle, simhasher_registry).with_batch_reads(batch_reads);
+    let index = VectorIndex::<D>::from_generation(handle, Arc::clone(simhasher_registry))
+        .with_batch_reads(batch_reads);
     // A newly allocated namespace was proven absent before planning. Only a
     // build creates an existing namespace, its unpartitioned one, with its
     // first scanned entity: an Active generation's metadata was written before
@@ -4154,26 +4169,20 @@ async fn apply_planned_change<D: Distance>(
             )
             .map_err(|error| corruption(error.to_string()))?
             .fresh_insert_proof();
-            index
-                .stage_known_fresh_at_layer_with_session(
+            staging
+                .insert_known_fresh_at_layer(
+                    &index,
                     write,
                     entity_id.get(),
                     document.vector(),
                     layer,
                     proof,
-                    build_session,
                 )
                 .await
         }
         VectorPlanOwner::Publication { .. } => {
-            index
-                .stage_upsert_at_layer_with_session(
-                    write,
-                    entity_id.get(),
-                    document.vector(),
-                    layer,
-                    build_session,
-                )
+            staging
+                .upsert_at_layer(&index, write, entity_id.get(), document.vector(), layer)
                 .await
         }
     }
@@ -4713,6 +4722,9 @@ enum AppliedStateTransition<'a> {
 /// Measures the lifecycle rows one admitted entity stages beside its vector
 /// writes: its applied state, a new tenant mapping with the physical-ID
 /// watermark, and the mapping deletion of every partition it reclaims.
+///
+/// Each row is built by the function that stages it, so the count cannot
+/// drift from what admission lets through.
 fn lifecycle_write_measurement(
     target: &VectorPlanTarget<'_>,
     entity_kind: IndexElementKind,
@@ -4721,69 +4733,80 @@ fn lifecycle_write_measurement(
     new_mapping: Option<(&TextPartition, VectorPhysicalIndexId)>,
     reclaimed: &[(VectorTenantPartition, ValidatedVectorGenerationHandle)],
 ) -> Result<(u64, u64)> {
-    let applied_key = applied_key(
-        target.scope,
-        target.index_id,
-        target.generation,
-        entity_kind,
-        entity_id,
-    );
-    let (mut operations, mut bytes) = match applied_transition {
-        AppliedStateTransition::Put(partition) => {
-            let value = encode_applied_state(&AppliedEntityStateValue {
-                index_id: target.index_id,
-                generation: target.generation,
-                entity_kind,
-                entity_id,
-                state: AppliedFamilyState::Vector(Some(partition.clone())),
-            });
-            (1_u64, applied_key.len().saturating_add(value.len()) as u64)
-        }
-        AppliedStateTransition::Delete => (1, applied_key.len() as u64),
-        AppliedStateTransition::Absent => (0, 0),
-    };
-    let mapping_key = |tenant: &VectorTenantPartition| {
-        scoped_index_key(
+    let applied = |partition| {
+        applied_row(
             target.scope,
-            ScopedKey::VectorPartitionMapping(
-                crate::encoding::v2::keys::VectorPartitionMappingKey {
-                    index_id: target.index_id,
-                    generation: target.generation,
-                    partition: tenant.fingerprint(),
-                },
-            ),
+            target.index_id,
+            target.generation,
+            entity_kind,
+            entity_id,
+            partition,
         )
+    };
+    let mut rows = match applied_transition {
+        AppliedStateTransition::Put(partition) => vec![applied(Some(partition.clone()))],
+        AppliedStateTransition::Delete => vec![applied(None)],
+        AppliedStateTransition::Absent => Vec::new(),
     };
     if let Some((partition, physical_index_id)) = new_mapping {
         let tenant = VectorTenantPartition::try_from_partition(partition.clone())
             .map_err(|error| corruption(error.to_string()))?;
-        let mapping_key = mapping_key(&tenant);
-        let mapping_value =
-            encode_partition_mapping(&crate::index_lifecycle::work::VectorPartitionMappingValue {
-                index_id: target.index_id,
-                generation: target.generation,
-                partition: tenant,
+        let (mapping_key, mapping_value) =
+            crate::index_lifecycle::repository::vector_partition_mapping_row(
+                target.scope,
+                target.index_id,
+                target.generation,
+                &tenant,
                 physical_index_id,
-            });
-        let watermark_key = IndexKey::Global {
-            kind: GlobalKey::VectorPhysicalIdWatermark,
-        }
-        .to_bytes();
-        let watermark_value = encode_metadata_value(
-            &IndexV2MetadataValue::VectorPhysicalIdWatermark(VectorPhysicalIdWatermark {
-                next_id: physical_index_id.checked_next()?,
-            }),
+            );
+        let (watermark_key, watermark_value) =
+            crate::index_lifecycle::repository::vector_physical_watermark_row(
+                physical_index_id.checked_next()?,
+            );
+        rows.push((mapping_key, Some(mapping_value)));
+        rows.push((watermark_key, Some(watermark_value)));
+    }
+    rows.extend(reclaimed.iter().map(|(tenant, _)| {
+        let key = crate::index_lifecycle::repository::vector_partition_mapping_key(
+            target.scope,
+            target.index_id,
+            target.generation,
+            tenant,
         );
-        operations = operations.saturating_add(2);
-        bytes = bytes
-            .saturating_add(mapping_key.len().saturating_add(mapping_value.len()) as u64)
-            .saturating_add(watermark_key.len().saturating_add(watermark_value.len()) as u64);
-    }
-    for (tenant, _) in reclaimed {
-        operations = operations.saturating_add(1);
-        bytes = bytes.saturating_add(mapping_key(tenant).len() as u64);
-    }
-    Ok((operations, bytes))
+        (key, None)
+    }));
+    Ok((
+        rows.len() as u64,
+        rows.iter()
+            .map(|(key, value)| {
+                key.len()
+                    .saturating_add(value.as_ref().map_or(0, Bytes::len)) as u64
+            })
+            .fold(0, u64::saturating_add),
+    ))
+}
+
+/// Returns the applied-state key of `entity_id` in one build generation, and
+/// the value that records it in `partition`, none when the row is deleted.
+fn applied_row(
+    scope: DataScope,
+    index_id: IndexId,
+    generation: IndexGenerationId,
+    entity_kind: IndexElementKind,
+    entity_id: IndexEntityId,
+    partition: Option<TextPartition>,
+) -> (Bytes, Option<Bytes>) {
+    let key = applied_key(scope, index_id, generation, entity_kind, entity_id);
+    let value = partition.map(|partition| {
+        encode_applied_state(&AppliedEntityStateValue {
+            index_id,
+            generation,
+            entity_kind,
+            entity_id,
+            state: AppliedFamilyState::Vector(Some(partition)),
+        })
+    });
+    (key, value)
 }
 
 fn stage_applied(
@@ -4794,26 +4817,16 @@ fn stage_applied(
     entity_id: IndexEntityId,
     next_partition: Option<TextPartition>,
 ) -> Result<()> {
-    let key = applied_key(
+    match applied_row(
         scope,
         operation.index_id(),
         operation.generation(),
         entity_kind,
         entity_id,
-    );
-    match next_partition {
-        Some(partition) => Mutation::put(
-            transaction,
-            key,
-            encode_applied_state(&AppliedEntityStateValue {
-                index_id: operation.index_id(),
-                generation: operation.generation(),
-                entity_kind,
-                entity_id,
-                state: AppliedFamilyState::Vector(Some(partition)),
-            }),
-        )?,
-        None => transaction.delete(key)?,
+        next_partition,
+    ) {
+        (key, Some(value)) => Mutation::put(transaction, key, value)?,
+        (key, None) => transaction.delete(key)?,
     }
     Ok(())
 }
@@ -5336,6 +5349,141 @@ mod tests {
         assert_eq!(counters.entities, 2);
         assert_eq!(counters.output_operations, 4);
         assert_eq!(counters.output_bytes, 24);
+    }
+
+    /// Returns every row under `prefix` that `transaction` sees, as
+    /// `key.len() + value.len()` per row.
+    async fn staged_row_bytes(transaction: &DbTransaction, prefix: Bytes) -> Vec<u64> {
+        let mut rows = transaction.scan_prefix(prefix, ..).await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            bytes.push(row.key.len().saturating_add(row.value.len()) as u64);
+        }
+        bytes
+    }
+
+    /// Admission counts the lifecycle rows an entity stages beside its vector
+    /// writes, and the operation's persisted counters add them up. Pins the
+    /// counts of each transition against literals and against the rows
+    /// staging them writes: an applied-state put, a new tenant mapping with
+    /// its physical-ID watermark, and a reclaimed mapping's delete.
+    #[tokio::test]
+    async fn lifecycle_write_measurement_counts_the_rows_it_stages() {
+        let scope = DataScope::LegacyUnscoped;
+        let db = test_db("vector-lifecycle-write-measurement").await;
+        let definition = definition(Some("account_id"));
+        let (build_id, index_id, generation) = create_build(&db, scope, &definition, 10).await;
+        let operation = read_operation(&db, scope, build_id).await;
+        let record = read_index(&db, scope, &definition).await;
+        let target = VectorPlanTarget::build(scope, &operation, &record).unwrap();
+        let partition = TextPartition::try_tenant_value(Bytes::from_static(b"acme")).unwrap();
+        let tenant = VectorTenantPartition::try_from_partition(partition.clone()).unwrap();
+        let entity_id = IndexEntityId::new(7);
+        let kind = IndexElementKind::Node;
+
+        let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        let physical_index_id =
+            crate::index_lifecycle::repository::peek_vector_physical_id(&transaction)
+                .await
+                .unwrap();
+        let handle = target
+            .physical::<vector::distance::Euclidean>(physical_index_id)
+            .unwrap();
+        let measure =
+            |applied: AppliedStateTransition<'_>,
+             new_mapping: Option<(&TextPartition, VectorPhysicalIndexId)>,
+             reclaimed: &[(VectorTenantPartition, ValidatedVectorGenerationHandle)]| {
+                lifecycle_write_measurement(
+                    &target,
+                    kind,
+                    entity_id,
+                    applied,
+                    new_mapping,
+                    reclaimed,
+                )
+                .unwrap()
+            };
+        assert_eq!(measure(AppliedStateTransition::Absent, None, &[]), (0, 0));
+        let applied_key_bytes = 27_u64;
+        assert_eq!(
+            measure(AppliedStateTransition::Delete, None, &[]),
+            (1, applied_key_bytes)
+        );
+        let applied_put = measure(AppliedStateTransition::Put(&partition), None, &[]);
+        let new_mapping = measure(
+            AppliedStateTransition::Absent,
+            Some((&partition, physical_index_id)),
+            &[],
+        );
+        let reclaimed_tenant = [(tenant.clone(), handle)];
+        let reclaimed = measure(AppliedStateTransition::Absent, None, &reclaimed_tenant);
+        assert_eq!(applied_put, (1, 65));
+        assert_eq!(new_mapping, (2, 113));
+        assert_eq!(reclaimed, (1, 50));
+        assert_eq!(
+            measure(
+                AppliedStateTransition::Put(&partition),
+                Some((&partition, physical_index_id)),
+                &reclaimed_tenant,
+            ),
+            (4, applied_put.1 + new_mapping.1 + reclaimed.1)
+        );
+
+        stage_applied(
+            &transaction,
+            scope,
+            &operation,
+            kind,
+            entity_id,
+            Some(partition.clone()),
+        )
+        .unwrap();
+        let applied_prefix =
+            generation_prefix(scope, RecordKind::AppliedState, index_id, generation);
+        assert_eq!(
+            staged_row_bytes(&transaction, applied_prefix.clone()).await,
+            vec![applied_put.1]
+        );
+        let watermark_key = IndexKey::Global {
+            kind: GlobalKey::VectorPhysicalIdWatermark,
+        }
+        .to_bytes();
+        let allocated = crate::index_lifecycle::repository::stage_vector_partition_mapping(
+            &transaction,
+            scope,
+            index_id,
+            generation,
+            VectorPhysicalLayout::Partitioned,
+            &tenant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(allocated, physical_index_id);
+        let mapping_prefix = generation_prefix(
+            scope,
+            RecordKind::VectorPartitionMapping,
+            index_id,
+            generation,
+        );
+        let mapping_rows = staged_row_bytes(&transaction, mapping_prefix.clone()).await;
+        let watermark = transaction.get(&watermark_key).await.unwrap().unwrap();
+        assert_eq!(
+            mapping_rows.iter().sum::<u64>() + (watermark_key.len() + watermark.len()) as u64,
+            new_mapping.1
+        );
+        let mut mapping = transaction.scan_prefix(mapping_prefix, ..).await.unwrap();
+        let mapping_key = mapping.next().await.unwrap().unwrap().key;
+        assert_eq!(mapping_key.len() as u64, reclaimed.1);
+        let applied_key = transaction
+            .scan_prefix(applied_prefix, ..)
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .key;
+        assert_eq!(applied_key.len() as u64, applied_key_bytes);
     }
 
     /// A build reads only its label's rows: among 3,000 rows of another

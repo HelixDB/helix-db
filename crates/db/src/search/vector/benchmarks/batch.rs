@@ -351,19 +351,18 @@ impl VectorBatchBenchmarkFixture {
             self.cache_limits.max_simhashes,
         );
         for (ordinal, (vector, layer)) in self.vectors.iter().zip(&self.layers).enumerate() {
-            index
-                .stage_upsert_at_layer_with_session(
+            let mut staging = session.begin_entity(None);
+            staging
+                .upsert_at_layer(
+                    &index,
                     &write,
                     u64::try_from(self.case.initial_count.saturating_add(ordinal))
                         .expect("benchmark ordinal fits u64"),
                     vector,
                     *layer,
-                    &mut session,
                 )
                 .await?;
-            session.flush_all(&write)?;
-            session.enforce_limits(&write)?;
-            session.admit_entity();
+            staging.flush(&write)?.enforce_limits(&write)?.admit();
         }
         record_benchmark_cache_stats(session.stats());
         Ok(())
@@ -482,18 +481,17 @@ async fn seed<D: Distance>(
         NonZeroU64::new(DEFAULT_MAX_PAYLOAD_BYTES).expect("default payload limit is non-zero"),
     );
     for ordinal in ordinals {
-        index
-            .stage_upsert_at_layer_with_session(
+        let mut staging = session.begin_entity(None);
+        staging
+            .upsert_at_layer(
+                &index,
                 &write,
                 u64::try_from(ordinal).expect("benchmark ordinal fits u64"),
                 &fixed_vector(ordinal, dimension, false),
                 scripted_layer(ordinal),
-                &mut session,
             )
             .await?;
-        session.flush_all(&write)?;
-        session.enforce_limits(&write)?;
-        session.admit_entity();
+        staging.flush(&write)?.enforce_limits(&write)?.admit();
     }
     Ok(())
 }

@@ -46,16 +46,12 @@ use crate::error::HelixDbError;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::index::VectorIndex;
 use crate::search::vector::item::Item;
-use crate::search::vector::unaligned_vector::UnalignedVector;
-use crate::search::vector::{
-    MeasuredVectorTransaction, ValidatedMetricVector, VectorDimension, VectorIndexMetadata,
-    VectorIndexState,
-};
+use crate::search::vector::{MeasuredVectorTransaction, VectorIndexMetadata, VectorIndexState};
 
 use super::{
-    MutationDegreeLimits, MutationOpCache, MutationScratch, NeighborRowId, NeighborRowValue,
-    VectorBuildSession, VECTOR_BUILD_SESSION_ITEM_OVERHEAD_BYTES,
-    VECTOR_BUILD_SESSION_NEIGHBOR_OVERHEAD_BYTES,
+    validated_insert_vector, InsertDescent, InsertQuery, MutationContext, MutationDegreeLimits,
+    MutationOpCache, MutationScratch, NeighborRowId, NeighborRowValue, VectorBuildSession,
+    VECTOR_BUILD_SESSION_ITEM_OVERHEAD_BYTES, VECTOR_BUILD_SESSION_NEIGHBOR_OVERHEAD_BYTES,
 };
 
 /// Workers that keep the planner supplied.
@@ -855,14 +851,7 @@ impl<D: Distance> WorkerContext<D> {
         overlay: &mut MutationOpCache<D>,
         scratch: &mut MutationScratch<D>,
     ) -> Result<DistanceMemo, HelixDbError> {
-        let dimension = VectorDimension::try_new(self.metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(&job.vector),
-            D::SEMANTICS.metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
+        let vector = validated_insert_vector::<D>(self.metadata.config.dimension, &job.vector)?;
         let item = Item::<D> {
             header: D::new_header(vector.values()),
             vector: std::borrow::Cow::Borrowed(vector.values()),
@@ -888,58 +877,31 @@ impl<D: Distance> WorkerContext<D> {
             cancelled: Arc::clone(&self.run.cancelled),
         });
         // The insert's descent (`VectorIndex::insert_hnsw`).
-        let seed_width = self.degree_limits.seed_width();
-        let mut current = entry_point;
-        for layer in (job.layer.max(1) + 1..=max_layer).rev() {
-            current = self
-                .index
-                .search_layer_greedy_for_mutation(
-                    txn,
-                    &item,
-                    current,
+        let query = InsertQuery {
+            node_id: job.node_id,
+            item: &item,
+        };
+        let descent = InsertDescent::new(job.layer, max_layer);
+        let mut cx = MutationContext {
+            txn,
+            cache: overlay,
+            scratch: &mut *scratch,
+        };
+        let mut seeds = self
+            .index
+            .insert_seeds(&mut cx, query, entry_point, descent, self.degree_limits)
+            .await?;
+        for layer in descent.joined_layers() {
+            self.index
+                .search_joined_layer(
+                    &mut cx,
+                    query,
+                    &mut seeds,
                     layer,
-                    job.node_id,
-                    overlay,
-                    scratch,
+                    self.degree_limits,
+                    self.metadata.config.ef_construction,
                 )
                 .await?;
-        }
-        let mut seeds = vec![current];
-        if job.layer == 0 && max_layer > 0 {
-            let found = self
-                .index
-                .search_layer_beam(
-                    txn,
-                    &item,
-                    &seeds,
-                    1,
-                    seed_width,
-                    job.node_id,
-                    overlay,
-                    scratch,
-                )
-                .await?;
-            if !found.is_empty() {
-                seeds = found.iter().map(|candidate| candidate.node_id).collect();
-            }
-        }
-        for layer in (0..=max_layer.min(job.layer)).rev() {
-            let ef = self
-                .degree_limits
-                .search_width(layer, self.metadata.config.ef_construction);
-            let candidates = self
-                .index
-                .search_layer_beam(txn, &item, &seeds, layer, ef, job.node_id, overlay, scratch)
-                .await?;
-            if !candidates.is_empty() {
-                seeds.clear();
-                seeds.extend(
-                    candidates
-                        .iter()
-                        .take(seed_width)
-                        .map(|candidate| candidate.node_id),
-                );
-            }
         }
         let BeamDistances::Capture(capture) = core::mem::take(&mut scratch.beam_distances) else {
             unreachable!("a pre-search beam keeps capturing");

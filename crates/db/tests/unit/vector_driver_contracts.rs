@@ -16,7 +16,7 @@ use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::NodePropertyKey;
-use crate::encoding::v2::values::encode_build_delta;
+use crate::encoding::v2::values::{encode_build_delta, encode_partition_mapping};
 use crate::index_lifecycle::failpoints::{self, IndexOutboxFailpoint};
 use crate::index_lifecycle::lifecycle::{
     create_index_operation, create_legacy_vector_adoption_operation, drop_index_operation,
@@ -291,16 +291,21 @@ async fn plan_new_partition(
         .unwrap()
         .unwrap();
     plan_and_apply::<vector::distance::Euclidean>(
-        &planning,
-        &VectorWriteRecorder::new(),
-        transaction,
-        &VectorPlanTarget::build(DataScope::LegacyUnscoped, operation, record)?,
-        definition,
-        Arc::new(SimHasherRegistry::default()),
-        crate::batch_reads::BatchReads::Single,
-        IndexEntityId::new(1),
-        &[],
-        Some(&document),
+        &VectorPlanner {
+            planning: &planning,
+            recorder: &VectorWriteRecorder::new(),
+            transaction,
+            target: &VectorPlanTarget::build(DataScope::LegacyUnscoped, operation, record)?,
+            definition,
+            simhasher_registry: &Arc::new(SimHasherRegistry::default()),
+            batch_reads: crate::batch_reads::BatchReads::Single,
+        },
+        EntityTransition {
+            entity_id: IndexEntityId::new(1),
+            previous: &[],
+            next_document: Some(&document),
+            memo: None,
+        },
         &VectorBatchAccounting::new(
             OperationCounters::default(),
             SearchIndexBackfillLimits::default().batch(),
@@ -333,16 +338,21 @@ async fn plan_transition(
             .unwrap()
     });
     plan_and_apply::<vector::distance::Euclidean>(
-        planning,
-        &VectorWriteRecorder::new(),
-        transaction,
-        &VectorPlanTarget::build(DataScope::LegacyUnscoped, operation, record)?,
-        definition,
-        Arc::new(SimHasherRegistry::default()),
-        crate::batch_reads::BatchReads::Single,
-        IndexEntityId::new(entity_id),
-        previous,
-        document.as_ref(),
+        &VectorPlanner {
+            planning,
+            recorder: &VectorWriteRecorder::new(),
+            transaction,
+            target: &VectorPlanTarget::build(DataScope::LegacyUnscoped, operation, record)?,
+            definition,
+            simhasher_registry: &Arc::new(SimHasherRegistry::default()),
+            batch_reads: crate::batch_reads::BatchReads::Single,
+        },
+        EntityTransition {
+            entity_id: IndexEntityId::new(entity_id),
+            previous,
+            next_document: document.as_ref(),
+            memo: None,
+        },
         &VectorBatchAccounting::new(
             OperationCounters::default(),
             SearchIndexBackfillLimits::default().batch(),

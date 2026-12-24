@@ -38,7 +38,6 @@
 //! the snapshot opens is a retryable conflict.
 
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
 
 use slatedb::{Db, DbReadOps, DbTransaction, IsolationLevel};
 
@@ -62,8 +61,8 @@ use super::super::queue::storage::AcknowledgementOutput;
 use super::super::queue::QueueTarget;
 use super::super::IndexGenerationPublicationPermit;
 use super::driver::{
-    plan_and_apply, EntityPlanOutcome, OfferedVectorBuild, VectorBatchAccounting, VectorPlanTarget,
-    VectorPublicationCheckpoint,
+    plan_and_apply, EntityPlanOutcome, EntityTransition, OfferedVectorBuild, VectorBatchAccounting,
+    VectorPlanTarget, VectorPlanner, VectorPublicationCheckpoint,
 };
 use super::{
     corruption, ActiveIndexHandle, IndexEntityId, TextPartition, ValidatedVectorIndexDefinition,
@@ -212,11 +211,21 @@ async fn stage_with_distance<D: Distance + 'static>(
         &mut session,
     )
     .await;
+    let planner = VectorPlanner {
+        planning: &planning,
+        recorder: &recorder,
+        transaction,
+        target,
+        definition,
+        simhasher_registry: &resources.simhasher_registry,
+        batch_reads: resources.batch_reads,
+    };
     let mut staged = 0_usize;
     for (position, effect) in effects.iter().enumerate() {
-        if let Some(presearch) = &presearch {
-            session.offer_distance_memo(presearch.take(position).await);
-        }
+        let memo = match &presearch {
+            Some(presearch) => presearch.take(position).await,
+            None => None,
+        };
         let next = effect
             .replacement
             .as_ref()
@@ -225,16 +234,13 @@ async fn stage_with_distance<D: Distance + 'static>(
                 vector: replacement.vector().to_vec(),
             });
         let planned = match plan_and_apply::<D>(
-            &planning,
-            &recorder,
-            transaction,
-            target,
-            definition,
-            Arc::clone(&resources.simhasher_registry),
-            resources.batch_reads,
-            effect.entity_id,
-            &effect.stale,
-            next.as_ref(),
+            &planner,
+            EntityTransition {
+                entity_id: effect.entity_id,
+                previous: &effect.stale,
+                next_document: next.as_ref(),
+                memo,
+            },
             &accounting,
             &mut session,
         )
@@ -251,7 +257,6 @@ async fn stage_with_distance<D: Distance + 'static>(
             ..
         } = planned
         else {
-            session.discard_entity();
             break;
         };
         // Selection already bounded the batch's input bytes.

@@ -19,8 +19,6 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use slatedb::DbReadOps;
-
 use crate::encoding::v2::values::indexes::vector::encoded_layer0_neighbors_len;
 use crate::encoding::v2::values::indexes::vector::neighbors::encoded_upper_neighbors_len;
 use crate::encoding::NodeId;
@@ -295,6 +293,31 @@ impl MutationDegreeLimits {
     }
 }
 
+/// Validates `vector` for an index of `D` whose vectors have `dimension`
+/// components, as every insert does before it searches or stages a row.
+pub(in crate::search::vector) fn validated_insert_vector<D: Distance>(
+    dimension: usize,
+    vector: &[f32],
+) -> Result<ValidatedMetricVector<'_>, HelixDbError> {
+    let dimension = VectorDimension::try_new(dimension)
+        .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
+    ValidatedMetricVector::try_new(
+        UnalignedVector::from_slice(vector),
+        D::SEMANTICS.metric(),
+        dimension,
+    )
+    .map_err(HelixDbError::from)
+}
+
+/// One node an insert stages: its validated vector, the contract it is
+/// staged under, and its layer when the caller chose one.
+struct NodeInsert<'v> {
+    node_id: NodeId,
+    vector: &'v ValidatedMetricVector<'v>,
+    contract: VectorInsertContract,
+    selected_layer: Option<u16>,
+}
+
 /// Complete input for insertion into one already-populated HNSW graph.
 struct PopulatedHnswInsertion<'item, 'vector, D: Distance> {
     node_id: NodeId,
@@ -302,6 +325,87 @@ struct PopulatedHnswInsertion<'item, 'vector, D: Distance> {
     node_layer: u16,
     entry_point: NodeId,
     metadata: &'item VectorIndexMetadata,
+}
+
+/// The node an insert links, and the item it searches for.
+///
+/// Searches never return `node_id`: its item is staged before they run, and
+/// a row may still link it, so admitting it would select the node as its own
+/// neighbor.
+pub(in crate::search::vector) struct InsertQuery<'q, D: Distance> {
+    pub(in crate::search::vector) node_id: NodeId,
+    pub(in crate::search::vector) item: &'q Item<'q, D>,
+}
+
+// Written out: a derive would bound `D: Clone` and `D: Copy`.
+impl<D: Distance> Clone for InsertQuery<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Distance> Copy for InsertQuery<'_, D> {}
+
+/// The transaction, operation cache, and traversal buffers one graph
+/// mutation threads through every search and link it stages.
+pub(in crate::search::vector) struct MutationContext<'c, 't, D: Distance> {
+    pub(in crate::search::vector) txn: &'c MeasuredVectorTransaction<'t>,
+    pub(in crate::search::vector) cache: &'c mut MutationOpCache<D>,
+    pub(in crate::search::vector) scratch: &'c mut MutationScratch<D>,
+}
+
+/// The layers an insert searches, from the top of the graph down, for a node
+/// on layers `0..=node_layer` of a graph whose top layer is `top_layer`.
+///
+/// The serial insert, its pre-search workers, and the bulk build all descend
+/// by this schedule, on `u16` and `u8` layers. A node on layer 0 of a graph
+/// three layers high walks layers 3 and 2 greedily, finds its seeds on
+/// layer 1, and joins layer 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::search::vector) struct InsertDescent<L> {
+    node_layer: L,
+    top_layer: L,
+}
+
+impl<L> InsertDescent<L>
+where
+    L: Copy + Ord + From<u8>,
+    core::ops::RangeInclusive<L>: DoubleEndedIterator<Item = L>,
+{
+    pub(in crate::search::vector) const fn new(node_layer: L, top_layer: L) -> Self {
+        Self {
+            node_layer,
+            top_layer,
+        }
+    }
+
+    /// Layers walked greedily to one node, top first: every layer above both
+    /// the node's top layer and layer 1.
+    pub(in crate::search::vector) fn greedy_layers(self) -> impl Iterator<Item = L> {
+        let floor = self.node_layer.max(L::from(1));
+        (floor..=self.top_layer)
+            .rev()
+            .take_while(move |layer| *layer > floor)
+    }
+
+    /// Whether a beam on layer 1 finds the first joined layer's seeds, as for
+    /// a node on layer 0 alone below an upper layer.
+    pub(in crate::search::vector) fn seeds_from_layer_one(self) -> bool {
+        self.node_layer == L::from(0) && self.top_layer > L::from(0)
+    }
+
+    /// The highest layer the node joins that the graph already has.
+    pub(in crate::search::vector) fn top_joined_layer(self) -> L {
+        self.node_layer.min(self.top_layer)
+    }
+
+    /// Layers the node joins that the graph already has, top first, each
+    /// searched with a beam.
+    pub(in crate::search::vector) fn joined_layers(
+        self,
+    ) -> core::iter::Rev<core::ops::RangeInclusive<L>> {
+        (L::from(0)..=self.top_joined_layer()).rev()
+    }
 }
 
 /// Replaces `targets` with the nearest unloaded layer-0 rows of
@@ -611,7 +715,7 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Reuses one generation-qualified build cache across successive entities.
-    pub(in crate::search::vector) async fn insert_with_build_session(
+    async fn insert_with_build_session(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
         node_id: NodeId,
@@ -623,31 +727,14 @@ impl<D: Distance> VectorIndex<D> {
         let Some(mut metadata) = self.get_metadata(txn).await? else {
             return Err(HelixDbError::IndexNotFound(self.name().to_string()));
         };
-        let dimension = VectorDimension::try_new(metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(vector),
-            D::SEMANTICS.metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
-        let upper_connections = metadata.config.m;
-        let connections = match Connections::try_new(upper_connections) {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let layer0_connections = match Layer0Connections::try_new(metadata.config.m0, connections) {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let doubled_connections = match connections.checked_double() {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let layer0_connections = layer0_connections.get().max(doubled_connections.get());
+        let vector = validated_insert_vector::<D>(metadata.config.dimension, vector)?;
+        let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
         let identity = self.build_session_identity().clone();
-        let mut mutation_cache =
-            session.take_cache(&identity, layer0_connections, upper_connections)?;
+        let mut mutation_cache = session.take_cache(
+            &identity,
+            degree_limits.layer0.get(),
+            degree_limits.upper.get(),
+        )?;
         mutation_cache.begin_entity();
         if let Some(memo) = session.next_memo.take() {
             assert_eq!(
@@ -660,10 +747,12 @@ impl<D: Distance> VectorIndex<D> {
         let result = self
             .insert_with_mutation_cache(
                 txn,
-                node_id,
-                &vector,
-                contract,
-                selected_layer,
+                NodeInsert {
+                    node_id,
+                    vector: &vector,
+                    contract,
+                    selected_layer,
+                },
                 &mut metadata,
                 &mut mutation_cache,
             )
@@ -672,6 +761,50 @@ impl<D: Distance> VectorIndex<D> {
         session.restore_cache(identity.clone(), mutation_cache);
         session.record_entity_changes(&identity, node_id, changed);
         result
+    }
+
+    /// Stages one builder-exclusive insertion through a reusable planning session.
+    async fn stage_known_fresh_at_layer_with_session(
+        &self,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+        vector: &[f32],
+        node_layer: u16,
+        proof: FreshVectorBuildProof,
+        session: &mut VectorBuildSession<D>,
+    ) -> Result<(), HelixDbError> {
+        self.insert_with_build_session(
+            txn,
+            node_id,
+            vector,
+            VectorInsertContract::ProvenFresh(proof),
+            Some(node_layer),
+            session,
+        )
+        .await
+    }
+
+    /// Stages one builder-exclusive replacement through a reusable planning session.
+    ///
+    /// A node that already holds `vector` at `node_layer` stages nothing and
+    /// keeps its links, as a queued replay of an indexed value needs.
+    async fn stage_upsert_at_layer_with_session(
+        &self,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+        vector: &[f32],
+        node_layer: u16,
+        session: &mut VectorBuildSession<D>,
+    ) -> Result<(), HelixDbError> {
+        self.insert_with_build_session(
+            txn,
+            node_id,
+            vector,
+            VectorInsertContract::Upsert,
+            Some(node_layer),
+            session,
+        )
+        .await
     }
 
     /// Inserts `node_id`, first deleting an existing node under
@@ -684,20 +817,19 @@ impl<D: Distance> VectorIndex<D> {
     /// its links: no row or SimHash is written and no cache entry is
     /// invalidated. A random layer (`None`) and a missing or corrupt
     /// entry-candidate row always take the full path.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the mutation cache binds the exact contract, metadata, and flush ownership"
-    )]
     async fn insert_with_mutation_cache(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &ValidatedMetricVector<'_>,
-        contract: VectorInsertContract,
-        selected_layer: Option<u16>,
+        insert: NodeInsert<'_>,
         metadata: &mut VectorIndexMetadata,
         mutation_cache: &mut MutationOpCache<D>,
     ) -> Result<(), HelixDbError> {
+        let NodeInsert {
+            node_id,
+            vector,
+            contract,
+            selected_layer,
+        } = insert;
         if matches!(contract, VectorInsertContract::Upsert)
             && let Some(existing) = self
                 .get_item_for_layer_cached(txn, 0, node_id, mutation_cache)
@@ -842,96 +974,40 @@ impl<D: Distance> VectorIndex<D> {
         } = insertion;
         let old_max_layer = metadata.max_layer;
         let degree_limits = MutationDegreeLimits::try_from_metadata(metadata)?;
-        let maximum_upper_connections = degree_limits.upper.get();
-        let maximum_layer0_connections = degree_limits.layer0.get();
-        let seed_width = degree_limits.seed_width();
-        let mut current_entry_point = entry_point;
-        for layer in (node_layer.max(1) + 1..=old_max_layer).rev() {
-            current_entry_point = self
-                .search_layer_greedy_for_mutation(
-                    txn,
-                    item,
-                    current_entry_point,
-                    layer,
-                    node_id,
-                    mutation_cache,
-                    &mut scratch,
-                )
-                .await?;
-        }
-        let mut seeds = vec![current_entry_point];
-        if node_layer == 0 && old_max_layer > 0 {
-            let found = self
-                .search_layer_beam(
-                    txn,
-                    item,
-                    &seeds,
-                    1,
-                    seed_width,
-                    node_id,
-                    mutation_cache,
-                    &mut scratch,
-                )
-                .await?;
-            if !found.is_empty() {
-                seeds = found.iter().map(|candidate| candidate.node_id).collect();
-            }
-        }
-
-        let insertion_top_layer = old_max_layer.min(node_layer);
-        for layer in (0..=insertion_top_layer).rev() {
-            let ef = degree_limits.search_width(layer, metadata.config.ef_construction);
+        let query = InsertQuery { node_id, item };
+        let descent = InsertDescent::new(node_layer, old_max_layer);
+        let mut cx = MutationContext {
+            txn,
+            cache: &mut *mutation_cache,
+            scratch: &mut scratch,
+        };
+        let mut seeds = self
+            .insert_seeds(&mut cx, query, entry_point, descent, degree_limits)
+            .await?;
+        for layer in descent.joined_layers() {
             let candidates = self
-                .search_layer_beam(
-                    txn,
-                    item,
-                    &seeds,
+                .search_joined_layer(
+                    &mut cx,
+                    query,
+                    &mut seeds,
                     layer,
-                    ef,
-                    node_id,
-                    mutation_cache,
-                    &mut scratch,
+                    degree_limits,
+                    metadata.config.ef_construction,
                 )
                 .await?;
-            if !candidates.is_empty() {
-                seeds.clear();
-                seeds.extend(
-                    candidates
-                        .iter()
-                        .take(seed_width)
-                        .map(|candidate| candidate.node_id),
-                );
-            }
             let maximum_neighbors = if layer == 0 {
-                maximum_layer0_connections
+                degree_limits.layer0.get()
             } else {
-                maximum_upper_connections
+                degree_limits.upper.get()
             };
             let neighbors = self
-                .select_neighbors_heuristic(
-                    txn,
-                    item,
-                    &candidates,
-                    maximum_neighbors,
-                    layer,
-                    mutation_cache,
-                    &mut scratch,
-                )
+                .select_neighbors_heuristic(&mut cx, item, &candidates, maximum_neighbors, layer)
                 .await?;
 
-            self.stage_new_neighbors_for_mutation(layer, node_id, &neighbors, mutation_cache)?;
+            self.stage_new_neighbors_for_mutation(layer, node_id, &neighbors, cx.cache)?;
             for neighbor_id in neighbors {
-                self.add_bidirectional_link(
-                    txn,
-                    layer,
-                    node_id,
-                    neighbor_id,
-                    item,
-                    maximum_neighbors,
-                    mutation_cache,
-                    &mut scratch,
-                )
-                .await?;
+                self.add_bidirectional_link(&mut cx, layer, query, neighbor_id, maximum_neighbors)
+                    .await?;
             }
         }
 
@@ -943,6 +1019,71 @@ impl<D: Distance> VectorIndex<D> {
 
         mutation_cache.scratch = scratch;
         Ok(())
+    }
+
+    /// Walks an insert of `query` from `entry_point` down to the first layer
+    /// it joins, returning the nodes that layer's beam begins from.
+    ///
+    /// The greedy walk down every layer above the node's layers and above
+    /// layer 1 ends at one node ([`InsertDescent::greedy_layers`]). A node on
+    /// layer 0 alone then begins from every node a beam
+    /// [`MutationDegreeLimits::seed_width`] wide finds on layer 1 from there,
+    /// or from that one node when the beam finds none. The planner and every
+    /// pre-search worker descend through this, so a worker's distances are
+    /// the ones the planner's insert asks for.
+    async fn insert_seeds(
+        &self,
+        cx: &mut MutationContext<'_, '_, D>,
+        query: InsertQuery<'_, D>,
+        entry_point: NodeId,
+        descent: InsertDescent<u16>,
+        degree_limits: MutationDegreeLimits,
+    ) -> Result<Vec<NodeId>, HelixDbError> {
+        let mut current = entry_point;
+        for layer in descent.greedy_layers() {
+            current = self
+                .search_layer_greedy_for_mutation(cx, query, current, layer)
+                .await?;
+        }
+        let mut seeds = vec![current];
+        if descent.seeds_from_layer_one() {
+            let found = self
+                .search_layer_beam(cx, query, &seeds, 1, degree_limits.seed_width())
+                .await?;
+            if !found.is_empty() {
+                seeds = found.iter().map(|candidate| candidate.node_id).collect();
+            }
+        }
+        Ok(seeds)
+    }
+
+    /// Searches `layer`, one an insert of `query` joins, with a beam from
+    /// `seeds`, returning its candidates nearest first.
+    ///
+    /// `seeds` keeps the nearest [`MutationDegreeLimits::seed_width`]
+    /// candidates, where the layer below begins, or stays as it is when the
+    /// beam finds none.
+    async fn search_joined_layer(
+        &self,
+        cx: &mut MutationContext<'_, '_, D>,
+        query: InsertQuery<'_, D>,
+        seeds: &mut Vec<NodeId>,
+        layer: u16,
+        degree_limits: MutationDegreeLimits,
+        ef_construction: usize,
+    ) -> Result<Vec<Candidate>, HelixDbError> {
+        let ef = degree_limits.search_width(layer, ef_construction);
+        let candidates = self.search_layer_beam(cx, query, seeds, layer, ef).await?;
+        if !candidates.is_empty() {
+            seeds.clear();
+            seeds.extend(
+                candidates
+                    .iter()
+                    .take(degree_limits.seed_width())
+                    .map(|candidate| candidate.node_id),
+            );
+        }
+        Ok(candidates)
     }
 
     /// Searches one HNSW layer while constructing or repairing a mutation.
@@ -959,18 +1100,21 @@ impl<D: Distance> VectorIndex<D> {
     /// without a reverse locator outlives the node's delete (see
     /// [`Self::stage_delete_with_metadata`]). Admitting it would select the
     /// node as its own neighbor.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::search::vector) async fn search_layer_beam(
         &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        query: &Item<'_, D>,
+        cx: &mut MutationContext<'_, '_, D>,
+        query: InsertQuery<'_, D>,
         entry_points: &[NodeId],
         layer: u16,
         ef: usize,
-        inserting_node_id: NodeId,
-        mutation_cache: &mut MutationOpCache<D>,
-        scratch: &mut MutationScratch<D>,
     ) -> Result<Vec<Candidate>, HelixDbError> {
+        let txn = cx.txn;
+        let mutation_cache = &mut *cx.cache;
+        let scratch = &mut *cx.scratch;
+        let InsertQuery {
+            node_id: inserting_node_id,
+            item: query,
+        } = query;
         let Some((&entry_point, later_entry_points)) = entry_points.split_first() else {
             return Err(HelixDbError::InvariantViolation(
                 "an insert beam starts from at least one node".to_string(),
@@ -1133,17 +1277,20 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// Like [`Self::search_layer_beam`], it never moves to
     /// `inserting_node_id`, whose item is already staged.
-    #[allow(clippy::too_many_arguments)]
     async fn search_layer_greedy_for_mutation(
         &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        query: &Item<'_, D>,
+        cx: &mut MutationContext<'_, '_, D>,
+        query: InsertQuery<'_, D>,
         entry_point: NodeId,
         layer: u16,
-        inserting_node_id: NodeId,
-        mutation_cache: &mut MutationOpCache<D>,
-        scratch: &mut MutationScratch<D>,
     ) -> Result<NodeId, HelixDbError> {
+        let txn = cx.txn;
+        let mutation_cache = &mut *cx.cache;
+        let scratch = &mut *cx.scratch;
+        let InsertQuery {
+            node_id: inserting_node_id,
+            item: query,
+        } = query;
         let MutationScratch {
             visited,
             frontier,
@@ -1206,17 +1353,17 @@ impl<D: Distance> VectorIndex<D> {
     /// before applying HNSW Algorithm 4. The method owns graph-selection policy
     /// only; row encoding and write staging remain behind the index storage
     /// primitives used by the surrounding mutation session.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::search::vector) async fn select_neighbors_heuristic(
         &self,
-        txn: &(impl DbReadOps + Send + Sync),
+        cx: &mut MutationContext<'_, '_, D>,
         query: &Item<'_, D>,
         candidates: &[Candidate],
         maximum_neighbors: usize,
         layer: u16,
-        mutation_cache: &mut MutationOpCache<D>,
-        scratch: &mut MutationScratch<D>,
     ) -> Result<Vec<NodeId>, HelixDbError> {
+        let txn = cx.txn;
+        let mutation_cache = &mut *cx.cache;
+        let scratch = &mut *cx.scratch;
         let MutationScratch {
             node_ids: candidate_ids,
             items,
@@ -1328,7 +1475,7 @@ impl<D: Distance> VectorIndex<D> {
     #[cfg(test)]
     pub(in crate::search::vector) async fn load_reverse_sources_for_target(
         &self,
-        read: &(impl DbReadOps + Send + Sync),
+        read: &(impl slatedb::DbReadOps + Send + Sync),
         target_node_id: NodeId,
     ) -> Result<ReverseSourcesForTarget, HelixDbError> {
         VectorRows::new(read, self.row_keyspace())
@@ -1511,18 +1658,21 @@ impl<D: Distance> VectorIndex<D> {
     /// truncation only when the destination vector is absent. Every candidate
     /// rejected by pruning is removed from its reciprocal row in the same
     /// operation cache, preserving bidirectionality before the flush boundary.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::search::vector) async fn add_bidirectional_link(
         &self,
-        txn: &MeasuredVectorTransaction<'_>,
+        cx: &mut MutationContext<'_, '_, D>,
         layer: u16,
-        from_node: NodeId,
+        from: InsertQuery<'_, D>,
         to_node: NodeId,
-        from_item: &Item<'_, D>,
         maximum_neighbors: usize,
-        mutation_cache: &mut MutationOpCache<D>,
-        scratch: &mut MutationScratch<D>,
     ) -> Result<(), HelixDbError> {
+        let txn = cx.txn;
+        let mutation_cache = &mut *cx.cache;
+        let scratch = &mut *cx.scratch;
+        let InsertQuery {
+            node_id: from_node,
+            item: from_item,
+        } = from;
         let MutationScratch {
             neighbors: to_neighbors,
             node_ids: candidate_neighbors,
@@ -1622,7 +1772,7 @@ impl<D: Distance> VectorIndex<D> {
     }
 
     /// Reuses generation-qualified cache state for one builder-owned deletion.
-    pub(crate) async fn stage_delete_with_build_session(
+    async fn stage_delete_with_build_session(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
         node_id: NodeId,
@@ -1707,13 +1857,15 @@ impl<D: Distance> VectorIndex<D> {
                 maximum_upper_connections
             };
             self.delete_from_layer(
-                txn,
+                &mut MutationContext {
+                    txn,
+                    cache: mutation_cache,
+                    scratch: &mut scratch,
+                },
                 node_id,
                 layer,
                 maximum_neighbors,
                 reverse_sources.sources_at(layer),
-                mutation_cache,
-                &mut scratch,
             )
             .await?;
             // Staging needs the row loaded. `delete_from_layer` read it, so
@@ -1829,17 +1981,17 @@ impl<D: Distance> VectorIndex<D> {
     /// asymmetric residue is repaired rather than skipped. The deleted node is
     /// removed first, then candidates are collected from the remaining local
     /// neighborhoods before Algorithm 2 relinking is staged.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::search::vector) async fn delete_from_layer(
         &self,
-        txn: &MeasuredVectorTransaction<'_>,
+        cx: &mut MutationContext<'_, '_, D>,
         node_id: NodeId,
         layer: u16,
         maximum_neighbors: usize,
         extra_sources: &[NodeId],
-        mutation_cache: &mut MutationOpCache<D>,
-        scratch: &mut MutationScratch<D>,
     ) -> Result<Vec<NodeId>, HelixDbError> {
+        let txn = cx.txn;
+        let mutation_cache = &mut *cx.cache;
+        let scratch = &mut *cx.scratch;
         let outgoing_neighbors = self
             .load_neighbors_for_mutation(txn, layer, node_id, mutation_cache)
             .await?
@@ -2558,22 +2710,21 @@ impl Touched for CachedNeighbor {
 
 /// Cached values of one kind, ordered from least to most recently used.
 ///
-/// The order is settled lazily. `order` lists `(touch, key)` sorted, as of
-/// the last time it was rebuilt from the values, and `horizon` is the newest
-/// entry it then held. A touch past the horizon, as every touch is while the
-/// sequence only grows, only stamps its value:
-/// the value's earlier entry goes stale, an entry being current exactly while
-/// its value still records `touch`, and its new place is implied, since every
-/// current entry outside `order` sorts after the horizon. The front of
-/// `order` stays current, so [`Self::oldest`] returns what the first element
-/// of an ordered set of current entries would. When the front goes stale,
-/// stale entries leave until a current one leads, and once none is left the
-/// order is rebuilt by sorting every value. A rebuild follows at least as
-/// many touches, insertions, and removals as it sorts values, so a touch
-/// costs one hash update and an amortized `O(log n)` share of that sort,
-/// instead of an ordered-set removal and insertion. `order` holds at most two
-/// entries per value in an allocation of at most four per value (four while
-/// empty).
+/// Every touch a map records is newer than every touch it recorded before:
+/// a session's sequence only grows. The order is settled lazily. `order`
+/// lists `(touch, key)` sorted, as of the last time it was rebuilt from the
+/// values, so a later touch only stamps its value: the value's earlier entry
+/// goes stale, an entry being current exactly while its value still records
+/// `touch`, and its new place is implied, since every current entry outside
+/// `order` sorts after every entry in it. The front of `order` stays current,
+/// so [`Self::oldest`] returns what the first element of an ordered set of
+/// current entries would. When the front goes stale, stale entries leave
+/// until a current one leads, and once none is left the order is rebuilt by
+/// sorting every value. A rebuild follows at least as many touches,
+/// insertions, and removals as it sorts values, so a touch costs one hash
+/// update and an amortized `O(log n)` share of that sort, instead of an
+/// ordered-set removal and insertion. `order` holds at most two entries per
+/// value in an allocation of at most four per value (four while empty).
 ///
 /// This trades the plain ordered set for mutable bookkeeping on purpose: the
 /// serial vector build touches a value for every vector it reads.
@@ -2581,9 +2732,6 @@ impl Touched for CachedNeighbor {
 struct RecencyMap<K, V> {
     values: foldhash::HashMap<K, V>,
     order: VecDeque<(CacheSequence, K)>,
-    /// Newest entry `order` held when it was last rebuilt, none when it was
-    /// rebuilt of no value. Every current entry `order` lacks sorts after it.
-    horizon: Option<(CacheSequence, K)>,
 }
 
 impl<K, V> Default for RecencyMap<K, V> {
@@ -2591,7 +2739,6 @@ impl<K, V> Default for RecencyMap<K, V> {
         Self {
             values: foldhash::HashMap::default(),
             order: VecDeque::new(),
-            horizon: None,
         }
     }
 }
@@ -2622,25 +2769,30 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         self.order.front().copied()
     }
 
-    /// Stamps the cached value of `key` with `touch` and returns it.
+    /// Stamps the cached value of `key` with `touch`, newer than every touch
+    /// recorded before, and returns it.
     fn touch(&mut self, key: K, touch: CacheSequence) -> Option<&V> {
-        let entry = (touch, key);
-        if self.unsettles(entry) {
+        debug_assert!(
+            self.order.back().is_none_or(|(newest, _)| touch >= *newest),
+            "a recency-map touch is never older than one it recorded"
+        );
+        if self.unsettles(key) {
             let value = self.values.get_mut(&key)?;
             if value.last_touch() != touch {
                 value.set_last_touch(touch);
-                self.record(entry);
+                self.settle(key);
             }
             return self.values.get(&key);
         }
-        // The common touch: `key` is not the least recently used and `touch`
-        // is past the horizon, so stamping the value is all there is to do.
+        // The common touch: `key` is not the least recently used, so stamping
+        // the value is all there is to do.
         let value = self.values.get_mut(&key)?;
         value.set_last_touch(touch);
         Some(value)
     }
 
-    /// Caches `value` at the touch it records, returning the value it replaces.
+    /// Caches `value` at the touch it records, newer than every touch recorded
+    /// before, returning the value it replaces.
     ///
     /// # Panics
     ///
@@ -2648,16 +2800,20 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
     /// fresh touch, and a change that keeps its place goes through
     /// [`Self::modify`].
     fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let entry = (value.last_touch(), key);
+        let touch = value.last_touch();
         let replaced = self.values.insert(key, value);
         assert!(
             replaced
                 .as_ref()
-                .is_none_or(|replaced| replaced.last_touch() != entry.0),
+                .is_none_or(|replaced| replaced.last_touch() != touch),
             "a recency-map replacement records a fresh touch"
         );
-        if self.unsettles(entry) {
-            self.record(entry);
+        debug_assert!(
+            self.order.back().is_none_or(|(newest, _)| touch > *newest),
+            "a recency-map insertion is newer than every touch it recorded"
+        );
+        if self.unsettles(key) {
+            self.settle(key);
         }
         replaced
     }
@@ -2684,35 +2840,15 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
             .expect("a modified recency-map value is cached");
         let touch = value.last_touch();
         change(value);
-        let entry = (value.last_touch(), *key);
-        if entry.0 != touch && self.unsettles(entry) {
-            self.record(entry);
+        if value.last_touch() != touch && self.unsettles(*key) {
+            self.settle(*key);
         }
     }
 
-    /// Returns whether giving a value the recency `entry` leaves `order`
-    /// short of its invariants: the entry sorts within it, or the entry's key
-    /// leads it, or it lists nothing.
-    fn unsettles(&self, entry: (CacheSequence, K)) -> bool {
-        self.horizon.is_some_and(|horizon| entry <= horizon)
-            || self
-                .order
-                .front()
-                .is_none_or(|(_, oldest)| *oldest == entry.1)
-    }
-
-    /// Orders the value that now records `entry`, which unsettled the order.
-    fn record(&mut self, entry: (CacheSequence, K)) {
-        // A session's sequence only grows, so only a map stamped out of order
-        // sorts a touch within the settled entries.
-        if self.horizon.is_some_and(|horizon| entry <= horizon) {
-            let position = self.order.partition_point(|settled| *settled < entry);
-            // A stale entry of the same touch is current again as it stands.
-            if self.order.get(position) != Some(&entry) {
-                self.order.insert(position, entry);
-            }
-        }
-        self.settle(entry.1);
+    /// Returns whether giving the value of `key` a new touch leaves `order`
+    /// short of its invariants: `key` leads it, or it lists nothing.
+    fn unsettles(&self, key: K) -> bool {
+        self.order.front().is_none_or(|(_, oldest)| *oldest == key)
     }
 
     /// Restores the order's invariants after `key` was touched or removed.
@@ -2721,9 +2857,8 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
     /// Compaction looks up each entry once, and only once stale entries
     /// outnumber current ones or removals left the allocation above four
     /// entries per value. It then shrinks an oversized allocation to twice the
-    /// values plus one. Either takes about half the values removed, or as
-    /// many touches within the horizon as values remain, so settling costs
-    /// `O(1)` amortized next to the rebuild.
+    /// values plus one. Either takes about half the values removed, so
+    /// settling costs `O(1)` amortized next to the rebuild.
     fn settle(&mut self, key: K) {
         let capacity_bound = self.values.len().max(1).saturating_mul(4);
         if self.order.len() > self.values.len().saturating_mul(2)
@@ -2756,7 +2891,7 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
         }
     }
 
-    /// Lists every value in `order` and moves the horizon past them all.
+    /// Lists every value in `order`.
     fn rebuild(&mut self) {
         self.order.clear();
         self.order.extend(
@@ -2765,7 +2900,6 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
                 .map(|(key, value)| (value.last_touch(), *key)),
         );
         self.order.make_contiguous().sort_unstable();
-        self.horizon = self.order.back().copied();
     }
 }
 
@@ -2901,20 +3035,19 @@ impl<D: Distance> MutationOpCache<D> {
         &mut self,
         row: NeighborRowId,
     ) -> Option<&CachedNeighbor> {
-        if !self.neighbor_rows.contains_key(&row) {
-            self.stats.neighbor_misses = self.stats.neighbor_misses.saturating_add(1);
-            return None;
-        }
-        self.stats.neighbor_hits = self.stats.neighbor_hits.saturating_add(1);
-        let touch = self.take_touch();
-        let cached = self
+        let Some((last_touch, dirty)) = self
             .neighbor_rows
             .get(&row)
-            .expect("contained vector neighbor row remains cached");
-        if cached.is_dirty() {
+            .map(|cached| (cached.last_touch(), cached.is_dirty()))
+        else {
+            self.stats.neighbor_misses = self.stats.neighbor_misses.saturating_add(1);
+            return None;
+        };
+        self.stats.neighbor_hits = self.stats.neighbor_hits.saturating_add(1);
+        let touch = self.take_touch();
+        if dirty {
             assert!(
-                self.dirty_neighbor_recency
-                    .remove(&(cached.last_touch(), row)),
+                self.dirty_neighbor_recency.remove(&(last_touch, row)),
                 "dirty vector neighbor retains one recency entry"
             );
             assert!(
@@ -3134,19 +3267,15 @@ impl<D: Distance> MutationOpCache<D> {
         &mut self,
         row: NeighborRowId,
     ) -> Option<CachedNeighbor> {
-        let cached = self.neighbor_rows.get(&row)?;
+        let removed = self.neighbor_rows.remove(&row)?;
         let payload_bytes = retained_neighbor_payload_bytes(
             row.layer.number(),
-            cached.current(),
-            cached.original(),
+            removed.current(),
+            removed.original(),
         )
         .expect("validated vector neighbor cache state has measurable payload");
         self.replace_retained_payload(payload_bytes, 0)
             .expect("retained vector neighbor payload covers every cached row");
-        let removed = self
-            .neighbor_rows
-            .remove(&row)
-            .expect("selected vector neighbor remains cached while removing");
         if removed.is_dirty() {
             assert!(
                 self.dirty_neighbor_recency
@@ -3483,6 +3612,24 @@ fn free_in_background(state: impl Send + 'static, bytes: usize) {
     let _ = std::thread::Builder::new()
         .name("vector-build-session-drop".to_string())
         .spawn(move || drop(state));
+}
+
+/// Runs `shrink` on `session` on the blocking pool.
+///
+/// Returns `None` when the session could not shrink or runtime shutdown
+/// cancelled the shrink; the session was then dropped on the blocking pool.
+pub(crate) async fn shrink_off_executor<S: Send + 'static>(
+    mut session: S,
+    shrink: impl FnOnce(&mut S) -> Result<(), HelixDbError> + Send + 'static,
+) -> Option<S> {
+    let shrunk = tokio::task::spawn_blocking(move || shrink(&mut session).map(|()| session)).await;
+    match shrunk {
+        Ok(shrunk) => shrunk.ok(),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+    }
 }
 
 /// Cache state one planned entity changed inside one generation namespace.
@@ -3828,10 +3975,14 @@ impl<D: Distance> VectorBuildSession<D> {
         changes.rows.extend(rows);
     }
 
-    /// Sets the distances the next planned insert replays, replacing any an
-    /// entity that never searched left behind.
-    pub(crate) fn offer_distance_memo(&mut self, memo: Option<DistanceMemo>) {
+    /// Begins planning one entity, whose insert replays `memo` when a worker
+    /// pre-searched it.
+    ///
+    /// The returned [`EntityStaging`] stages the entity's changes, and each
+    /// later step of its plan consumes the one before, so they run in order.
+    pub(crate) fn begin_entity(&mut self, memo: Option<DistanceMemo>) -> EntityStaging<'_, D> {
         self.next_memo = memo;
+        EntityStaging { session: self }
     }
 
     /// Drops the retained graph, off the executor if it is large.
@@ -3878,7 +4029,6 @@ impl<D: Distance> VectorBuildSession<D> {
         changed: &foldhash::HashSet<NodeId>,
         intact: bool,
     ) {
-        self.next_memo = None;
         let SessionGraph::Attempting {
             identity,
             graph,
@@ -3917,7 +4067,7 @@ impl<D: Distance> VectorBuildSession<D> {
     ///
     /// Call after the entity's planned writes were staged in the transaction
     /// that commits them.
-    pub(crate) fn admit_entity(&mut self) {
+    fn admit_entity(&mut self) {
         self.entity_changes.clear();
     }
 
@@ -3928,12 +4078,9 @@ impl<D: Distance> VectorBuildSession<D> {
     /// row is removed. Remaining entries were loaded from storage the entity did
     /// not write, so they still equal the state before the entity. Call only
     /// after [`Self::flush_all`], because a dirty row of an earlier admitted
-    /// entity cannot be told apart from this entity's change.
-    pub(crate) fn discard_entity(&mut self) {
-        debug_assert!(
-            !self.has_dirty_neighbors(),
-            "vector build entity discard follows a complete flush"
-        );
+    /// entity cannot be told apart from this entity's change: a
+    /// [`SettledEntity`] is discarded only once flushed.
+    fn discard_entity(&mut self) {
         #[cfg(test)]
         let _ = DISCARDED_ENTITIES.try_with(|discards| discards.set(discards.get() + 1));
         for (identity, changes) in core::mem::take(&mut self.entity_changes) {
@@ -3970,10 +4117,7 @@ impl<D: Distance> VectorBuildSession<D> {
     /// Only namespaces in the dirty set are visited. A failed typed write
     /// leaves the selected cache row dirty. The caller must abort planning and
     /// discard the complete session and transaction.
-    pub(crate) fn flush_all(
-        &mut self,
-        txn: &MeasuredVectorTransaction<'_>,
-    ) -> Result<(), HelixDbError> {
+    fn flush_all(&mut self, txn: &MeasuredVectorTransaction<'_>) -> Result<(), HelixDbError> {
         while let Some(identity) = self.dirty.first().cloned() {
             let mut cache = self
                 .detach(&identity)
@@ -4003,10 +4147,7 @@ impl<D: Distance> VectorBuildSession<D> {
     /// so each eviction costs `O(log namespaces)` rather than a namespace scan.
     /// Equal recency resolves by cache kind and complete generation identity. A
     /// dirty neighbor is flushed through the typed recorder before it is removed.
-    pub(crate) fn enforce_limits(
-        &mut self,
-        txn: &MeasuredVectorTransaction<'_>,
-    ) -> Result<(), HelixDbError> {
+    fn enforce_limits(&mut self, txn: &MeasuredVectorTransaction<'_>) -> Result<(), HelixDbError> {
         self.evict_until(self.max_payload_bytes, Some(txn))
     }
 
@@ -4022,6 +4163,29 @@ impl<D: Distance> VectorBuildSession<D> {
             .iter()
             .for_each(|threads| threads.lock().push(std::thread::current().id()));
         self.evict_until(max_bytes.min(self.max_payload_bytes), None)
+    }
+
+    /// Binds the session, bound to `bound`, to its latest budget `share`.
+    ///
+    /// Call between entities, with every dirty row flushed; within an entity,
+    /// [`FlushedEntity::rebind`] is the only way. When the share fell below
+    /// what the session holds, the session shrinks on the blocking pool. One
+    /// that cannot shrink is replaced by a fresh session, which plans alike
+    /// because the planning transaction holds every flushed row.
+    pub(crate) async fn rebind(&mut self, bound: &mut NonZeroU64, share: NonZeroU64) {
+        if share == *bound {
+            return;
+        }
+        let fell = share < *bound;
+        *bound = share;
+        self.set_max_retained_bytes(share);
+        if !fell || !self.exceeds_limits() {
+            return;
+        }
+        let retained = core::mem::replace(self, Self::new(share));
+        *self = shrink_off_executor(retained, |session| session.shrink_to(usize::MAX))
+            .await
+            .unwrap_or_else(|| Self::new(share));
     }
 
     /// Returns whether the byte budget or any class cap is exceeded.
@@ -4254,6 +4418,155 @@ impl<D: Distance> VectorBuildSession<D> {
     }
 }
 
+/// One entity a [`VectorBuildSession`] plans, from
+/// [`VectorBuildSession::begin_entity`] until its changes are flushed.
+///
+/// An entity is staged, then [`Self::flush`]ed, then bounded by
+/// [`FlushedEntity::enforce_limits`], then [`SettledEntity::admit`]ted or
+/// [`SettledEntity::discard`]ed. Each step consumes the one before, so no
+/// other order compiles. A step whose plan failed is dropped: the session
+/// then holds changes of an entity it neither admitted nor discarded, and the
+/// caller discards the session with its transaction.
+#[must_use = "a planned entity is flushed, bounded, then admitted or discarded"]
+pub(crate) struct EntityStaging<'s, D: Distance> {
+    session: &'s mut VectorBuildSession<D>,
+}
+
+impl<'s, D: Distance> EntityStaging<'s, D> {
+    /// Stages one insert of `node_id` under `contract`, at `selected_layer`
+    /// or at a layer the index draws.
+    #[cfg(test)]
+    pub(in crate::search::vector) async fn insert(
+        &mut self,
+        index: &VectorIndex<D>,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+        vector: &[f32],
+        contract: VectorInsertContract,
+        selected_layer: Option<u16>,
+    ) -> Result<(), HelixDbError> {
+        index
+            .insert_with_build_session(txn, node_id, vector, contract, selected_layer, self.session)
+            .await
+    }
+
+    /// Stages one builder-exclusive insertion of `node_id` at `node_layer`.
+    pub(crate) async fn insert_known_fresh_at_layer(
+        &mut self,
+        index: &VectorIndex<D>,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+        vector: &[f32],
+        node_layer: u16,
+        proof: FreshVectorBuildProof,
+    ) -> Result<(), HelixDbError> {
+        index
+            .stage_known_fresh_at_layer_with_session(
+                txn,
+                node_id,
+                vector,
+                node_layer,
+                proof,
+                self.session,
+            )
+            .await
+    }
+
+    /// Stages one replacement of `node_id` at `node_layer`.
+    ///
+    /// A node that already holds `vector` at `node_layer` stages nothing and
+    /// keeps its links, as a queued replay of an indexed value needs.
+    pub(crate) async fn upsert_at_layer(
+        &mut self,
+        index: &VectorIndex<D>,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+        vector: &[f32],
+        node_layer: u16,
+    ) -> Result<(), HelixDbError> {
+        index
+            .stage_upsert_at_layer_with_session(txn, node_id, vector, node_layer, self.session)
+            .await
+    }
+
+    /// Stages the deletion of `node_id` from `index`.
+    pub(crate) async fn delete(
+        &mut self,
+        index: &VectorIndex<D>,
+        txn: &MeasuredVectorTransaction<'_>,
+        node_id: NodeId,
+    ) -> Result<(), HelixDbError> {
+        index
+            .stage_delete_with_build_session(txn, node_id, self.session)
+            .await
+    }
+
+    /// Flushes every dirty neighbor row the session holds into `txn`.
+    ///
+    /// A distance memo the entity never replayed is dropped with it.
+    pub(crate) fn flush(
+        self,
+        txn: &MeasuredVectorTransaction<'_>,
+    ) -> Result<FlushedEntity<'s, D>, HelixDbError> {
+        self.session.next_memo = None;
+        self.session.flush_all(txn)?;
+        Ok(FlushedEntity {
+            session: self.session,
+        })
+    }
+}
+
+/// A planned entity whose changes are all flushed, so no neighbor row of the
+/// session is dirty.
+#[must_use = "a flushed entity is bounded, then admitted or discarded"]
+pub(crate) struct FlushedEntity<'s, D: Distance> {
+    session: &'s mut VectorBuildSession<D>,
+}
+
+impl<'s, D: Distance> FlushedEntity<'s, D> {
+    /// Binds the flushed session, bound to `bound`, to its latest budget
+    /// `share` before the limits are enforced
+    /// ([`VectorBuildSession::rebind`]).
+    ///
+    /// The session is never handed out, so no other entity can begin while
+    /// this one is unsettled.
+    pub(crate) async fn rebind(&mut self, bound: &mut NonZeroU64, share: NonZeroU64) {
+        self.session.rebind(bound, share).await;
+    }
+
+    /// Enforces the session's class counts and retained-byte ceiling
+    /// ([`VectorBuildSession::enforce_limits`]).
+    pub(crate) fn enforce_limits(
+        self,
+        txn: &MeasuredVectorTransaction<'_>,
+    ) -> Result<SettledEntity<'s, D>, HelixDbError> {
+        self.session.enforce_limits(txn)?;
+        Ok(SettledEntity {
+            session: self.session,
+        })
+    }
+}
+
+/// A planned entity within the session's limits, to admit or discard.
+#[must_use = "a settled entity is admitted or discarded"]
+pub(crate) struct SettledEntity<'s, D: Distance> {
+    session: &'s mut VectorBuildSession<D>,
+}
+
+impl<D: Distance> SettledEntity<'_, D> {
+    /// Accepts the entity's changes, once its planned writes were staged in
+    /// the transaction that commits them.
+    pub(crate) fn admit(self) {
+        self.session.admit_entity();
+    }
+
+    /// Removes every cache change of the entity, which is not committed
+    /// ([`VectorBuildSession::discard_entity`]).
+    pub(crate) fn discard(self) {
+        self.session.discard_entity();
+    }
+}
+
 impl<D: Distance> Drop for VectorBuildSession<D> {
     /// Frees a large session's state on a background thread.
     ///
@@ -4417,6 +4730,42 @@ mod tests {
         )
     }
 
+    /// Every insert descends by the schedule the serial insert and the bulk
+    /// build wrote out before they shared one: greedy over
+    /// `node_layer.max(1) + 1..=top`, a layer-1 seed beam for a node on layer
+    /// 0 alone below an upper layer, then beams over `0..=node_layer.min(top)`.
+    #[test]
+    fn insert_descent_follows_the_serial_schedule() {
+        for node_layer in 0..=crate::search::vector::MAX_SELECTED_LAYER {
+            for top in 0..=crate::search::vector::MAX_SELECTED_LAYER {
+                let wide = InsertDescent::new(node_layer, top);
+                let narrow = InsertDescent::new(
+                    u8::try_from(node_layer).unwrap(),
+                    u8::try_from(top).unwrap(),
+                );
+                let greedy = (node_layer.max(1) + 1..=top).rev().collect::<Vec<_>>();
+                let joined = (0..=node_layer.min(top)).rev().collect::<Vec<_>>();
+                assert_eq!(wide.greedy_layers().collect::<Vec<_>>(), greedy);
+                assert_eq!(
+                    narrow.greedy_layers().map(u16::from).collect::<Vec<_>>(),
+                    greedy
+                );
+                assert_eq!(wide.joined_layers().collect::<Vec<_>>(), joined);
+                assert_eq!(
+                    narrow.joined_layers().map(u16::from).collect::<Vec<_>>(),
+                    joined
+                );
+                assert_eq!(wide.top_joined_layer(), node_layer.min(top));
+                assert_eq!(wide.seeds_from_layer_one(), node_layer == 0 && top > 0);
+                assert_eq!(narrow.seeds_from_layer_one(), node_layer == 0 && top > 0);
+            }
+        }
+        let descent = InsertDescent::new(0_u16, 3);
+        assert_eq!(descent.greedy_layers().collect::<Vec<_>>(), [3, 2]);
+        assert!(descent.seeds_from_layer_one());
+        assert_eq!(descent.joined_layers().collect::<Vec<_>>(), [0]);
+    }
+
     /// Builds a canonical present-row value for concise transition fixtures.
     fn neighbors(owner: NodeId, nodes: Vec<NodeId>) -> NeighborRowValue {
         let limit = NeighborDegreeLimit::try_new(8).unwrap();
@@ -4532,8 +4881,8 @@ mod tests {
     /// after asserting that the order agrees with them.
     ///
     /// The order sorts, starts current, lists every value exactly once among
-    /// its current entries and the values past its horizon, and stays within
-    /// its compaction and allocation bounds.
+    /// its current entries and the values newer than every entry it lists,
+    /// and stays within its compaction and allocation bounds.
     fn lru_entries<K: Copy + Ord + core::hash::Hash + core::fmt::Debug, V: Touched>(
         map: &RecencyMap<K, V>,
     ) -> Vec<(CacheSequence, K)> {
@@ -4552,8 +4901,8 @@ mod tests {
         for entry in &entries {
             assert_ne!(
                 map.order.binary_search(entry).is_ok(),
-                map.horizon.is_none_or(|horizon| *entry > horizon),
-                "{entry:?} is listed or past the horizon, never both"
+                map.order.back().is_none_or(|newest| entry > newest),
+                "{entry:?} is listed or newer than every listed entry, never both"
             );
         }
         assert_eq!(map.oldest(), entries.first().copied());
@@ -6117,12 +6466,6 @@ mod tests {
         Insert(NodeId),
         /// Touches a key, if cached, at a touch newer than every other.
         Touch(NodeId),
-        /// Caches a key at a touch older than every earlier one.
-        Older(NodeId),
-        /// Stamps a key, cached or not, with a touch of a small range, so
-        /// that touches tie across keys, repeat stale entries, sort anywhere
-        /// among the settled ones, and equal the horizon.
-        At(NodeId, u64),
         Remove(NodeId),
         /// Changes a cached key's value in place, restamping it newer than
         /// every other, as staging a neighbor row does.
@@ -6154,8 +6497,6 @@ mod tests {
         prop_oneof![
             (0_u64..24).prop_map(RecencyOp::Insert),
             (0_u64..24).prop_map(RecencyOp::Touch),
-            (0_u64..24).prop_map(RecencyOp::Older),
-            (0_u64..24, 0_u64..32).prop_map(|(key, touch)| RecencyOp::At(key, touch)),
             (0_u64..24).prop_map(RecencyOp::Remove),
             (0_u64..24).prop_map(RecencyOp::Restamp),
             (0_u64..24).prop_map(RecencyOp::Rewrite),
@@ -6172,7 +6513,7 @@ mod tests {
         ) {
             let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
             let mut model = BTreeMap::<NodeId, CacheSequence>::new();
-            let (mut newer, mut older) = (1_u64 << 40, (1_u64 << 40) - 1);
+            let mut newer = 1_u64;
             let simhash = |last_touch| CachedSimHash { value: None, last_touch };
             for op in ops {
                 match op {
@@ -6191,19 +6532,6 @@ mod tests {
                             touch
                         });
                         prop_assert_eq!(touched, expected);
-                    }
-                    RecencyOp::Older(key) => {
-                        let touch = CacheSequence(older);
-                        older -= 1;
-                        map.insert(key, simhash(touch));
-                        model.insert(key, touch);
-                    }
-                    RecencyOp::At(key, touch) => {
-                        let touch = CacheSequence(touch);
-                        match model.insert(key, touch) {
-                            Some(_) => prop_assert!(map.touch(key, touch).is_some()),
-                            None => prop_assert!(map.insert(key, simhash(touch)).is_none()),
-                        }
                     }
                     RecencyOp::Remove(key) => {
                         prop_assert_eq!(map.remove(&key).is_some(), model.remove(&key).is_some());
@@ -6241,10 +6569,8 @@ mod tests {
         }
     }
 
-    /// Touches past the horizon record nothing until the settled entries run
-    /// out, when the order rebuilds from the values. A touch within the
-    /// horizon sorts among the settled entries, and one that repeats a stale
-    /// entry revives that entry instead of doubling it.
+    /// Touches record nothing until the settled entries run out, when the
+    /// order rebuilds from the values.
     #[test]
     fn recency_order_settles_lazily() {
         let simhash = |touch| CachedSimHash {
@@ -6270,73 +6596,20 @@ mod tests {
 
         assert!(map.touch(1, CacheSequence(60)).is_some());
         assert_eq!(map.order, settled(&[(40, 3), (50, 2), (60, 1)]));
-        assert_eq!(map.horizon, Some((CacheSequence(60), 1)));
         assert_eq!(map.oldest(), Some((CacheSequence(40), 3)));
 
         assert!(map.touch(2, CacheSequence(70)).is_some());
         assert_eq!(map.order, settled(&[(40, 3), (50, 2), (60, 1)]));
         assert_eq!(entries(&map), settled(&[(40, 3), (60, 1), (70, 2)]));
-        assert!(map.touch(2, CacheSequence(50)).is_some());
-        assert_eq!(map.order, settled(&[(40, 3), (50, 2), (60, 1)]));
-        assert_eq!(entries(&map), settled(&[(40, 3), (50, 2), (60, 1)]));
-
-        assert!(map.touch(1, CacheSequence(45)).is_some());
-        assert_eq!(map.order, settled(&[(40, 3), (45, 1), (50, 2), (60, 1)]));
-        assert_eq!(entries(&map), settled(&[(40, 3), (45, 1), (50, 2)]));
         assert!(map.touch(3, CacheSequence(80)).is_some());
-        assert_eq!(map.order, settled(&[(45, 1), (50, 2), (60, 1)]));
+        assert_eq!(map.order, settled(&[(60, 1)]));
+        assert_eq!(entries(&map), settled(&[(60, 1), (70, 2), (80, 3)]));
         assert!(map.remove(&1).is_some());
-        assert_eq!(map.order, settled(&[(50, 2), (60, 1)]));
-        assert_eq!(entries(&map), settled(&[(50, 2), (80, 3)]));
+        assert_eq!(map.order, settled(&[(70, 2), (80, 3)]));
         assert!(map.remove(&2).is_some());
         assert_eq!(map.order, settled(&[(80, 3)]));
-        assert_eq!(map.horizon, Some((CacheSequence(80), 3)));
         assert!(map.remove(&3).is_some());
         assert!(map.order.is_empty() && map.oldest().is_none());
-    }
-
-    /// A value stamped again with the horizon's touch, after compaction took
-    /// its stale horizon entry out of the order, is listed there again: it
-    /// does not sort after the horizon, so nothing else would order it.
-    #[test]
-    fn recency_order_lists_a_touch_at_its_horizon() {
-        let entries = |map: &RecencyMap<NodeId, CachedSimHash>| {
-            lru_entries(map)
-                .into_iter()
-                .map(|(touch, key)| (touch.0, key))
-                .collect::<Vec<_>>()
-        };
-        let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
-        for (key, touch) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
-            map.insert(
-                key,
-                CachedSimHash {
-                    value: None,
-                    last_touch: CacheSequence(touch),
-                },
-            );
-        }
-        assert!(map.touch(1, CacheSequence(50)).is_some());
-        assert_eq!(map.horizon, Some((CacheSequence(50), 1)));
-        assert_eq!(map.order.len(), 4);
-
-        // The horizon entry goes stale, and compaction then drops it.
-        assert!(map.touch(1, CacheSequence(60)).is_some());
-        assert!(map.remove(&3).is_some() && map.remove(&4).is_some());
-        assert!(map.touch(2, CacheSequence(25)).is_some());
-        assert_eq!(map.order, VecDeque::from([(CacheSequence(25), 2)]));
-        assert_eq!(map.horizon, Some((CacheSequence(50), 1)));
-        assert_eq!(entries(&map), [(25, 2), (60, 1)]);
-
-        assert!(map.touch(1, CacheSequence(50)).is_some());
-        assert_eq!(
-            map.order,
-            VecDeque::from([(CacheSequence(25), 2), (CacheSequence(50), 1)])
-        );
-        assert_eq!(entries(&map), [(25, 2), (50, 1)]);
-        assert!(map.touch(2, CacheSequence(70)).is_some());
-        assert_eq!(map.oldest(), Some((CacheSequence(50), 1)));
-        assert_eq!(entries(&map), [(50, 1), (70, 2)]);
     }
 
     /// Random touches keep the order's allocation within four entries per

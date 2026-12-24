@@ -9,6 +9,8 @@ use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Euclidean;
+use crate::search::vector::unaligned_vector::UnalignedVector;
+use crate::search::vector::VectorDimension;
 use crate::search::vector::{Connections, Layer0Connections, VectorGenerationIdentity};
 
 type Graph = SharedGraph<Euclidean>;
@@ -622,8 +624,34 @@ fn a_new_attempt_forgets_its_batch_before_workers_start() {
     assert!(graph.item(0, 2).is_some());
 }
 
+/// A memo serves only the entity it was offered with: one the entity never
+/// replayed leaves with its flush.
+#[tokio::test]
+async fn an_unused_memo_leaves_with_its_entity() {
+    let db = slatedb::Db::open(
+        "presearch-unused-memo",
+        Arc::new(slatedb::object_store::memory::InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let transaction = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
+    let measured = MeasuredVectorTransaction::new(&transaction);
+    let mut session = VectorBuildSession::<Euclidean>::new(NonZeroU64::new(1 << 20).unwrap());
+
+    let staging = session.begin_entity(Some(memo(9, 0.5)));
+    assert!(staging.session.next_memo.is_some());
+    staging
+        .flush(&measured)
+        .unwrap()
+        .enforce_limits(&measured)
+        .unwrap()
+        .admit();
+
+    assert!(session.next_memo.is_none());
+}
+
 #[test]
-fn settling_forgets_rows_the_attempt_changed_and_any_unused_memo() {
+fn settling_forgets_rows_the_attempt_changed() {
     let name = identity("presearch-settle");
     let mut session = VectorBuildSession::<Euclidean>::new(NonZeroU64::new(1 << 20).unwrap());
     let (graph, _) = session.begin_presearch(name.clone(), &nodes(&[]));
@@ -636,10 +664,8 @@ fn settling_forgets_rows_the_attempt_changed_and_any_unused_memo() {
     let (graph, _) = session.begin_presearch(name.clone(), &nodes(&[]));
     drop(graph);
     session.record_entity_changes(&name, 9, [row(0, 1)]);
-    session.offer_distance_memo(Some(memo(9, 0.5)));
     session.settle_presearch(&[], &nodes(&[]), true);
 
-    assert!(session.next_memo.is_none());
     let SessionGraph::Resting { graph, .. } = &session.graph else {
         panic!("the settled graph rests");
     };
