@@ -133,76 +133,37 @@ fn root_control_flow_rules_keep_payloads_in_logical_contracts_and_use_shared_cos
 }
 
 #[test]
-fn root_control_flow_empty_rule_collapses_empty_inputs_before_implementation() {
-    let rule = RootControlFlowEmptyRule::default();
+fn root_control_flow_rules_implement_empty_inputs_like_any_other() {
     let branch_rule = RootBranchImplementationRule::default();
     let repeat_rule = RootRepeatImplementationRule::default();
     let storage = cost::StorageCostProfile::default();
-    let branch = optional_branch_expr(edge_access_expr(ir::EdgeAccessPlan::Empty), node_all_expr());
-    let repeat = repeat_root_expr(
-        node_access_expr(ir::NodeAccessPlan::Empty),
-        edge_all_expr(),
-        2,
-    );
-    let non_empty = optional_branch_expr(node_all_expr(), node_all_expr());
+    let implement = |rule: &dyn optimizer::OptimizerRule, expr: logical::LogicalExpr| {
+        physical_alternative(rule.apply(optimizer::RuleInput {
+            expr: &expr,
+            storage: &storage,
+            indexes: empty_indexes(),
+            planner_limits: default_planner_limits(),
+            stats: default_stats(),
+        }))
+    };
 
-    let branch_access = logical_access_path(rule.apply(optimizer::RuleInput {
-        expr: &branch,
-        storage: &storage,
-        indexes: empty_indexes(),
-        planner_limits: default_planner_limits(),
-        stats: default_stats(),
-    }));
-    let repeat_access = logical_access_path(rule.apply(optimizer::RuleInput {
-        expr: &repeat,
-        storage: &storage,
-        indexes: empty_indexes(),
-        planner_limits: default_planner_limits(),
-        stats: default_stats(),
-    }));
-
-    assert_eq!(rule.metadata().id.as_ref(), "root_control_flow_empty");
-    assert!(matches!(
-        branch_access,
-        logical::AccessPath::Edge(path) if matches!(path.source().as_ref(), ir::EdgeAccessPlan::Empty)
-    ));
-    assert!(matches!(
-        repeat_access,
-        logical::AccessPath::Node(path) if matches!(path.source().as_ref(), ir::NodeAccessPlan::Empty)
-    ));
-    for expr in [
-        non_empty,
-        logical::LogicalExpr::Barrier(logical::BarrierLogicalOp::TraversalControl),
+    for (empty, scan) in [
+        (node_access_expr(ir::NodeAccessPlan::Empty), node_all_expr()),
+        (edge_access_expr(ir::EdgeAccessPlan::Empty), edge_all_expr()),
     ] {
         assert_eq!(
-            rule.apply(optimizer::RuleInput {
-                expr: &expr,
-                storage: &storage,
-                indexes: empty_indexes(),
-                planner_limits: default_planner_limits(),
-                stats: default_stats(),
-            }),
-            optimizer::RuleResult::NotApplicable
+            implement(
+                &branch_rule,
+                optional_branch_expr(empty.clone(), node_all_expr())
+            ),
+            implement(
+                &branch_rule,
+                optional_branch_expr(scan.clone(), node_all_expr())
+            )
+        );
+        assert_eq!(
+            implement(&repeat_rule, repeat_root_expr(empty, node_all_expr(), 2)),
+            implement(&repeat_rule, repeat_root_expr(scan, node_all_expr(), 2))
         );
     }
-    assert_eq!(
-        branch_rule.apply(optimizer::RuleInput {
-            expr: &branch,
-            storage: &storage,
-            indexes: empty_indexes(),
-            planner_limits: default_planner_limits(),
-            stats: default_stats(),
-        }),
-        optimizer::RuleResult::NotApplicable
-    );
-    assert_eq!(
-        repeat_rule.apply(optimizer::RuleInput {
-            expr: &repeat,
-            storage: &storage,
-            indexes: empty_indexes(),
-            planner_limits: default_planner_limits(),
-            stats: default_stats(),
-        }),
-        optimizer::RuleResult::NotApplicable
-    );
 }
