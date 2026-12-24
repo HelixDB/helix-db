@@ -274,7 +274,7 @@ mod tests {
     use slatedb::object_store::ObjectStore;
     use slatedb::{DbTransaction, IsolationLevel};
 
-    use super::super::registry::{VectorCacheRegistry, VectorCacheVisibility};
+    use super::super::registry::{VectorCacheRegistry, VectorCacheRole};
     use super::super::store::VectorMemoryStore;
     use super::*;
     use crate::encoding::keys::scope::DataScope;
@@ -448,7 +448,7 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-            let registry = VectorCacheRegistry::new(VectorCacheVisibility::CommitFenced);
+            let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
             let handle = handle(1);
             let resident = Arc::new(VectorMemoryStore::new(
                 DataScope::LegacyUnscoped,
@@ -457,9 +457,11 @@ mod tests {
             ));
             resident.insert_upper_vector(7, Bytes::from_static(b"stale"));
             resident.insert_upper_vector(8, Bytes::from_static(b"untouched"));
-            let (entry, owns_hydration) = registry.entry_for(&handle);
-            assert!(owns_hydration);
-            assert!(entry.finish_hydration(Arc::clone(&resident)));
+            assert!(
+                registry
+                    .publish_hydrated(&handle, Arc::clone(&resident))
+                    .await
+            );
             Self {
                 gate,
                 db,

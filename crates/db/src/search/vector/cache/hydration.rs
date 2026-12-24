@@ -15,9 +15,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use super::registry::{
-    VectorCacheHydration, VectorCacheIdentity, VectorCacheRegistry, VectorCacheSweep,
-};
+use super::registry::{VectorCacheIdentity, VectorCacheRegistry, VectorCacheRole};
 use super::store::{
     VectorMemoryAdmissionBudget, VectorMemoryStore, VectorMemoryStoreLoadCompletion,
 };
@@ -45,6 +43,14 @@ pub(crate) enum VectorCacheSnapshotSource<'a> {
 }
 
 impl VectorCacheSnapshotSource<'_> {
+    /// The cache role of the node whose storage this is.
+    pub(crate) const fn role(self) -> VectorCacheRole {
+        match self {
+            Self::Writer(_) => VectorCacheRole::Writer,
+            Self::Reader(_) => VectorCacheRole::Reader,
+        }
+    }
+
     /// Pins the node's latest visible state.
     async fn snapshot(self) -> Result<Arc<slatedb::DbSnapshot>> {
         Ok(match self {
@@ -125,10 +131,11 @@ impl VectorCacheHydrationBudget {
 /// Partition mappings are enumerated from one stable inventory snapshot. Each
 /// cache reservation is acquired before its own fresh data snapshot so a graph
 /// commit either evicts the published store or changes the reservation's commit
-/// generation and forces the unpublished store to be discarded. On a reader
-/// node, which never runs retirement, entries of `scope` outside the validated
-/// inventory are released before any load so dropped generations are not
-/// retained.
+/// generation and forces the unpublished store to be discarded. On a
+/// [`VectorCacheRole::Reader`] registry, which never runs retirement, entries of
+/// `scope` outside the validated inventory are released before any load so
+/// dropped generations are not retained. Production builds `source` and the
+/// registry's role from the same node storage.
 ///
 /// A reader store attaches only to request snapshots at the exact sequence it
 /// was hydrated at, so a load the reader outruns could never serve. Each
@@ -164,12 +171,6 @@ pub(crate) async fn hydrate_active_generations(
             .iter()
             .map(VectorCacheIdentity::from_validated)
             .collect(),
-        match source {
-            // Writer entries are released only by retirement, whose tombstones
-            // outlive the Active inventory until physical cleanup completes.
-            VectorCacheSnapshotSource::Writer(_) => VectorCacheSweep::OrphanFences,
-            VectorCacheSnapshotSource::Reader(_) => VectorCacheSweep::InactiveEntries,
-        },
     );
     if target_count == 0 {
         return Ok(outcome);
@@ -193,9 +194,9 @@ pub(crate) async fn hydrate_active_generations(
             }
             None => VectorMemoryAdmissionBudget::Unbounded,
         };
-        let mut hydration = registry.prepare_hydration(&handle, admission);
-        match &hydration {
-            VectorCacheHydration::Unavailable(lifecycle) => {
+        let reservation = match registry.prepare_hydration(&handle, admission) {
+            Ok(reservation) => reservation,
+            Err(lifecycle) => {
                 tracing::debug!(
                     ?lifecycle,
                     physical_index_id = handle.physical_index_id(),
@@ -203,8 +204,7 @@ pub(crate) async fn hydrate_active_generations(
                 );
                 continue;
             }
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Refresh(_) => {}
-        }
+        };
         // The status is read before the snapshot: the poller reports a new
         // sequence before it installs the state, so a sequence above both
         // values proves the reader moved past this snapshot.
@@ -212,61 +212,56 @@ pub(crate) async fn hydrate_active_generations(
             .as_ref()
             .map(|status| status.borrow().durable_seq);
         let snapshot = source.snapshot().await?;
-        let retained_bytes = match &mut hydration {
-            VectorCacheHydration::Refresh(refresh) => {
-                refresh.retain_if_current(snapshot.seq()).await
-            }
-            VectorCacheHydration::Initial(_) | VectorCacheHydration::Unavailable(_) => None,
-        };
-        let (estimated_bytes, publication) = match retained_bytes {
-            Some(bytes) => (bytes, None),
-            None => {
-                let store = Arc::new(VectorMemoryStore::new(
-                    handle.scope(),
-                    handle.physical_index_id(),
-                    snapshot.seq(),
-                ));
-                let load = store.load_descriptor_bound_with_budget(
-                    snapshot.as_ref(),
-                    admission,
-                    shutdown.as_deref_mut(),
-                );
-                // An advance that is ready with a finished load still wins:
-                // that store is already stale.
-                let loaded = match reader_status.as_mut().zip(reader_observed) {
-                    Some((status, observed)) => tokio::select! {
-                        biased;
-                        _ = reader_advances_past(
-                            status,
-                            |reader: &slatedb::DbStatus| reader.durable_seq,
-                            observed.max(snapshot.seq()),
-                        ) => None,
-                        loaded = load => Some(loaded),
-                    },
-                    None => Some(load.await),
-                };
-                let Some(loaded) = loaded else {
-                    // Dropping the reservation keeps a refreshed entry's
-                    // published store or returns an initial entry to `Vacant`.
-                    tracing::debug!(
-                        physical_index_id = handle.physical_index_id(),
-                        "reader advanced during a vector cache load"
+        let (estimated_bytes, publication) =
+            match reservation.retain_if_current(snapshot.seq()).await {
+                Ok(retained_bytes) => (retained_bytes, None),
+                Err(reservation) => {
+                    let store = Arc::new(VectorMemoryStore::new(
+                        handle.scope(),
+                        handle.physical_index_id(),
+                        snapshot.seq(),
+                    ));
+                    let load = store.load_descriptor_bound_with_budget(
+                        snapshot.as_ref(),
+                        admission,
+                        shutdown.as_deref_mut(),
                     );
-                    outcome = VectorCacheHydrationOutcome::Outrun;
-                    continue;
-                };
-                let summary = match loaded {
-                    Ok(summary) => summary,
-                    // Dropping the reservation returns an initial entry to
-                    // `Vacant` or keeps a refreshed entry's published store.
-                    Err(error) => return Err(error),
-                };
-                if summary.completion == VectorMemoryStoreLoadCompletion::Shutdown {
-                    break;
+                    // An advance that is ready with a finished load still wins:
+                    // that store is already stale.
+                    let loaded = match reader_status.as_mut().zip(reader_observed) {
+                        Some((status, observed)) => tokio::select! {
+                            biased;
+                            _ = reader_advances_past(
+                                status,
+                                |reader: &slatedb::DbStatus| reader.durable_seq,
+                                observed.max(snapshot.seq()),
+                            ) => None,
+                            loaded = load => Some(loaded),
+                        },
+                        None => Some(load.await),
+                    };
+                    let Some(loaded) = loaded else {
+                        // Dropping the reservation keeps a refreshed entry's
+                        // published store or returns an initial entry to `Vacant`.
+                        tracing::debug!(
+                            physical_index_id = handle.physical_index_id(),
+                            "reader advanced during a vector cache load"
+                        );
+                        outcome = VectorCacheHydrationOutcome::Outrun;
+                        continue;
+                    };
+                    let summary = match loaded {
+                        Ok(summary) => summary,
+                        // Dropping the reservation returns an initial entry to
+                        // `Vacant` or keeps a refreshed entry's published store.
+                        Err(error) => return Err(error),
+                    };
+                    if summary.completion == VectorMemoryStoreLoadCompletion::Shutdown {
+                        break;
+                    }
+                    (summary.estimated_bytes, Some((reservation, store)))
                 }
-                (summary.estimated_bytes, Some((hydration, store)))
-            }
-        };
+            };
         let Some(next_admitted_bytes) = admitted_bytes.checked_add(estimated_bytes) else {
             return Err(HelixDbError::InvariantViolation(
                 "vector cache admitted byte count overflowed u64".to_string(),
@@ -281,22 +276,10 @@ pub(crate) async fn hydrate_active_generations(
                 "vector cache hydration exceeded its configured budget".to_string(),
             ));
         }
-        let Some((hydration, store)) = publication else {
+        let Some((reservation, store)) = publication else {
             continue;
         };
-        match hydration {
-            VectorCacheHydration::Initial(initial) => {
-                initial.finish(store).await;
-            }
-            VectorCacheHydration::Refresh(refresh) => {
-                refresh.finish(store).await;
-            }
-            VectorCacheHydration::Unavailable(_) => {
-                return Err(HelixDbError::InvariantViolation(
-                    "unavailable vector hydration reached storage completion".to_string(),
-                ));
-            }
-        }
+        reservation.finish(store).await;
     }
     Ok(outcome)
 }
@@ -722,8 +705,7 @@ mod tests {
         db.put(upper_vector(1), Bytes::from_static(b"first"))
             .await
             .unwrap();
-        let registry =
-            VectorCacheRegistry::new(super::super::registry::VectorCacheVisibility::CommitFenced);
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let hydrate = || {
             hydrate_active_generations(
                 VectorCacheSnapshotSource::Writer(&db),

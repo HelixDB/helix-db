@@ -40,13 +40,18 @@ async fn managed_reads_guard_generations() {
     )
     .unwrap();
     let registry = VectorCacheRegistry::default();
-    let (entry, owns_hydration) = registry.entry_for(&handle);
-    assert!(owns_hydration);
-    assert!(entry.finish_hydration(Arc::new(VectorMemoryStore::new(
-        DataScope::LegacyUnscoped,
-        handle.physical_index_id(),
-        9,
-    ))));
+    assert!(
+        registry
+            .publish_hydrated(
+                &handle,
+                Arc::new(VectorMemoryStore::new(
+                    DataScope::LegacyUnscoped,
+                    handle.physical_index_id(),
+                    9,
+                ))
+            )
+            .await
+    );
 
     let simhashers = Arc::new(crate::search::vector::SimHasherRegistry::default());
     let exact = ValidatedVectorReadIndex::<Cosine>::managed(
@@ -128,13 +133,18 @@ async fn managed_reads_guard_generations() {
         .unwrap(),
     )
     .unwrap();
-    let (entry, owns_hydration) = registry.entry_for(&manhattan_handle);
-    assert!(owns_hydration);
-    assert!(entry.finish_hydration(Arc::new(VectorMemoryStore::new(
-        DataScope::LegacyUnscoped,
-        manhattan_handle.physical_index_id(),
-        9,
-    ))));
+    assert!(
+        registry
+            .publish_hydrated(
+                &manhattan_handle,
+                Arc::new(VectorMemoryStore::new(
+                    DataScope::LegacyUnscoped,
+                    manhattan_handle.physical_index_id(),
+                    9,
+                ))
+            )
+            .await
+    );
     assert!(ValidatedVectorReadIndex::<Manhattan>::managed(
         &manhattan_handle,
         &registry,
