@@ -608,42 +608,19 @@ fn assert_empty_access_selected_after_exploration_budget(
 }
 
 #[test]
-fn cascades_optimizer_implements_empty_input_root_branch_after_exploration_budget() {
-    // A root branch over an empty access path is routed only to the
-    // `root_control_flow_empty` rewrite; the branch implementation rule never
-    // matches it. Seeding memoizes the input and body before the root, so the
-    // root is the third popped task and a one-fire budget is reached long
-    // before then. The rewrite must still run after the budget so the
-    // root ends with the empty physical access instead of failing selection
-    // with `SelectionError::NoPhysicalAlternatives`.
+fn cascades_optimizer_keeps_control_flow_over_an_empty_input_in_its_family() {
+    // A wrapper such as a projection names the family of its input stream and
+    // selects that input from its own group. A rule that replaced the branch or
+    // repeat in its group would leave the wrapper without a plan, so every
+    // expression of the group must stay in the family it was seeded with,
+    // whether or not exploration stopped early.
     let rules = rules::SeedRuleSet::default();
     let optimizer = rules.optimizer();
-    let mut config = support::config();
-    config.limits.exploration_rule_fires = properties::PositiveUsize::new(1).unwrap();
-    let root = logical::LogicalExpr::RootBranch(logical::RootBranch::new(
+    let branch = logical::LogicalExpr::RootBranch(logical::RootBranch::new(
         support::node_access(ir::NodeAccessPlan::Empty),
         ir::BranchPlan::Optional(Box::new(support::node_access(ir::NodeAccessPlan::AllScan))),
     ));
-
-    let result = support::optimize(&optimizer, root, &config);
-
-    assert_empty_access_selected_after_exploration_budget(
-        &result,
-        result.root(),
-        properties::ElementKind::Node,
-    );
-}
-
-#[test]
-fn cascades_optimizer_implements_empty_input_root_repeat_after_exploration_budget() {
-    // Same contract as the root branch case: an empty-input root repeat is
-    // only implementable through the `root_control_flow_empty` rewrite, which
-    // must survive the exhausted budget.
-    let rules = rules::SeedRuleSet::default();
-    let optimizer = rules.optimizer();
-    let mut config = support::config();
-    config.limits.exploration_rule_fires = properties::PositiveUsize::new(1).unwrap();
-    let root = logical::LogicalExpr::RootRepeat(logical::RootRepeat::new(
+    let repeat = logical::LogicalExpr::RootRepeat(logical::RootRepeat::new(
         support::edge_access(ir::EdgeAccessPlan::Empty),
         ir::RepeatPlan {
             body: Box::new(support::edge_access(ir::EdgeAccessPlan::AllScan)),
@@ -654,13 +631,25 @@ fn cascades_optimizer_implements_empty_input_root_repeat_after_exploration_budge
         },
     ));
 
-    let result = support::optimize(&optimizer, root, &config);
+    for (root, control) in [
+        (branch, physical::PhysicalControlOp::Branch),
+        (repeat, physical::PhysicalControlOp::Repeat),
+    ] {
+        for exploration_rule_fires in [1, 16] {
+            let mut config = support::config();
+            config.limits.exploration_rule_fires =
+                properties::PositiveUsize::new(exploration_rule_fires).unwrap();
 
-    assert_empty_access_selected_after_exploration_budget(
-        &result,
-        result.root(),
-        properties::ElementKind::Edge,
-    );
+            let result = support::optimize(&optimizer, root.clone(), &config);
+
+            let selected = result.best_plan(result.root()).unwrap();
+            assert_eq!(selected.source_expr.expr, root);
+            assert_eq!(
+                selected.entry.alternative.expr,
+                physical::PhysicalExpr::Control(control)
+            );
+        }
+    }
 }
 
 /// Optimize `target` with the production rule set after the exploration
