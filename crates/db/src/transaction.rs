@@ -18,6 +18,7 @@ mod read_tracking;
 mod reads;
 #[cfg(test)]
 mod tests;
+pub(crate) mod wal_flush;
 
 /// When a request's commit returns to its caller.
 ///
