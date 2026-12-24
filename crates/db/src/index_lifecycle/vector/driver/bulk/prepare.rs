@@ -32,7 +32,6 @@ impl distance::DistanceFamily for BoxedBulkGraph {
 pub(super) type LinkedGraph = distance::AnyDistance<BoxedBulkGraph>;
 
 impl LinkedGraph {
-    /// Nodes the graph was linked with.
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Cosine(graph) => graph.len(),

@@ -138,14 +138,18 @@ pub fn euclidean_distance(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
         let len = pair.dimension().get();
         match float_simd() {
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: `float_simd` returns `AvxFma` only after detecting AVX and FMA.
             FloatSimd::AvxFma if len >= MIN_DIM_SIZE_AVX => unsafe {
                 euclid_similarity_avx_fma(pair)
             },
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: `float_simd` returns `Avx` only after detecting AVX.
             FloatSimd::Avx if len >= MIN_DIM_SIZE_AVX => unsafe { euclid_similarity_avx(pair) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: `float_simd` returns `Sse` only after detecting SSE.
             FloatSimd::Sse if len >= MIN_DIM_SIZE_SIMD => unsafe { euclid_similarity_sse(pair) },
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: this arm compiles only with the `neon` target feature.
             FloatSimd::Neon if len >= MIN_DIM_SIZE_SIMD => unsafe { euclid_similarity_neon(pair) },
             _ => euclidean_distance_scalar(pair),
         }
@@ -173,12 +177,16 @@ pub fn dot_product(u: &UnalignedVector, v: &UnalignedVector) -> f32 {
         let len = pair.dimension().get();
         match float_simd() {
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: `float_simd` returns `AvxFma` only after detecting AVX and FMA.
             FloatSimd::AvxFma if len >= MIN_DIM_SIZE_AVX => unsafe { dot_similarity_avx_fma(pair) },
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: `float_simd` returns `Avx` only after detecting AVX.
             FloatSimd::Avx if len >= MIN_DIM_SIZE_AVX => unsafe { dot_similarity_avx(pair) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: `float_simd` returns `Sse` only after detecting SSE.
             FloatSimd::Sse if len >= MIN_DIM_SIZE_SIMD => unsafe { dot_similarity_sse(pair) },
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: this arm compiles only with the `neon` target feature.
             FloatSimd::Neon if len >= MIN_DIM_SIZE_SIMD => unsafe { dot_similarity_neon(pair) },
             _ => dot_product_scalar(pair),
         }
@@ -219,18 +227,21 @@ pub fn squared_l2_norm(vector: &UnalignedVector) -> f64 {
     #[cfg(not(feature = "force-vector-scalar-kernel"))]
     {
         let len = vector.len();
-        // SAFETY: each kernel arm runs only when `float_simd` detected the CPU
-        // feature that kernel enables, and every kernel reads exactly the
-        // `vector.len()` values the unaligned view holds.
+        // Every kernel reads exactly the `vector.len()` values the unaligned view
+        // holds; each arm's SAFETY comment names the CPU feature it relies on.
         match float_simd() {
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: `float_simd` returns `AvxFma` only after detecting AVX and FMA.
             FloatSimd::AvxFma if len >= MIN_DIM_SIZE_AVX => unsafe { squared_norm_avx_fma(vector) },
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: `float_simd` returns `Avx` only after detecting AVX.
             FloatSimd::Avx if len >= MIN_DIM_SIZE_AVX => unsafe { squared_norm_avx(vector) },
             // SSE2, which the widening conversion needs, is baseline only on x86_64.
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE2 is part of the x86_64 baseline this arm is compiled for.
             FloatSimd::Sse if len >= MIN_DIM_SIZE_SIMD => unsafe { squared_norm_sse2(vector) },
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: this arm compiles only with the `neon` target feature.
             FloatSimd::Neon if len >= MIN_DIM_SIZE_SIMD => unsafe { squared_norm_neon(vector) },
             _ => squared_l2_norm_scalar(vector),
         }

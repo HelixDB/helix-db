@@ -40,7 +40,6 @@ pub(in crate::index_lifecycle::vector::driver) enum StoredScan {
 }
 
 impl StoredScan {
-    /// The scan progress either stage holds.
     pub(super) fn progress(&self) -> &SourceScanProgress {
         match self {
             Self::Serial(progress) | Self::Bulk(BulkBuildProgress { scan: progress, .. }) => {

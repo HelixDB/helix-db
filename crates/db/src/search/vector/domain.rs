@@ -77,12 +77,10 @@ impl VectorComponentLimit {
         }))
     }
 
-    /// Return the metric owning this limit.
     pub(crate) const fn metric(self) -> VectorDistanceMetric {
         self.metric
     }
 
-    /// Return the dimension used to derive this limit.
     pub(crate) const fn dimension(self) -> VectorDimension {
         self.dimension
     }
@@ -162,7 +160,6 @@ impl<'a> ValidatedMetricVector<'a> {
         self.metric
     }
 
-    /// Returns the dimension this vector was checked against.
     pub(crate) const fn dimension(&self) -> VectorDimension {
         self.dimension
     }

@@ -127,7 +127,6 @@ pub(crate) struct VectorIndex<D: Distance> {
     /// Where a test scripts this handle's insertion layers and search seeds;
     /// unarmed, layers are drawn and seeds derived from each query.
     seam: crate::search::vector::seam::VectorSeam,
-    /// Phantom data to hold the distance type
     _phantom: PhantomData<D>,
 }
 
@@ -281,7 +280,6 @@ impl<D: Distance> VectorIndex<D> {
         self.rows.scope()
     }
 
-    /// Delegates typed row-key encoding to the bound storage namespace.
     #[inline]
     #[cfg(test)]
     fn vector_key(&self, key: VectorKey) -> Bytes {
@@ -331,7 +329,6 @@ impl<D: Distance> VectorIndex<D> {
         self.memory_access.is_upper_neighbors_dirty(layer, node_id)
     }
 
-    /// Get the index name
     pub fn name(&self) -> &str {
         self.rows.physical_name()
     }
@@ -355,10 +352,6 @@ impl<D: Distance> VectorIndex<D> {
         Ok(())
     }
 
-    // =========================================================================
-    // Index Management
-    // =========================================================================
-
     /// Stages current-format empty metadata through a shared measured write set.
     ///
     /// A bounded lifecycle planner uses this when it discovers a physical
@@ -380,16 +373,13 @@ impl<D: Distance> VectorIndex<D> {
             )));
         }
 
-        // Check if index already exists
         let rows = VectorWriteRows::new(txn, &self.rows);
         if rows.metadata_exists().await? {
             return Err(HelixDbError::IndexAlreadyExists(self.name().to_string()));
         }
 
         self.require_dimension(config.dimension)?;
-        // Create metadata
         let metadata = VectorIndexMetadata::new(config);
-        // Store metadata
         rows.put_metadata(&metadata)?;
 
         Ok(())
@@ -434,15 +424,6 @@ impl<D: Distance> VectorIndex<D> {
             .await
     }
 
-    // =========================================================================
-    // Vector Operations
-    // =========================================================================
-
-    // =========================================================================
-    // HNSW Algorithm Helper Methods
-    // =========================================================================
-
-    /// Load upper-layer neighbors.
     pub(in crate::search::vector) async fn load_upper_neighbors(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
@@ -521,7 +502,6 @@ impl<D: Distance> VectorIndex<D> {
         Ok((result, reads))
     }
 
-    /// Get an item from upper-layer vector hot cache.
     async fn get_item_upper_hot(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
@@ -555,10 +535,6 @@ impl<D: Distance> VectorIndex<D> {
 
         self.get_item(txn, node_id).await
     }
-
-    // =========================================================================
-    // Search Operations
-    // =========================================================================
 
     /// Returns the `k` nearest neighbors, nearest first.
     ///

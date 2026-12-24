@@ -652,7 +652,6 @@ impl BulkBuilds {
         self.parking.clear(operation_id);
     }
 
-    /// Bytes the builds reserve together.
     #[cfg(test)]
     pub(super) fn reserved_bytes(&self) -> u64 {
         self.memory.reserved()

@@ -39,19 +39,15 @@ use crate::search::vector::{VectorDimension, VectorDimensionError, VectorDistanc
 /// the descriptor against the definition and both against its kernel.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VectorGenerationParts<'a> {
-    /// Storage scope of the record.
     pub(crate) scope: DataScope,
-    /// Stable logical index.
     pub(crate) index_id: IndexId,
     /// Generation the record's physical state names.
     pub(crate) generation: IndexGenerationId,
     /// Revision of the record that authorizes access.
     pub(crate) record_revision: IndexRevision,
-    /// Physical layout of the generation.
     pub(crate) layout: VectorPhysicalLayout,
     /// Metric, codec, and routing contract of the generation.
     pub(crate) descriptor: VectorGenerationDescriptor,
-    /// Canonical definition of the index.
     pub(crate) definition: &'a ValidatedVectorIndexDefinition,
 }
 
@@ -126,17 +122,14 @@ impl VectorGenerationIdentity {
         })
     }
 
-    /// Returns the storage scope.
     pub(crate) const fn scope(&self) -> DataScope {
         self.scope
     }
 
-    /// Returns the stable logical index ID.
     pub(crate) const fn index_id(&self) -> IndexId {
         self.index_id
     }
 
-    /// Returns the complete physical name.
     pub(crate) fn physical_name(&self) -> &str {
         &self.physical_name
     }
@@ -146,7 +139,6 @@ impl VectorGenerationIdentity {
         self.physical_index_id
     }
 
-    /// Returns the non-zero generation.
     pub(crate) const fn generation(&self) -> IndexGenerationId {
         self.generation
     }
@@ -162,7 +154,6 @@ impl VectorGenerationIdentity {
         self.entity_kind
     }
 
-    /// Returns the validated vector dimension.
     pub(crate) const fn dimension(&self) -> VectorDimension {
         self.dimension
     }
@@ -227,17 +218,14 @@ impl ValidatedVectorCleanupAuthority {
         })
     }
 
-    /// Returns the exact storage scope covered by the cleanup fence.
     pub(crate) const fn scope(&self) -> DataScope {
         self.scope
     }
 
-    /// Returns the stable logical index covered by the cleanup fence.
     pub(crate) const fn index_id(&self) -> IndexId {
         self.index_id
     }
 
-    /// Returns the exact generation covered by the cleanup fence.
     pub(crate) const fn generation(&self) -> IndexGenerationId {
         self.generation
     }
@@ -279,7 +267,6 @@ impl ValidatedVectorBuildGenerationHandle {
         }
     }
 
-    /// Borrows the descriptor-bound physical generation capability.
     pub(crate) const fn generation(&self) -> &ValidatedVectorGenerationHandle {
         &self.generation
     }
@@ -382,7 +369,6 @@ impl ValidatedVectorGenerationHandle {
         &self.definition
     }
 
-    /// Returns whether this complete generation owns the SimHash directory.
     pub(crate) const fn has_simhash_directory(&self) -> bool {
         matches!(
             self.routing_layout,
@@ -390,17 +376,14 @@ impl ValidatedVectorGenerationHandle {
         )
     }
 
-    /// Returns the storage scope.
     pub(crate) const fn scope(&self) -> DataScope {
         self.identity.scope()
     }
 
-    /// Returns the proven dimension.
     pub(crate) const fn dimension(&self) -> VectorDimension {
         self.identity.dimension()
     }
 
-    /// Returns the complete physical name.
     pub(crate) fn physical_name(&self) -> &str {
         self.identity.physical_name()
     }
@@ -432,7 +415,6 @@ impl ValidatedVectorGenerationHandle {
             .await
     }
 
-    /// Returns the deterministic SimHash projection identity.
     pub(crate) fn simhash_identity(&self) -> SimHashIdentity {
         SimHashIdentity::new(
             NonZeroUsize::new(self.dimension().get())
