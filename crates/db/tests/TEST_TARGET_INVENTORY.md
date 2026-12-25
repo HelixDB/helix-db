@@ -113,13 +113,11 @@ runtime code no longer constructs or decodes those catalog rows.
 
 ### Retired direct-physical benchmark baseline
 
-`test_phase0_public_result_and_io_baseline` uses scripted layers and a fixed
-search seed. For one four-vector cosine fixture it freezes public `(node_id,
-distance)` results as `(1, 0)`, `(2, 0.5)`, `(4, 0.5)`, `(3, 1)`. It also
-freezes 12 logical reads split equally across neighbors, SimHash key derivation,
-and vector fetches, plus three multi-get calls split two for SimHash key
-derivation and one for vectors. The test asserts both exact counters and their
-accounting identities; timing fields are deliberately excluded.
+`test_phase0_public_result_and_io_baseline` uses scripted layers. For one
+four-vector cosine fixture it freezes public `(node_id, distance)` results as
+`(1, 0)`, `(2, 0.5)`, `(4, 0.5)`, `(3, 1)`. It also freezes every search
+counter: two steps that expand all four nodes, each node's vector read once,
+one SimHash read per node plus a second of the entry's, and five batch reads.
 
 The former secondary DDL suite is intentionally retired in Phase 1 because its
 contracts depended on the deleted job/catalog publication sequence. Phase 5
@@ -361,12 +359,9 @@ Current production-linked replacements:
 - `public_vector_memory_store_hydrates_and_evicts_typed_rows` covers typed
   SimHash dimension rejection, compatible/bounded/shutdown hydration, and
   public typed row eviction without using `cfg(test)` cache constructors.
-- `public_vector_search_parameters_normalize_all_overrides` covers every public
-  query-time SimHash mode and override normalization path.
 - `public_vector_graph_mutations_cover_dense_f32_workload` exercises populated
-  graph insertion, all three active SimHash search modes, replacement,
-  reciprocal-link pruning, deletion, and post-delete search through production
-  transactions.
+  graph insertion, replacement, reciprocal-link pruning, deletion, and
+  post-delete search through production transactions.
 - `public_vector_codecs_round_trip_current_f32_state` freezes the public
   metadata/item/neighbor/entry helper behavior through the production library.
 - `public_vector_configuration_rejects_every_invalid_field_family` covers

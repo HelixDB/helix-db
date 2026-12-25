@@ -35,8 +35,7 @@ use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorGenerationIdentity,
-    VectorIndexConfig,
+    SearchParams, ValidatedVectorGenerationHandle, VectorGenerationIdentity, VectorIndexConfig,
 };
 
 /// Node IDs a workload draws from, so upserts and deletes revisit nodes.
@@ -223,11 +222,12 @@ async fn digest_state<D: Distance>(
         digest.update(u64::try_from(row.value.len()).unwrap().to_be_bytes());
         digest.update(&row.value);
     }
+    // A beam as wide as the graph reads every node a search can reach, so the
+    // results say what the graph holds, not how the search saves reads.
     let parameters = SearchParams::new(8)
         .unwrap()
-        .with_ef(32)
-        .unwrap()
-        .with_simhash_mode(SimHashMode::Off);
+        .with_ef(usize::try_from(NODES).unwrap())
+        .unwrap();
     for namespace in namespaces {
         for query in &namespace.queries {
             let results = namespace
@@ -459,9 +459,9 @@ const COSINE_SEED_6: &str = "38e1c743ffcc193bce5e0e82da0f1f84bc7a2dfdc1b9f3fb2b6
 const EUCLIDEAN_SEEDS_1_8: &str =
     "a67580db0ee313f1edfe56d2dd8797e2a66aa613db4dca708b1b31f1c489bdd3";
 const EUCLIDEAN_SIMD_SEED_10: &str =
-    "a2557ae994733faf550a01a5fe76165b0565ea15c81a6dd2283bb5d2d2f77b0e";
+    "a21bed8e8f295a7246a73efc0ab808063fe9e8d3be439e47d3d9475868542693";
 const COSINE_SIMD_SEED_12: &str =
-    "23142e1916d18cbb4588b6ffba3def389e288fbe29ea242125c880e20bdc7f22";
+    "953c90851ada1600f03901ef5dbede01ab987967c24485cb78cf1a4b8271aa90";
 
 /// Session cache behavior (hits, misses, evictions, flushes, and retained
 /// footprint after every operation) is pinned too, where it is deterministic:

@@ -1,5 +1,5 @@
-//! SimHash: the 64-bit locality-sensitive code vector search compares to
-//! skip likely dissimilar candidates before loading their vectors.
+//! SimHash: the 64-bit locality-sensitive code that is part of every vector's
+//! key, and from which a cosine search predicts scores before it loads vectors.
 //!
 //! - `hasher`: the [`SimHash`] value, the [`SimHasher`] projections and the
 //!   hash loop.

@@ -71,27 +71,6 @@ use crate::search::vector::{
     VectorIndexMetadata,
 };
 
-/// Read accounting for one canonical vector payload lookup.
-#[derive(Debug, Default, Clone, Copy)]
-pub(in crate::search::vector) struct VectorFetchReadStats {
-    /// SimHash rows consulted to derive the canonical payload key.
-    pub(in crate::search::vector) simhash_reads: usize,
-    /// Canonical payload rows consulted after key derivation.
-    pub(in crate::search::vector) vector_reads: usize,
-    /// Physical batch calls used for SimHash derivation.
-    pub(in crate::search::vector) simhash_multi_get_calls: usize,
-    /// Time spent fetching the SimHash derivation rows.
-    pub(in crate::search::vector) simhash_fetch_ns: u64,
-}
-
-impl VectorFetchReadStats {
-    /// Returns the combined logical read count for diagnostics.
-    #[inline]
-    pub(in crate::search::vector) fn total_reads(self) -> usize {
-        self.simhash_reads.saturating_add(self.vector_reads)
-    }
-}
-
 /// A vector index for ANN (Approximate Nearest Neighbor) search
 ///
 /// This struct manages a HNSW-based vector index stored in the database.
@@ -124,8 +103,8 @@ pub(crate) struct VectorIndex<D: Distance> {
     simhash_cache: OnceLock<SimHashCache>,
     /// Complete shared-cache capability for this handle.
     memory_access: VectorMemoryAccess,
-    /// Where a test scripts this handle's insertion layers and search seeds;
-    /// unarmed, layers are drawn and seeds derived from each query.
+    /// Where a test scripts this handle's insertion layers and observes its
+    /// searches; unarmed, layers are drawn.
     seam: crate::search::vector::seam::VectorSeam,
     _phantom: PhantomData<D>,
 }
@@ -206,23 +185,6 @@ impl<D: Distance> VectorIndex<D> {
         })
     }
 
-    /// Starts isolated sampling state for one layer-zero search.
-    ///
-    /// Seeded from the query unless a test fixed the handle's seed, while
-    /// `search.rs` owns all mutable query-local randomness and traversal
-    /// decisions.
-    pub(in crate::search::vector) fn start_search_randomness(
-        &self,
-        query_simhash: &crate::search::vector::simhash::SimHash,
-        entry_point: NodeId,
-        ef: usize,
-    ) -> super::randomness::SearchSession {
-        match self.seam.search_seed() {
-            Some(seed) => super::randomness::SearchSession::seeded(seed),
-            None => super::randomness::SearchSession::for_query(query_simhash, entry_point, ef),
-        }
-    }
-
     #[cfg(test)]
     /// Installs deterministic non-empty layer choices for cross-module tests.
     pub(crate) fn with_scripted_layers(
@@ -235,14 +197,6 @@ impl<D: Distance> VectorIndex<D> {
         self.seam = self.seam.arm();
         self.seam.script_layers(layers.into());
         Ok(self)
-    }
-
-    #[cfg(test)]
-    /// Installs a query-independent seed so complete search choices can replay.
-    fn with_search_seed(mut self, seed: u64) -> Self {
-        self.seam = self.seam.arm();
-        self.seam.seed_searches(seed);
-        self
     }
 
     /// Arms this handle's seam, so a test can observe its searches.
@@ -461,11 +415,7 @@ impl<D: Distance> VectorIndex<D> {
         node_id: NodeId,
     ) -> Result<Option<Item<'static, D>>, HelixDbError> {
         let (vec_key_opt, _) = self
-            .resolve_canonical_vector_key_counted::<true>(
-                txn,
-                node_id,
-                "resolving canonical vector key",
-            )
+            .resolve_canonical_vector_key_counted(txn, node_id, "resolving canonical vector key")
             .await?;
         let Some(vec_key) = vec_key_opt else {
             return Ok(None);
@@ -481,37 +431,6 @@ impl<D: Distance> VectorIndex<D> {
             }
             None => Ok(None),
         }
-    }
-
-    /// Returns canonical vector bytes plus transactional read counts.
-    pub(in crate::search::vector) async fn get_canonical_vector_bytes_counted<
-        const COLLECT_TIMING: bool,
-    >(
-        &self,
-        txn: &(impl DbReadOps + Send + Sync),
-        node_id: NodeId,
-    ) -> Result<(Option<bytes::Bytes>, VectorFetchReadStats), HelixDbError> {
-        let (vec_key_opt, key_stats) = self
-            .resolve_canonical_vector_key_counted::<COLLECT_TIMING>(
-                txn,
-                node_id,
-                "resolving canonical vector key",
-            )
-            .await?;
-        let mut reads = VectorFetchReadStats {
-            simhash_reads: key_stats.reads,
-            vector_reads: 0,
-            simhash_multi_get_calls: key_stats.multi_get_calls,
-            simhash_fetch_ns: key_stats.fetch_ns,
-        };
-        let Some(vec_key) = vec_key_opt else {
-            return Ok((None, reads));
-        };
-        reads.vector_reads = reads.vector_reads.saturating_add(1);
-        let result = VectorRows::new(txn, &self.rows)
-            .canonical_vector_row(&vec_key)
-            .await?;
-        Ok((result, reads))
     }
 
     async fn get_item_upper_hot(

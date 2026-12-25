@@ -62,8 +62,8 @@ use crate::index_lifecycle::{
 };
 use crate::search::vector::distance::Euclidean;
 use crate::search::vector::{
-    BulkParameters, SearchParams, SimHashMode, ValidatedVectorGenerationHandle,
-    VectorDistanceMetric, VectorIndex, VectorIndexConfig,
+    BulkParameters, SearchParams, ValidatedVectorGenerationHandle, VectorDistanceMetric,
+    VectorIndex, VectorIndexConfig,
 };
 
 const SCOPE: DataScope = DataScope::LegacyUnscoped;
@@ -830,9 +830,6 @@ async fn assert_index_holds(
     let params = SearchParams::new(1)
         .unwrap()
         .with_ef(expected.len())
-        .unwrap()
-        .with_simhash_mode(SimHashMode::Off)
-        .with_pre_simhash_sampling_ratio(1.0)
         .unwrap();
     for (entity_id, vector) in expected {
         let item = index
