@@ -11,8 +11,8 @@ pub struct SearchParams {
 }
 
 impl SearchParams {
-    /// Parameters for the `k` nearest neighbors, with a beam of one and a half
-    /// `k`, rounded up, and at least 100.
+    /// Parameters for the `k` nearest neighbors, with a beam of one and a
+    /// quarter `k`, rounded up, and at least 100.
     ///
     /// A beam of exactly `k` loses the last few: the search ends as soon as
     /// its `k` entries look settled.
@@ -23,7 +23,7 @@ impl SearchParams {
         let k = ResultCount::try_new(k)?;
         Ok(Self {
             k,
-            ef: SearchBeamWidth::try_new(k.get().saturating_add(k.get().div_ceil(2)).max(100), k)?,
+            ef: SearchBeamWidth::try_new(k.get().saturating_add(k.get().div_ceil(4)).max(100), k)?,
         })
     }
 
@@ -53,15 +53,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_beam_is_one_and_a_half_k_and_at_least_a_hundred() {
+    fn the_default_beam_is_one_and_a_quarter_k_and_at_least_a_hundred() {
         for (k, ef) in [
             (1, 100),
             (10, 100),
-            (66, 100),
-            (67, 101),
-            (100, 150),
-            (101, 152),
-            (1_000, 1_500),
+            (80, 100),
+            (81, 102),
+            (100, 125),
+            (101, 127),
+            (1_000, 1_250),
             (usize::MAX, usize::MAX),
         ] {
             let params = SearchParams::new(k).unwrap();

@@ -93,8 +93,8 @@ impl<'db> ExecutionContext<'db> {
 /// text-manifest search with no upper bound: `ResultCount::try_new` only
 /// rejects zero, and `effective_search_limit` only tightens `k` when the
 /// index definition happens to configure an `access_limit`. For vector
-/// search this drives the HNSW beam width directly (one and a half `k`, see
-/// `SearchParams::new`, so 1,200 at this ceiling), letting an unauthenticated
+/// search this drives the HNSW beam width directly (one and a quarter `k`, see
+/// `SearchParams::new`, so 1,000 at this ceiling), letting an unauthenticated
 /// caller force a full frontier expansion over the entire index with a single
 /// large `k`. It is the planner's shared [`ir::MAX_SEARCH_RESULT_COUNT`], which
 /// the restricted vector-search path (`MAX_RESTRICTED_RESULT_COUNT`) and hybrid
