@@ -140,7 +140,7 @@ pub(crate) use cache::hydration::{
 };
 pub(crate) use cache::part_warm::{warm_object_store_parts, VectorPartWarmSummary};
 pub(crate) use cache::reader_refresh::run_reader_refreshes;
-pub(crate) use cache::registry::{VectorCacheRegistry, VectorCacheVisibility};
+pub(crate) use cache::registry::{VectorCacheRegistry, VectorCacheRole};
 #[cfg(test)]
 pub(crate) use cache::store::VectorMemoryStore;
 pub use configuration::VectorConfigError;
