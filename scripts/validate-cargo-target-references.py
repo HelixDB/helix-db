@@ -841,7 +841,7 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/fuzzing.rs",
                 "crates/db/src/index_lifecycle/cursor_contracts.rs",
                 "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
-                "crates/db/src/index_lifecycle/vector/driver.rs",
+                "crates/db/src/index_lifecycle/vector/driver/legacy.rs",
                 "crates/db/src/index_lifecycle/vector/publication.rs",
                 "crates/db/src/index_lifecycle_testing.rs",
                 "crates/db/src/merge_operator.rs",
