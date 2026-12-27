@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::index::VectorIndex;
 use crate::search::vector::item::Item;
 use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -727,12 +727,6 @@ impl<D: Distance + 'static> VectorIndex<D> {
         ) {
             return Ok(None);
         }
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
         let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
         let identity = self.build_session_identity()?.clone();
         let changed = Arc::new(changed);
@@ -758,7 +752,6 @@ impl<D: Distance + 'static> VectorIndex<D> {
             jobs,
             changed: Arc::clone(&changed),
             metadata,
-            semantics,
             degree_limits,
             graph,
             overlay_budget,
@@ -819,7 +812,6 @@ struct WorkerContext<D: Distance> {
     jobs: Vec<Option<PresearchJob>>,
     changed: Arc<foldhash::HashSet<NodeId>>,
     metadata: VectorIndexMetadata,
-    semantics: ActiveVectorSemantics,
     degree_limits: MutationDegreeLimits,
     graph: Arc<SharedGraph<D>>,
     overlay_budget: usize,
@@ -867,7 +859,7 @@ impl<D: Distance> WorkerContext<D> {
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(&job.vector),
-            self.semantics.distance_metric(),
+            D::SEMANTICS.distance_metric(),
             dimension,
         )
         .map_err(HelixDbError::from)?;

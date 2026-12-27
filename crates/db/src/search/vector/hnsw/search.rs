@@ -26,7 +26,7 @@ use super::policy::{
     AdaptiveBypassObservation, AdaptiveBypassPolicy, AdaptiveBypassState, Layer0Policy,
     Layer0Query, SamplingDecision, SimHashContext, SimHashDecision,
 };
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::{EntryCandidateLayerRow, VectorRows};
 use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -285,14 +285,8 @@ impl<D: Distance> VectorIndex<D> {
             FailureProbability::try_new(adaptive_failure_prob)
                 .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?,
         );
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "distance '{}' has no stable SimHash policy capability",
-                D::name()
-            ))
-        })?;
         let layer0_policy = Layer0Policy::from_deployed(
-            semantics.metric(),
+            D::SEMANTICS.metric(),
             params.simhash_mode,
             CollisionThreshold::try_new(
                 simhash_threshold,
@@ -1046,15 +1040,9 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
     dimension: VectorDimension,
     candidates: impl IntoIterator<Item = (NodeId, &'a [f32])>,
 ) -> Result<Vec<SearchResult>, HelixDbError> {
-    let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-        HelixDbError::Config(format!(
-            "vector distance '{}' has no stable durable semantic identity",
-            D::name()
-        ))
-    })?;
     let query_vector = ValidatedMetricVector::try_new(
         UnalignedVector::from_slice(query),
-        semantics.distance_metric(),
+        D::SEMANTICS.distance_metric(),
         dimension,
     )
     .map_err(HelixDbError::from)?;
@@ -1067,7 +1055,7 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
         .map(|(node_id, vector)| {
             let candidate = ValidatedMetricVector::try_new(
                 UnalignedVector::from_slice(vector),
-                semantics.distance_metric(),
+                D::SEMANTICS.distance_metric(),
                 dimension,
             )
             .map_err(HelixDbError::from)?;
@@ -1131,15 +1119,9 @@ where
 
         let expected_dimension = VectorDimension::try_new(metadata.config.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
         let query_vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(query),
-            semantics.distance_metric(),
+            D::SEMANTICS.distance_metric(),
             expected_dimension,
         )
         .map_err(HelixDbError::from)?;

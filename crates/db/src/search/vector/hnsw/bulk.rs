@@ -50,7 +50,7 @@ use super::index::VectorIndex;
 use super::mutation::MutationDegreeLimits;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -1310,17 +1310,11 @@ impl<D: Distance> VectorIndex<D> {
         node: u32,
         vector: &[f32],
     ) -> Result<(), HelixDbError> {
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
         let dimension = VectorDimension::try_new(graph.vectors.dimension)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(vector),
-            semantics.distance_metric(),
+            D::SEMANTICS.distance_metric(),
             dimension,
         )
         .map_err(HelixDbError::from)?;

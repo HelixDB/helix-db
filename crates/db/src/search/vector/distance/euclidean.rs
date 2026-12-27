@@ -2,8 +2,9 @@ use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
-    distance::Distance,
+    distance::{ActiveVectorSemantics, Distance},
     item::Item,
     spaces::simple::{dot_product, euclidean_distance},
     unaligned_vector::UnalignedVector,
@@ -33,6 +34,13 @@ impl fmt::Debug for NodeHeaderEuclidean {
 
 impl Distance for Euclidean {
     type Header = NodeHeaderEuclidean;
+
+    const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
+        metric: vector_values::ActiveMetricKind::Euclidean,
+        codec: vector_values::ActiveVectorCodec::F32V1,
+        score: vector_values::ActiveScoreSemantic::SquaredEuclideanF32V1,
+        cosine_norm: None,
+    };
 
     fn name() -> &'static str {
         "euclidean"

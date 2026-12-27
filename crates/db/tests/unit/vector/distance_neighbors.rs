@@ -6,44 +6,11 @@
 //! reserved codec and proves canonical runtime state still enters the existing
 //! neighbor value encoders unchanged.
 
-use bytemuck::{Pod, Zeroable};
-
 use super::hnsw::{model, neighbor_set};
 use super::*;
 use crate::encoding::v2::values::indexes::vector::{
     ActiveMetricKind, ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId,
 };
-
-/// Unsupported in-memory kernel used to prove durable semantics fail closed.
-#[derive(Debug, Clone)]
-enum UnsupportedDistance {}
-
-/// Trivial header required by the unsupported in-memory distance kernel.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct UnsupportedHeader(f32);
-
-impl distance::Distance for UnsupportedDistance {
-    type Header = UnsupportedHeader;
-
-    fn name() -> &'static str {
-        "unsupported"
-    }
-
-    fn new_header(_vector: &unaligned_vector::UnalignedVector) -> Self::Header {
-        UnsupportedHeader(0.0)
-    }
-
-    fn distance(_left: &item::Item<Self>, _right: &item::Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &unaligned_vector::UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
-impl distance::sealed::Sealed for UnsupportedDistance {}
 
 /// Exercises active f32 semantics and every valid bounded-neighbor transition.
 #[test]
@@ -51,7 +18,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     #[cfg(feature = "force-vector-scalar-kernel")]
     assert!(spaces::simple::is_forced_scalar_kernel());
 
-    let cosine = distance::ActiveVectorSemantics::for_distance::<distance::Cosine>().unwrap();
+    let cosine = distance::Cosine::SEMANTICS;
     assert_eq!(cosine.metric(), ActiveMetricKind::Cosine);
     assert_eq!(cosine.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(cosine.score(), ActiveScoreSemantic::CosineHalfF32V1);
@@ -59,7 +26,7 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         cosine.cosine_norm(),
         Some(CosineNormPolicyId::RejectZeroScaledL2V1)
     );
-    let euclidean = distance::ActiveVectorSemantics::for_distance::<distance::Euclidean>().unwrap();
+    let euclidean = distance::Euclidean::SEMANTICS;
     assert_eq!(euclidean.metric(), ActiveMetricKind::Euclidean);
     assert_eq!(euclidean.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(
@@ -67,15 +34,11 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         ActiveScoreSemantic::SquaredEuclideanF32V1
     );
     assert_eq!(euclidean.cosine_norm(), None);
-    let manhattan = distance::ActiveVectorSemantics::for_distance::<distance::Manhattan>().unwrap();
+    let manhattan = distance::Manhattan::SEMANTICS;
     assert_eq!(manhattan.metric(), ActiveMetricKind::Manhattan);
     assert_eq!(manhattan.codec(), ActiveVectorCodec::F32V1);
     assert_eq!(manhattan.score(), ActiveScoreSemantic::ManhattanF32V1);
     assert_eq!(manhattan.cosine_norm(), None);
-    assert_eq!(
-        distance::ActiveVectorSemantics::for_distance::<UnsupportedDistance>(),
-        None
-    );
 
     let cosine_left = item::Item::<distance::Cosine>::new(vec![1.0, 0.0]);
     let cosine_right = item::Item::<distance::Cosine>::new(vec![0.0, 1.0]);

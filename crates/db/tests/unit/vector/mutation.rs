@@ -20,30 +20,6 @@ use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
 use crate::search::vector::{self, test_support, VectorIndexConfig, VectorWriteMeasurement};
 
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundMutationDistance {}
-
-impl Distance for UnboundMutationDistance {
-    type Header = ();
-
-    fn name() -> &'static str {
-        "production-unbound-mutation-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundMutationDistance {}
-
 /// Builds one canonical present row for concise transition fixtures.
 fn neighbors(owner: NodeId, nodes: Vec<NodeId>) -> NeighborRowValue {
     NeighborRowValue::Present(
@@ -1679,49 +1655,6 @@ fn build_session_scratch_contract() {
     session.restore_cache(second, cache);
     assert_eq!(session.scratch.visited.capacity(), 0);
     assert_eq!(session.scratch.frontier.capacity(), lent);
-}
-
-#[tokio::test]
-async fn unbound_metric_rejection_contract() {
-    let db = session_test_db("production-vector-unbound-mutation").await;
-    let index_name = "production-vector-unbound-mutation-index";
-    let bound = VectorIndex::<Cosine>::new(index_name);
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    bound
-        .stage_create(
-            &MeasuredVectorTransaction::new(&transaction),
-            VectorIndexConfig::new(index_name, "embedding", 2),
-        )
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-
-    let unbound = VectorIndex::<UnboundMutationDistance>::new(index_name);
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&transaction);
-    assert!(matches!(
-        test_support::upsert(&unbound, &measured, 1, &[1.0, 0.0], Some(0)).await,
-        Err(HelixDbError::Config(_))
-    ));
-    let mut session = VectorBuildSession::new(NonZeroU64::new(1024).unwrap());
-    assert!(matches!(
-        unbound
-            .insert_with_build_session(
-                &measured,
-                1,
-                &[1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-                &mut session,
-            )
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
-    assert_eq!(
-        measured.measurement().unwrap(),
-        VectorWriteMeasurement::zero()
-    );
-    transaction.rollback();
 }
 
 #[test]

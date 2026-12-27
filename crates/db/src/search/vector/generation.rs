@@ -17,7 +17,7 @@ use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
     VectorPhysicalLayout, VectorRoutingLayoutV2,
 };
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::simhash::SimHashIdentity;
 use crate::search::vector::{VectorDimension, VectorDimensionError, VectorDistanceMetric};
 
@@ -395,9 +395,7 @@ impl ValidatedVectorGenerationHandle {
         if !descriptor.matches_definition(definition) {
             return Err(VectorGenerationValidationError::DescriptorMismatch);
         }
-        let Some(semantics) = ActiveVectorSemantics::for_distance::<D>() else {
-            return Err(VectorGenerationValidationError::UnboundDistance(D::name()));
-        };
+        let semantics = D::SEMANTICS;
         let metric = match semantics.metric() {
             crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
                 VectorDistanceMetric::Cosine
@@ -466,10 +464,7 @@ impl ValidatedVectorGenerationHandle {
     pub(crate) fn create_current<D: Distance>(
         identity: VectorGenerationIdentity,
     ) -> Result<Self, VectorGenerationValidationError> {
-        let Some(semantics) = ActiveVectorSemantics::for_distance::<D>() else {
-            return Err(VectorGenerationValidationError::UnboundDistance(D::name()));
-        };
-        let metric = match semantics.metric() {
+        let metric = match D::SEMANTICS.metric() {
             crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
                 VectorDistanceMetric::Cosine
             }
@@ -509,10 +504,7 @@ impl ValidatedVectorGenerationHandle {
     pub(crate) fn validate_distance<D: Distance>(
         &self,
     ) -> Result<(), VectorGenerationValidationError> {
-        let Some(semantics) = ActiveVectorSemantics::for_distance::<D>() else {
-            return Err(VectorGenerationValidationError::UnboundDistance(D::name()));
-        };
-        let metric = match semantics.metric() {
+        let metric = match D::SEMANTICS.metric() {
             crate::encoding::v2::values::indexes::vector::ActiveMetricKind::Cosine => {
                 VectorDistanceMetric::Cosine
             }
@@ -613,9 +605,6 @@ pub(crate) enum VectorGenerationValidationError {
     /// A resident cache belongs to another scope or physical index.
     #[error("vector memory store identity does not match the bound row keyspace")]
     CacheIdentityMismatch,
-    /// The runtime distance has no stable semantic identity.
-    #[error("vector distance '{0}' has no stable durable semantic identity")]
-    UnboundDistance(&'static str),
     /// A test identity contained a zero or exhausted V2 identifier.
     #[error(transparent)]
     InvalidIdentity(#[from] crate::index_lifecycle::IndexV2ModelError),
