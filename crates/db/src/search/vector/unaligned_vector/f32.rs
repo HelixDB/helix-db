@@ -1,5 +1,9 @@
 //! Native-endian `f32` views over the deployed vector payload bytes.
 //!
+//! The stored payload is little-endian: the item row in `encoding` defines it
+//! and stops the build on any other target, so a native read here sees the
+//! stored value with no byte swap.
+//!
 //! The view validates byte length before it is constructed and copies values
 //! only when an aligned allocation is explicitly requested. It preserves the
 //! existing row bytes; descriptor and generation validation live at higher

@@ -252,7 +252,7 @@ fn an_underivable_magnitude_limit_keeps_each_paths_own_report() {
 fn a_malformed_stored_row_keeps_its_message_and_internal_status() {
     let dimension = VectorDimension::try_new(3).unwrap();
     let encoded = encode_item(&Item::<distance::Cosine>::new(vec![1.0, 2.0, 3.0]));
-    let header_bytes = core::mem::size_of::<<distance::Cosine as Distance>::Header>();
+    let header_bytes = vector_values::item::HEADER_LEN;
     let mut wrong_header = encoded.to_vec();
     wrong_header[0] ^= 1;
 

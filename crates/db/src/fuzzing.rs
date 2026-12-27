@@ -205,8 +205,7 @@ pub fn decode_current_search_record(selector: u8, data: &[u8]) {
             let _ = transaction_guard::decode_active_txn_guard(data);
         }
         _ => {
-            let header_len = data.first().copied().map_or(0, usize::from);
-            let _ = vectors::item::split_item_parts(data, header_len);
+            let _ = vectors::item::VectorItemRow::decode(data);
         }
     }
 }
@@ -283,9 +282,9 @@ mod tests {
         assert!(vectors::metadata::decode_metadata(&metadata[1..metadata.len() - 1]).is_ok());
         let item = include_bytes!("../fuzz/corpus/current_search_records/vector-item-cosine.bin");
         assert_eq!(item[0].wrapping_sub(b'0') % 11, 10);
-        let parts = vectors::item::split_item_parts(&item[1..item.len() - 1], 4).unwrap();
-        assert_eq!(parts.header(), 5.0_f32.to_le_bytes());
-        assert_eq!(parts.payload().len(), 8);
+        let row = vectors::item::VectorItemRow::decode(&item[1..item.len() - 1]).unwrap();
+        assert_eq!(row.header(), 5.0);
+        assert_eq!(row.payload().len(), 8);
     }
 
     #[test]

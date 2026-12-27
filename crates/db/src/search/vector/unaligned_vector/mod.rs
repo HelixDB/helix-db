@@ -27,7 +27,8 @@ pub struct UnalignedVector {
 
 impl UnalignedVector {
     /// Wraps bytes without checking that they hold whole `f32` values. It's up
-    /// to the caller to pass bytes that came from an `UnalignedVector`.
+    /// to the caller to pass bytes that came from an `UnalignedVector` or the
+    /// payload of a decoded item row.
     #[inline]
     pub(crate) fn from_bytes_unchecked(bytes: &[u8]) -> &Self {
         // SAFETY: `UnalignedVector` is `repr(transparent)` over `[u8]`, so the
@@ -58,7 +59,7 @@ impl UnalignedVector {
 #[error("Slice of bytes contains {rem} too many bytes to be decoded with the f32 codec.")]
 pub struct SizeMismatch {
     /// The number of bytes remaining after decoding as many `f32` values as possible.
-    rem: usize,
+    pub(super) rem: usize,
 }
 
 impl ToOwned for UnalignedVector {
