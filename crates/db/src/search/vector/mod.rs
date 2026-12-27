@@ -196,11 +196,14 @@ pub(crate) type MeasuredVectorTransaction<'txn> =
     crate::transaction::recording::Recording<'txn, seam::VectorSeam>;
 /// Vector write state shared by every binding of one planning transaction.
 pub(crate) type VectorWriteRecorder = crate::transaction::recording::Recorder<seam::VectorSeam>;
-pub(crate) use storage::{
+pub(crate) use storage::migration::{
     CanonicalVectorDirectoryBackfillOutcome, LegacyVectorValidationMode,
     LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
-    SimHashDirectoryValidationOutcome, VectorCleanupFrom, VectorCleanupRow, VectorMetadataEncoding,
-    VectorMetadataOpen, VectorRowKeyspace, VectorRows, VectorWriteRows,
+    SimHashDirectoryValidationOutcome,
+};
+pub(crate) use storage::{
+    VectorCleanupFrom, VectorCleanupRow, VectorMetadataEncoding, VectorMetadataOpen,
+    VectorRowKeyspace, VectorRows, VectorWriteRows,
 };
 pub(crate) use vector_values::metadata::{VectorIndexConfig, VectorIndexMetadata};
 

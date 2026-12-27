@@ -850,7 +850,10 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/search/mod.rs",
                 "crates/db/src/search/text/mod.rs",
                 "crates/db/src/search/vector/hnsw/index.rs",
+                "crates/db/src/search/vector/hnsw/index/tests.rs",
                 "crates/db/src/search/vector/mod.rs",
+                "crates/db/src/search/vector/storage/migration.rs",
+                "crates/db/src/search/vector/storage/migration_tests.rs",
                 "crates/db/src/search/vector/storage/mod.rs",
             }
             or relative_path.startswith("crates/db/src/migrations/")
@@ -875,6 +878,9 @@ def validate_codec_architecture(root: Path) -> list[str]:
             "crates/db/src/migration_parity.rs",
             "crates/db/src/migrations.rs",
             "crates/db/src/search/text/mod.rs",
+            # Test modules, mounted under #[cfg(test)] from their parents.
+            "crates/db/src/search/vector/hnsw/index/tests.rs",
+            "crates/db/src/search/vector/storage/migration_tests.rs",
         }:
             errors.append(f"{relative_path}: production source calls a legacy fixture encoder")
 

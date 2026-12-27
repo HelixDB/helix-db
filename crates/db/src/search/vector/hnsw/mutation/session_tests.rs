@@ -4,11 +4,16 @@ use slatedb::IsolationLevel;
 use super::super::cache::{CachedItem, CachedSimHash};
 use super::super::neighbor_row::NeighborRowValue;
 use super::super::test_fixtures::{
-    assert_recency_is_consistent, neighbors, session_identity, session_test_db,
+    assert_recency_is_consistent, cached_current_neighbors, cached_original_neighbors,
+    canonical_neighbor_set, install_dirty_test_neighbors, neighbors, session_identity,
+    session_test_db,
 };
 use super::*;
+use crate::search::vector::distance::Cosine;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::VectorRows;
+use crate::search::vector::test_support;
+use crate::search::vector::test_support::test_inner_db;
 
 #[test]
 fn build_session_namespaces_positive_and_negative_state_by_complete_identity() {
@@ -1133,4 +1138,77 @@ async fn dirty_rows_survive_eviction_pressure() {
         .into_iter()
         .zip(&node_ids)
         .all(|(written, node_id)| written == Some(staged(*node_id))));
+}
+
+#[tokio::test]
+async fn unchanged_canonical_neighbors_flush_without_row_or_reverse_writes() {
+    let db = test_inner_db("unchanged_neighbors_have_no_writes").await;
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let measured = MeasuredVectorTransaction::new(&txn);
+    let identity = test_support::index::<Cosine>("embeddings", 3)
+        .build_session_identity()
+        .clone();
+    let key = (0, 99);
+    let neighbors = canonical_neighbor_set(key.1, vec![2, 4, 8]);
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut mutation_cache = session
+        .take_cache(&identity, usize::MAX, usize::MAX)
+        .unwrap();
+    let row = MutationOpCache::<Cosine>::node_row_id(key.0, key.1);
+    mutation_cache.install_loaded_neighbor(row, NeighborRowValue::Present(neighbors.clone()));
+    mutation_cache
+        .stage_loaded_neighbor(row, NeighborRowValue::Present(neighbors))
+        .unwrap();
+    session.restore_cache(identity, mutation_cache);
+    assert!(session.has_dirty_neighbors());
+
+    let _ = session.begin_entity(None).flush(&measured).unwrap();
+
+    assert!(!session.has_dirty_neighbors());
+    assert_eq!(measured.measurement().unwrap().operations(), 0);
+    assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
+}
+
+#[tokio::test]
+async fn failed_neighbor_flush_retains_dirty_state_for_exact_retry() {
+    let db = test_inner_db("failed_neighbor_flush_retries_exactly").await;
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let measured = MeasuredVectorTransaction::with_hooks(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
+    let identity = test_support::index::<Cosine>("embeddings", 3)
+        .build_session_identity()
+        .clone();
+    let row = MutationOpCache::<Cosine>::node_row_id(0, 99);
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut mutation_cache = session
+        .take_cache(&identity, usize::MAX, usize::MAX)
+        .unwrap();
+    install_dirty_test_neighbors(&mut mutation_cache, 0, 99, vec![2], vec![3]);
+    session.restore_cache(identity.clone(), mutation_cache);
+
+    measured.fail_next_write();
+    assert!(session.begin_entity(None).flush(&measured).is_err());
+    let mutation_cache = session
+        .take_cache(&identity, usize::MAX, usize::MAX)
+        .unwrap();
+    assert_eq!(
+        cached_original_neighbors(&mutation_cache, 0, 99),
+        Some(&[2][..])
+    );
+    assert_eq!(
+        cached_current_neighbors(&mutation_cache, 0, 99),
+        Some(&[3][..])
+    );
+    assert_eq!(mutation_cache.oldest_dirty_neighbor(), Some(row));
+    assert_eq!(measured.measurement().unwrap().operations(), 0);
+    session.restore_cache(identity, mutation_cache);
+
+    let _ = session.begin_entity(None).flush(&measured).unwrap();
+    assert!(!session.has_dirty_neighbors());
+    assert_eq!(measured.measurement().unwrap().operations(), 3);
+
+    let _ = session.begin_entity(None).flush(&measured).unwrap();
+    assert_eq!(measured.measurement().unwrap().operations(), 3);
 }

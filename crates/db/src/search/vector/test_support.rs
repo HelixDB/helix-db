@@ -6,15 +6,17 @@
 //! a session of its own.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
-use slatedb::DbReadOps;
+use slatedb::object_store::memory::InMemory;
+use slatedb::{DbReadOps, IsolationLevel};
 
 use crate::encoding::keys::scope::DataScope;
 use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexElementKind;
-use crate::search::vector::distance::Distance;
+use crate::search::vector::distance::{Cosine, Distance};
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
 use crate::search::vector::hnsw::restricted::{RestrictedSearchStats, FILTERED_BEAM_PERCENT};
 use crate::search::vector::hnsw::search::{SearchObserver, SearchSession};
@@ -336,4 +338,26 @@ pub(crate) async fn delete<D: Distance>(
     staging.delete(index, txn, node_id).await?;
     staging.flush(txn)?.enforce_limits(txn)?.admit();
     Ok(())
+}
+
+pub(crate) async fn test_inner_db(name: &str) -> Arc<slatedb::Db> {
+    let object_store = Arc::new(InMemory::new());
+    Arc::new(slatedb::Db::open(name, object_store).await.unwrap())
+}
+
+pub(crate) async fn create_test_vector_index(
+    db: &Arc<slatedb::Db>,
+    index_name: &str,
+) -> TestVectorIndex<Cosine> {
+    let index = searchable_index::<Cosine>(index_name, 2);
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    index
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
+            VectorIndexConfig::new(index_name, "embedding", 2),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    index
 }

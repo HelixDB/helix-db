@@ -92,3 +92,76 @@ pub(super) fn assert_recency_is_consistent<D: Distance>(cache: &MutationOpCache<
         .collect::<BTreeSet<_>>();
     assert_eq!(cache.dirty_neighbor_recency, dirty);
 }
+
+/// Builds canonical test cache state under the cache's configured layer limit.
+pub(super) fn cached_neighbor_set<D: Distance>(
+    cache: &MutationOpCache<D>,
+    layer: u16,
+    owner: NodeId,
+    nodes: Vec<NodeId>,
+) -> NeighborSet {
+    NeighborSet::try_from_canonical(owner, cache.degree_limit(layer), nodes).unwrap()
+}
+
+/// Builds a canonical standalone set for delta-planning unit tests.
+pub(super) fn canonical_neighbor_set(owner: NodeId, nodes: Vec<NodeId>) -> NeighborSet {
+    let degree_limit = NeighborDegreeLimit::try_new(nodes.len().max(1)).unwrap();
+    NeighborSet::try_from_canonical(owner, degree_limit, nodes).unwrap()
+}
+
+pub(super) fn cached_current_neighbors<D: Distance>(
+    cache: &MutationOpCache<D>,
+    layer: u16,
+    node_id: NodeId,
+) -> Option<&[NodeId]> {
+    cache
+        .neighbor(MutationOpCache::<D>::node_row_id(layer, node_id))
+        .map(|cached| match cached.current() {
+            NeighborRowValue::KnownAbsent => &[][..],
+            NeighborRowValue::Present(neighbors) => neighbors.as_slice(),
+        })
+}
+
+pub(super) fn cached_original_neighbors<D: Distance>(
+    cache: &MutationOpCache<D>,
+    layer: u16,
+    node_id: NodeId,
+) -> Option<&[NodeId]> {
+    cache
+        .neighbor(MutationOpCache::<D>::node_row_id(layer, node_id))
+        .and_then(|cached| cached.original())
+        .map(|original| match original {
+            NeighborRowValue::KnownAbsent => &[][..],
+            NeighborRowValue::Present(neighbors) => neighbors.as_slice(),
+        })
+}
+
+pub(super) fn install_clean_test_neighbors<D: Distance>(
+    cache: &mut MutationOpCache<D>,
+    layer: u16,
+    node_id: NodeId,
+    nodes: Vec<NodeId>,
+) {
+    let neighbors = cached_neighbor_set(cache, layer, node_id, nodes);
+    cache.install_loaded_neighbor(
+        MutationOpCache::<D>::node_row_id(layer, node_id),
+        NeighborRowValue::Present(neighbors),
+    );
+}
+
+pub(super) fn install_dirty_test_neighbors<D: Distance>(
+    cache: &mut MutationOpCache<D>,
+    layer: u16,
+    node_id: NodeId,
+    original: Vec<NodeId>,
+    current: Vec<NodeId>,
+) {
+    install_clean_test_neighbors(cache, layer, node_id, original);
+    let current = cached_neighbor_set(cache, layer, node_id, current);
+    cache
+        .stage_loaded_neighbor(
+            MutationOpCache::<D>::node_row_id(layer, node_id),
+            NeighborRowValue::Present(current),
+        )
+        .unwrap();
+}

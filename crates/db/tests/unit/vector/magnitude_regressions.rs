@@ -11,9 +11,8 @@ use slatedb::{Db, DbReadOps, IsolationLevel};
 
 use super::distance::{Cosine, Distance, Euclidean, Manhattan};
 use super::magnitude_oracle;
-use super::storage::{
-    LegacyVectorValidationMode, LegacyVectorValidationOutcome, VectorRowKeyspace, VectorRows,
-};
+use super::storage::migration::{LegacyVectorValidationMode, LegacyVectorValidationOutcome};
+use super::storage::{VectorRowKeyspace, VectorRows};
 use super::unaligned_vector::UnalignedVector;
 use super::*;
 use crate::config::VectorIndexDefinition;
