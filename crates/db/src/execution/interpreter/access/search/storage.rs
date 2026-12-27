@@ -1633,16 +1633,16 @@ mod tests {
         >(identity)
         .unwrap();
         let snapshot = writer.inner_db().snapshot().unwrap();
-        let store = Arc::new(crate::search::vector::VectorMemoryStore::new(
+        let mut store = crate::search::vector::VectorMemoryStoreBuilder::new(
             DataScope::LegacyUnscoped,
             generation.physical_index_id(),
             snapshot.seq(),
-        ));
+        );
         store.insert_upper_vector(7, Bytes::from_static(b"invalid cached vector row"));
         assert!(
             writer
                 .vector_cache_registry()
-                .publish_hydrated(&generation, store)
+                .publish_hydrated(&generation, store.build())
                 .await
         );
         drop(snapshot);

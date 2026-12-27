@@ -255,20 +255,13 @@ impl HydrationFixture {
         }
     }
 
-    fn store(&self) -> VectorMemoryStore {
-        VectorMemoryStore::new(self.scope, self.index_id, u64::MAX)
-    }
-
     async fn load(
         &self,
         budget: VectorMemoryAdmissionBudget,
     ) -> (VectorMemoryStore, VectorMemoryStoreLoadSummary) {
-        let store = self.store();
-        let summary = store
-            .load_descriptor_bound_with_budget(&self.db, budget, None)
+        VectorMemoryStore::load(&self.db, self.scope, self.index_id, u64::MAX, budget, None)
             .await
-            .expect("fixture hydration succeeds");
-        (store, summary)
+            .expect("fixture hydration succeeds")
     }
 
     /// Model containing exactly the first `admitted` rows in scan order.
@@ -393,15 +386,11 @@ async fn removal_after_hydration_matches_the_model() {
         estimated,
         "evicted rows stay charged until the store is replaced"
     );
-
-    store.clear();
-    assert_eq!(store.estimated_bytes(), 0);
-    Model::default().assert_matches(&store, 0..fixture.node_count);
 }
 
-/// Returned rows stay valid after removal, clear, and dropping the store.
+/// Returned rows stay valid after removal and dropping the store.
 #[tokio::test]
-async fn returned_rows_outlive_removal_clear_and_the_store() {
+async fn returned_rows_outlive_removal_and_the_store() {
     let fixture = HydrationFixture::build("store_oracle_lifetime", 256).await;
     let (store, _) = fixture.load(VectorMemoryAdmissionBudget::Unbounded).await;
     let model = fixture.prefix_model(fixture.rows.len());
@@ -411,14 +400,13 @@ async fn returned_rows_outlive_removal_clear_and_the_store() {
         .get_upper_neighbors_bytes(1, 64)
         .expect("neighbors cached");
     store.remove_node(8);
-    store.clear();
     drop(store);
 
     assert_eq!(Some(&vector), model.vectors.get(&8));
     assert_eq!(Some(&neighbors), model.neighbors.get(&(1, 64)));
 }
 
-/// Concurrent lookups during removal and clear only ever see the hydrated
+/// Concurrent lookups during removal only ever see the hydrated
 /// bytes or a miss, and a removed row never reappears.
 #[test]
 fn concurrent_lookups_during_removal_see_hydrated_bytes_or_miss() {
@@ -493,95 +481,108 @@ fn concurrent_lookups_during_removal_see_hydrated_bytes_or_miss() {
                 std::thread::yield_now();
             }
         }
-        store.clear();
         done.store(true, Ordering::Release);
     });
     Model::default().assert_matches(&store, 0..node_count);
 }
 
-/// One mutation applied to both the store and the model.
+/// One fixture row a builder inserts, applied to both the store and the model.
 #[derive(Debug, Clone)]
-enum Operation {
-    InsertVector(NodeId, Vec<u8>),
-    InsertNeighbors(u16, NodeId, Vec<u8>),
-    InsertSimHash(NodeId, u64),
-    RemoveVector(NodeId),
-    RemoveNeighbors(u16, NodeId),
-    RemoveNodeNeighbors(NodeId),
-    RemoveSimHash(NodeId),
-    RemoveNode(NodeId),
-    Clear,
+enum Insertion {
+    Vector(NodeId, Vec<u8>),
+    Neighbors(u16, NodeId, Vec<u8>),
+    SimHash(NodeId, u64),
 }
 
-fn operation() -> impl Strategy<Value = Operation> {
+/// One eviction applied to both the built store and the model.
+#[derive(Debug, Clone)]
+enum Removal {
+    Vector(NodeId),
+    Neighbors(u16, NodeId),
+    NodeNeighbors(NodeId),
+    SimHash(NodeId),
+    Node(NodeId),
+}
+
+fn insertion() -> impl Strategy<Value = Insertion> {
     let node = 0..6u64;
-    let layer = 0..=MAX_LAYER;
     let value = prop_oneof![
         8 => proptest::collection::vec(any::<u8>(), 0..48),
         1 => proptest::collection::vec(any::<u8>(), 4_000..9_000),
     ];
     prop_oneof![
-        4 => (node.clone(), value.clone()).prop_map(|(n, v)| Operation::InsertVector(n, v)),
-        4 => (layer.clone(), node.clone(), value).prop_map(|(l, n, v)| Operation::InsertNeighbors(l, n, v)),
-        2 => (node.clone(), any::<u64>()).prop_map(|(n, b)| Operation::InsertSimHash(n, b)),
-        1 => node.clone().prop_map(Operation::RemoveVector),
-        2 => (layer, node.clone()).prop_map(|(l, n)| Operation::RemoveNeighbors(l, n)),
-        1 => node.clone().prop_map(Operation::RemoveNodeNeighbors),
-        1 => node.clone().prop_map(Operation::RemoveSimHash),
-        1 => node.prop_map(Operation::RemoveNode),
-        1 => Just(Operation::Clear),
+        2 => (node.clone(), value.clone()).prop_map(|(n, v)| Insertion::Vector(n, v)),
+        2 => (0..=MAX_LAYER, node.clone(), value).prop_map(|(l, n, v)| Insertion::Neighbors(l, n, v)),
+        1 => (node, any::<u64>()).prop_map(|(n, b)| Insertion::SimHash(n, b)),
+    ]
+}
+
+fn removal() -> impl Strategy<Value = Removal> {
+    let node = 0..6u64;
+    prop_oneof![
+        1 => node.clone().prop_map(Removal::Vector),
+        2 => (0..=MAX_LAYER, node.clone()).prop_map(|(l, n)| Removal::Neighbors(l, n)),
+        1 => node.clone().prop_map(Removal::NodeNeighbors),
+        1 => node.clone().prop_map(Removal::SimHash),
+        1 => node.prop_map(Removal::Node),
     ]
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Every interleaving of upserts and removals matches a plain map model.
+    /// Any built set of upserts, then any sequence of removals, matches a
+    /// plain map model.
     #[test]
-    fn mutation_sequences_match_the_model(operations in proptest::collection::vec(operation(), 1..80)) {
-        let store = VectorMemoryStore::new(DataScope::LegacyUnscoped, 7, u64::MAX);
+    fn built_stores_and_removals_match_the_model(
+        insertions in proptest::collection::vec(insertion(), 0..60),
+        removals in proptest::collection::vec(removal(), 0..40),
+    ) {
+        let mut builder = VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, 7, u64::MAX);
         let mut model = Model::default();
-        for operation in operations {
-            match operation {
-                Operation::InsertVector(node_id, value) => {
+        for insertion in insertions {
+            match insertion {
+                Insertion::Vector(node_id, value) => {
                     let value = Bytes::from(value);
-                    store.insert_upper_vector(node_id, value.clone());
+                    builder.insert_upper_vector(node_id, value.clone());
                     model.vectors.insert(node_id, value);
                 }
-                Operation::InsertNeighbors(layer, node_id, value) => {
+                Insertion::Neighbors(layer, node_id, value) => {
                     let value = Bytes::from(value);
-                    store.insert_upper_neighbors_bytes(layer, node_id, value.clone());
+                    builder.insert_upper_neighbors_bytes(layer, node_id, value.clone());
                     model.neighbors.insert((layer, node_id), value);
                 }
-                Operation::InsertSimHash(node_id, bits) => {
-                    store.insert_simhash(node_id, SimHash::from_bits(bits));
+                Insertion::SimHash(node_id, bits) => {
+                    builder.insert_simhash(node_id, SimHash::from_bits(bits));
                     model.simhashes.insert(node_id, bits);
                 }
-                Operation::RemoveVector(node_id) => {
+            }
+        }
+        let store = builder.build();
+        model.assert_matches(&store, 0..7);
+        for removal in removals {
+            match removal {
+                Removal::Vector(node_id) => {
                     store.remove_upper_vector(node_id);
                     model.vectors.remove(&node_id);
                 }
-                Operation::RemoveNeighbors(layer, node_id) => {
+                Removal::Neighbors(layer, node_id) => {
                     store.remove_upper_neighbors(layer, node_id);
                     model.neighbors.remove(&(layer, node_id));
                 }
-                Operation::RemoveNodeNeighbors(node_id) => {
+                Removal::NodeNeighbors(node_id) => {
                     for layer in 0..=MAX_LAYER {
                         store.remove_upper_neighbors(layer, node_id);
                     }
                     model.neighbors.retain(|(_, node), _| *node != node_id);
                 }
-                Operation::RemoveSimHash(node_id) => {
+                Removal::SimHash(node_id) => {
                     store.remove_simhash(node_id);
                     model.simhashes.remove(&node_id);
                 }
-                Operation::RemoveNode(node_id) => {
+                Removal::Node(node_id) => {
                     store.remove_node(node_id);
                     model.remove_node(node_id);
-                }
-                Operation::Clear => {
-                    store.clear();
-                    model = Model::default();
                 }
             }
             model.assert_matches(&store, 0..7);

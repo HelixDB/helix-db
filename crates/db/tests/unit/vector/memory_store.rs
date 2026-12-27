@@ -49,7 +49,20 @@ fn put_row(
 /// Verifies every valid cache capability and dirty-row ownership transition.
 #[tokio::test]
 async fn capability_and_fence_contracts() {
-    let store = Arc::new(VectorMemoryStore::new(DataScope::LegacyUnscoped, 42, 10));
+    let mut builder = VectorMemoryStoreBuilder::new(DataScope::LegacyUnscoped, 42, 10);
+    builder.insert_simhash(7, SimHash::from_bits(7));
+    builder.insert_upper_vector(7, Bytes::from_static(b"vector"));
+    builder
+        .insert_upper_neighbors(2, 7, &[8, 9])
+        .expect("upper neighbors encode");
+    builder.insert_upper_neighbors_bytes(3, 7, Bytes::from_static(b"raw"));
+    builder.insert_upper_neighbors_bytes(4, 7, Bytes::from_static(b"raw-occupied"));
+    builder
+        .insert_upper_neighbors(5, 9, &[10])
+        .expect("upper-neighbor-only eviction row encodes");
+    builder.insert_simhash(8, SimHash::from_bits(8));
+    builder.insert_upper_vector(8, Bytes::from_static(b"other"));
+    let store = Arc::new(builder.build());
     assert_eq!(store.scope(), DataScope::LegacyUnscoped);
     assert_eq!(store.index_id(), 42);
     assert_eq!(store.visible_seq(), 10);
@@ -90,13 +103,6 @@ async fn capability_and_fence_contracts() {
     assert!(!pending.is_node_dirty(7));
     VectorMemoryPendingDirtyRows::decrement(&pending.dirty_nodes, 999);
 
-    store.insert_simhash(7, SimHash::from_bits(7));
-    store.insert_upper_vector(7, Bytes::from_static(b"vector"));
-    store
-        .insert_upper_neighbors(2, 7, &[8, 9])
-        .expect("upper neighbors encode");
-    store.insert_upper_neighbors_bytes(3, 7, Bytes::from_static(b"raw"));
-    store.insert_upper_neighbors_bytes(4, 7, Bytes::from_static(b"raw-occupied"));
     assert_eq!(store.get_simhash(7), Some(SimHash::from_bits(7)));
     assert_eq!(
         store.get_upper_vector(7).unwrap(),
@@ -108,14 +114,9 @@ async fn capability_and_fence_contracts() {
     assert!(store.get_upper_neighbors_bytes(2, 7).is_none());
     store.remove_upper_neighbors(3, 7);
     assert!(store.get_upper_neighbors_bytes(4, 7).is_some());
-
-    store
-        .insert_upper_neighbors(5, 9, &[10])
-        .expect("upper-neighbor-only eviction row encodes");
     assert!(store.get_upper_neighbors_bytes(5, 9).is_some());
+    assert_eq!(store.get_simhash(8), Some(SimHash::from_bits(8)));
 
-    store.insert_simhash(8, SimHash::from_bits(8));
-    store.insert_upper_vector(8, Bytes::from_static(b"other"));
     let first_all = pending.acquire_all();
     let second_all = pending.acquire_all();
     assert!(pending.is_all_dirty());
@@ -160,12 +161,14 @@ async fn managed_lookup_contracts() {
     );
     txn.commit().await.unwrap();
 
-    let store = Arc::new(VectorMemoryStore::new(
-        keyspace.scope(),
-        keyspace.index_id(),
-        1,
-    ));
-    store.insert_upper_vector(1, Bytes::from_static(b"stale"));
+    let mut builder = VectorMemoryStoreBuilder::new(keyspace.scope(), keyspace.index_id(), 1);
+    builder.insert_upper_vector(1, Bytes::from_static(b"stale"));
+    builder.insert_upper_vector(3, Bytes::from_static(b"resident-vector"));
+    builder.insert_upper_neighbors_bytes(4, 4, Bytes::from_static(b"corrupt-cache"));
+    builder
+        .insert_upper_neighbors(5, 5, &[6])
+        .expect("stale missing-neighbor row encodes");
+    let store = Arc::new(builder.build());
     let pending = Arc::new(VectorMemoryPendingDirtyRows::default());
     let dirty = VectorMemoryDirtyRows::default();
     dirty.mark_node_dirty(1);
@@ -187,7 +190,6 @@ async fn managed_lookup_contracts() {
         Arc::clone(&store),
         Arc::new(VectorMemoryPendingDirtyRows::default()),
     );
-    store.insert_upper_vector(3, Bytes::from_static(b"resident-vector"));
     assert_eq!(
         managed
             .read_upper_vector_rows(db.as_ref(), &keyspace, &[3])
@@ -246,14 +248,10 @@ async fn managed_lookup_contracts() {
             .unwrap(),
         Some(vec![2, 3])
     );
-    store.insert_upper_neighbors_bytes(4, 4, Bytes::from_static(b"corrupt-cache"));
     assert!(managed
         .read_upper_neighbors(db.as_ref(), &keyspace, 4, 4)
         .await
         .is_err());
-    store
-        .insert_upper_neighbors(5, 5, &[6])
-        .expect("stale missing-neighbor row encodes");
     assert_eq!(
         managed
             .read_upper_neighbors(db.as_ref(), &keyspace, 5, 5)
@@ -299,8 +297,16 @@ async fn managed_lookup_contracts() {
     assert_eq!(cached.reads, 0);
     assert_eq!(cached.multi_get_calls, 0);
 
-    store.insert_simhash(2, SimHash::from_bits(99));
-    let (ordered, ordered_stats) = managed
+    // A store that caches SimHash 2 serves it and falls back to storage once
+    // it is evicted.
+    let mut builder = VectorMemoryStoreBuilder::new(keyspace.scope(), keyspace.index_id(), 1);
+    builder.insert_simhash(2, SimHash::from_bits(99));
+    let simhash_store = Arc::new(builder.build());
+    let simhash_managed = VectorMemoryAccess::read_snapshot(
+        Arc::clone(&simhash_store),
+        Arc::new(VectorMemoryPendingDirtyRows::default()),
+    );
+    let (ordered, ordered_stats) = simhash_managed
         .read_simhash_rows_counted::<true, _>(
             db.as_ref(),
             &keyspace,
@@ -319,7 +325,7 @@ async fn managed_lookup_contracts() {
     assert_eq!(ordered_stats.reads, 1);
     assert_eq!(ordered_stats.multi_get_calls, 1);
     assert!(ordered_stats.fetch_ns > 0);
-    let resident_hit = managed
+    let resident_hit = simhash_managed
         .fill_simhash_cache::<true, _>(
             db.as_ref(),
             &keyspace,
@@ -330,8 +336,8 @@ async fn managed_lookup_contracts() {
         .await
         .unwrap();
     assert_eq!(resident_hit.reads, 0);
-    store.remove_simhash(2);
-    let storage_fallback = managed
+    simhash_store.remove_simhash(2);
+    let storage_fallback = simhash_managed
         .fill_simhash_cache::<true, _>(
             db.as_ref(),
             &keyspace,
@@ -342,7 +348,7 @@ async fn managed_lookup_contracts() {
         .await
         .unwrap();
     assert_eq!(storage_fallback.reads, 1);
-    assert!(store.get_simhash(2).is_none());
+    assert!(simhash_store.get_simhash(2).is_none());
 
     assert!(managed
         .fill_simhash_cache::<true, _>(
@@ -415,15 +421,16 @@ async fn hydration_contracts() {
     );
     txn.commit().await.unwrap();
 
-    let descriptor_bound = VectorMemoryStore::new(keyspace.scope(), keyspace.index_id(), 1);
-    let summary = descriptor_bound
-        .load_descriptor_bound_with_budget(
-            db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            None,
-        )
-        .await
-        .unwrap();
+    let (descriptor_bound, summary) = VectorMemoryStore::load(
+        db.as_ref(),
+        keyspace.scope(),
+        keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 3);
     assert_eq!(
         summary.completion,
@@ -448,15 +455,16 @@ async fn hydration_contracts() {
         Bytes::from_static(b"bad"),
     );
     txn.commit().await.unwrap();
-    let strict = VectorMemoryStore::new(keyspace.scope(), keyspace.index_id(), 1);
-    assert!(strict
-        .load_descriptor_bound_with_budget(
-            db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            None,
-        )
-        .await
-        .is_err());
+    assert!(VectorMemoryStore::load(
+        db.as_ref(),
+        keyspace.scope(),
+        keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None
+    )
+    .await
+    .is_err());
 
     let bounded_db = test_db("production_vector_memory_bounded").await;
     let bounded_keyspace = VectorRowKeyspace::new(
@@ -486,15 +494,16 @@ async fn hydration_contracts() {
     );
     txn.commit().await.unwrap();
     let first_row_bytes = isolated_upper_row_admission_bytes(b"first".len() as u64);
-    let bounded = VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1);
-    let summary = bounded
-        .load_descriptor_bound_with_budget(
-            bounded_db.as_ref(),
-            VectorMemoryAdmissionBudget::Bounded(first_row_bytes),
-            None,
-        )
-        .await
-        .unwrap();
+    let (_, summary) = VectorMemoryStore::load(
+        bounded_db.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Bounded(first_row_bytes),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 1);
     assert_eq!(
         summary.completion,
@@ -502,15 +511,16 @@ async fn hydration_contracts() {
     );
 
     let snapshot = bounded_db.snapshot().unwrap();
-    let snapshot_summary =
-        VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1)
-            .load_descriptor_bound_with_budget(
-                snapshot.as_ref(),
-                VectorMemoryAdmissionBudget::Unbounded,
-                None,
-            )
-            .await
-            .unwrap();
+    let (_, snapshot_summary) = VectorMemoryStore::load(
+        snapshot.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(snapshot_summary.loaded_entries, 2);
 
     // Reader-mode hydration is a distinct production monomorphization used by
@@ -542,39 +552,42 @@ async fn hydration_contracts() {
     )
     .await
     .unwrap();
-    let reader_summary =
-        VectorMemoryStore::new(reader_keyspace.scope(), reader_keyspace.index_id(), 1)
-            .load_descriptor_bound_with_budget(
-                &reader,
-                VectorMemoryAdmissionBudget::Unbounded,
-                None,
-            )
-            .await
-            .unwrap();
+    let (_, reader_summary) = VectorMemoryStore::load(
+        &reader,
+        reader_keyspace.scope(),
+        reader_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(reader_summary.loaded_entries, 1);
     let (_reader_shutdown_tx, mut reader_shutdown_rx) = watch::channel(false);
-    let reader_summary =
-        VectorMemoryStore::new(reader_keyspace.scope(), reader_keyspace.index_id(), 1)
-            .load_descriptor_bound_with_budget(
-                &reader,
-                VectorMemoryAdmissionBudget::Unbounded,
-                Some(&mut reader_shutdown_rx),
-            )
-            .await
-            .unwrap();
+    let (_, reader_summary) = VectorMemoryStore::load(
+        &reader,
+        reader_keyspace.scope(),
+        reader_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        Some(&mut reader_shutdown_rx),
+    )
+    .await
+    .unwrap();
     assert_eq!(reader_summary.loaded_entries, 1);
 
-    let shutdown = VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     shutdown_tx.send(true).unwrap();
-    let summary = shutdown
-        .load_descriptor_bound_with_budget(
-            bounded_db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            Some(&mut shutdown_rx),
-        )
-        .await
-        .unwrap();
+    let (_, summary) = VectorMemoryStore::load(
+        bounded_db.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        Some(&mut shutdown_rx),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 0);
     assert_eq!(
         summary.completion,
@@ -582,14 +595,16 @@ async fn hydration_contracts() {
     );
 
     let (_open_tx, mut open_rx) = watch::channel(false);
-    let summary = VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1)
-        .load_descriptor_bound_with_budget(
-            bounded_db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            Some(&mut open_rx),
-        )
-        .await
-        .unwrap();
+    let (_, summary) = VectorMemoryStore::load(
+        bounded_db.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        Some(&mut open_rx),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 2);
     assert_eq!(
         summary.completion,
@@ -598,14 +613,16 @@ async fn hydration_contracts() {
 
     let (unchanged_tx, mut unchanged_rx) = watch::channel(false);
     unchanged_tx.send(false).unwrap();
-    let summary = VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1)
-        .load_descriptor_bound_with_budget(
-            bounded_db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            Some(&mut unchanged_rx),
-        )
-        .await
-        .unwrap();
+    let (_, summary) = VectorMemoryStore::load(
+        bounded_db.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        Some(&mut unchanged_rx),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 2);
     assert_eq!(
         summary.completion,
@@ -614,30 +631,32 @@ async fn hydration_contracts() {
 
     let (closed_tx, mut closed_rx) = watch::channel(false);
     drop(closed_tx);
-    let summary = VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1)
-        .load_descriptor_bound_with_budget(
-            bounded_db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            Some(&mut closed_rx),
-        )
-        .await
-        .unwrap();
+    let (_, summary) = VectorMemoryStore::load(
+        bounded_db.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        Some(&mut closed_rx),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 0);
     assert_eq!(
         summary.completion,
         VectorMemoryStoreLoadCompletion::Shutdown
     );
 
-    let zero_budget =
-        VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1);
-    let summary = zero_budget
-        .load_descriptor_bound_with_budget(
-            bounded_db.as_ref(),
-            VectorMemoryAdmissionBudget::Bounded(0),
-            None,
-        )
-        .await
-        .unwrap();
+    let (_, summary) = VectorMemoryStore::load(
+        bounded_db.as_ref(),
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Bounded(0),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.loaded_entries, 0);
     assert_eq!(
         summary.completion,
@@ -645,12 +664,16 @@ async fn hydration_contracts() {
     );
 
     let scan = FaultingRead::new(bounded_db.as_ref(), ReadFault::Scan);
-    assert!(
-        VectorMemoryStore::new(bounded_keyspace.scope(), bounded_keyspace.index_id(), 1,)
-            .load_descriptor_bound_with_budget(&scan, VectorMemoryAdmissionBudget::Unbounded, None,)
-            .await
-            .is_err()
-    );
+    assert!(VectorMemoryStore::load(
+        &scan,
+        bounded_keyspace.scope(),
+        bounded_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None
+    )
+    .await
+    .is_err());
 
     let malformed_db = test_db("production_vector_memory_malformed_key").await;
     let malformed_keyspace = VectorRowKeyspace::new(
@@ -667,20 +690,20 @@ async fn hydration_contracts() {
     txn.put(malformed_key, Bytes::from_static(b"invalid-hot-row"))
         .unwrap();
     txn.commit().await.unwrap();
-    let descriptor_bound =
-        VectorMemoryStore::new(malformed_keyspace.scope(), malformed_keyspace.index_id(), 1);
-    assert!(descriptor_bound
-        .load_descriptor_bound_with_budget(
-            malformed_db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            None,
-        )
-        .await
-        .is_err());
+    assert!(VectorMemoryStore::load(
+        malformed_db.as_ref(),
+        malformed_keyspace.scope(),
+        malformed_keyspace.index_id(),
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None
+    )
+    .await
+    .is_err());
 }
 
-/// Verifies the slab layout: inline and spilled neighbor layers, open and
-/// sealed chunk reads, bounded chunk sizing, released ids, and exact charges.
+/// Verifies the slab layout: inline and spilled neighbor layers, sealed
+/// chunk reads, bounded chunk sizing, and exact charges.
 #[tokio::test]
 async fn slab_layout_contracts() {
     let row = |chunk| SlabRow {
@@ -722,13 +745,12 @@ async fn slab_layout_contracts() {
         2 * UPPER_LAYER_SLOT_BYTES
     );
 
-    let slab = VectorMemorySlab::default();
+    let mut slab = VectorMemorySlab::default();
     slab.seal();
     let empty = slab
         .append(&[], VectorMemoryAdmissionBudget::Bounded(0))
         .unwrap();
     assert_eq!(empty.charged, 0);
-    assert_eq!(slab.read(empty.row), Some(Bytes::new()));
     let handle = SLAB_CHUNK_HANDLE_BYTES;
     assert_eq!(
         slab.append(b"row", VectorMemoryAdmissionBudget::Bounded(handle + 2)),
@@ -746,7 +768,6 @@ async fn slab_layout_contracts() {
         .append(b"fits", VectorMemoryAdmissionBudget::Bounded(4))
         .unwrap();
     assert_eq!(fits.charged, 4);
-    assert_eq!(slab.read(fits.row), Some(Bytes::from_static(b"fits")));
     let fill = vec![5; VECTOR_MEMORY_SLAB_CHUNK_BYTES - 7];
     let filled = slab
         .append(&fill, VectorMemoryAdmissionBudget::Unbounded)
@@ -758,28 +779,23 @@ async fn slab_layout_contracts() {
         .unwrap();
     assert_eq!(open.charged, handle + 4);
     assert_eq!(open.row.chunk, first.row.chunk + 1);
-    assert_eq!(slab.read(first.row), Some(Bytes::from_static(b"row")));
-    assert_eq!(slab.read(filled.row), Some(Bytes::from(fill)));
-    assert_eq!(slab.read(open.row), Some(Bytes::from_static(b"open")));
     slab.seal();
-    assert_eq!(slab.read(open.row), Some(Bytes::from_static(b"open")));
-    let released = slab
-        .append(b"released", VectorMemoryAdmissionBudget::Unbounded)
+    let last = slab
+        .append(b"last", VectorMemoryAdmissionBudget::Unbounded)
         .unwrap();
-    let past_open = SlabRow {
-        chunk: released.row.chunk + 1,
-        ..released.row
+    assert_eq!(last.row.chunk, open.row.chunk + 1);
+    let chunks = slab.seal_all();
+    assert_eq!(chunks.read(empty.row), Some(Bytes::new()));
+    assert_eq!(chunks.read(first.row), Some(Bytes::from_static(b"row")));
+    assert_eq!(chunks.read(fits.row), Some(Bytes::from_static(b"fits")));
+    assert_eq!(chunks.read(filled.row), Some(Bytes::from(fill)));
+    assert_eq!(chunks.read(open.row), Some(Bytes::from_static(b"open")));
+    assert_eq!(chunks.read(last.row), Some(Bytes::from_static(b"last")));
+    let past_last = SlabRow {
+        chunk: last.row.chunk + 1,
+        ..last.row
     };
-    assert_eq!(slab.read(past_open), None);
-    slab.clear();
-    slab.clear();
-    assert_eq!(slab.read(released.row), None);
-    assert_eq!(slab.read(first.row), Some(Bytes::from_static(b"row")));
-    let after = slab
-        .append(b"after", VectorMemoryAdmissionBudget::Unbounded)
-        .unwrap();
-    assert!(after.row.chunk > released.row.chunk);
-    assert_eq!(slab.read(after.row), Some(Bytes::from_static(b"after")));
+    assert_eq!(chunks.read(past_last), None);
 
     // The index-entry charges are compile-time constants, so evaluate their
     // formula at run time too: a `(u8, ())` bucket and its control byte take
@@ -790,8 +806,8 @@ async fn slab_layout_contracts() {
         SIMHASH_INDEX_ENTRY_BYTES
     );
 
-    // Exact load charges, including rows that update fixture entries and
-    // budgets that refuse an index entry or a SimHash.
+    // Exact load charges, including budgets that refuse an index entry or a
+    // SimHash.
     let db = test_db("production_vector_memory_slab_charges").await;
     let keyspace = VectorRowKeyspace::new(
         "vector:memory:slab-charges".to_string(),
@@ -825,15 +841,16 @@ async fn slab_layout_contracts() {
     );
     txn.commit().await.unwrap();
 
-    let unbounded = VectorMemoryStore::new(keyspace.scope(), index_id, 1);
-    let summary = unbounded
-        .load_descriptor_bound_with_budget(
-            db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            None,
-        )
-        .await
-        .unwrap();
+    let (unbounded, summary) = VectorMemoryStore::load(
+        db.as_ref(),
+        keyspace.scope(),
+        index_id,
+        1,
+        VectorMemoryAdmissionBudget::Unbounded,
+        None,
+    )
+    .await
+    .unwrap();
     let full_charge = UPPER_NODE_INDEX_ENTRY_BYTES
         + 2 * UPPER_LAYER_SLOT_BYTES
         + SIMHASH_INDEX_ENTRY_BYTES
@@ -841,26 +858,10 @@ async fn slab_layout_contracts() {
         + 60;
     assert_eq!(summary.estimated_bytes, full_charge);
 
-    let refreshed = VectorMemoryStore::new(keyspace.scope(), index_id, 1);
-    refreshed.insert_upper_neighbors_bytes(1, 5, Bytes::from_static(b"stale-1"));
-    refreshed.insert_upper_neighbors_bytes(2, 5, Bytes::from_static(b"stale-2"));
-    refreshed.insert_simhash(5, SimHash::from_bits(0));
-    let summary = refreshed
-        .load_descriptor_bound_with_budget(
-            db.as_ref(),
-            VectorMemoryAdmissionBudget::Unbounded,
-            None,
-        )
-        .await
-        .unwrap();
+    assert_eq!(unbounded.estimated_bytes(), full_charge);
+    assert_eq!(unbounded.get_simhash(5), Some(SimHash::from_bits(5)));
     assert_eq!(
-        summary.estimated_bytes,
-        handle + 60,
-        "updated entries charge only their chunk"
-    );
-    assert_eq!(refreshed.get_simhash(5), Some(SimHash::from_bits(5)));
-    assert_eq!(
-        refreshed.get_upper_neighbors_bytes(2, 5),
+        unbounded.get_upper_neighbors_bytes(2, 5),
         Some(Bytes::from_static(&[2; 20]))
     );
 
@@ -879,15 +880,16 @@ async fn slab_layout_contracts() {
         (full_charge - 1, 3, third_row),
         (full_charge, 4, full_charge),
     ] {
-        let bounded = VectorMemoryStore::new(keyspace.scope(), index_id, 1);
-        let summary = bounded
-            .load_descriptor_bound_with_budget(
-                db.as_ref(),
-                VectorMemoryAdmissionBudget::Bounded(budget),
-                None,
-            )
-            .await
-            .unwrap();
+        let (_, summary) = VectorMemoryStore::load(
+            db.as_ref(),
+            keyspace.scope(),
+            index_id,
+            1,
+            VectorMemoryAdmissionBudget::Bounded(budget),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(summary.loaded_entries, loaded, "budget {budget}");
         assert_eq!(summary.estimated_bytes, charged, "budget {budget}");
     }

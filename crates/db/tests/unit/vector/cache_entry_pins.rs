@@ -13,10 +13,11 @@ use slatedb::Db;
 
 use crate::config::VectorIndexDefinition;
 use crate::encoding::v2::keys::indexes::vector::{
-    VectorKey, VectorMemoryPrefixKey, VectorUpperVectorKey,
+    VectorKey, VectorMemoryPrefixKey, VectorSimHashKey, VectorUpperVectorKey,
 };
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
+use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::error::Result;
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2, IndexRevision,
@@ -30,7 +31,6 @@ use crate::search::vector::cache::hydration::{
 };
 use crate::search::vector::cache::registry::{
     VectorCacheCommitOutcome, VectorCacheLifecycle, VectorCacheReadGuardError, VectorCacheRegistry,
-    VectorCacheRetirement,
 };
 use crate::search::vector::cache::store::VectorMemoryAdmissionBudget;
 use crate::search::vector::{ValidatedVectorGenerationHandle, VectorDistanceMetric};
@@ -250,13 +250,16 @@ async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
         "retirement still waits for the reserved refresh"
     );
     drop(refresh);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
     );
-    assert_eq!(store.estimated_bytes(), 0, "closing clears the store");
-    assert!(store.get_upper_vector(1).is_none());
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "closing releases the registry's store"
+    );
 
     hydrate(&db, &registry, vec![active.clone()]).await.unwrap();
     assert_eq!(
@@ -264,10 +267,7 @@ async fn retirement_drains_the_reservation_and_every_reader_then_tombstones() {
         Some(VectorCacheLifecycle::Closed),
         "the tombstone blocks hydration until it is forgotten"
     );
-    assert_eq!(
-        registry.retire(&handle).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&handle).await;
     assert!(registry.forget_validated_closed(&handle));
     assert_eq!(lifecycle(&registry, &handle), None);
     hydrate(&db, &registry, vec![active]).await.unwrap();
@@ -295,7 +295,7 @@ async fn retirement_waits_for_readers_after_the_reservation_drains() {
         "retirement still waits for the reader"
     );
     drop(reader);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -327,10 +327,7 @@ async fn a_cancelled_retirement_stays_retiring_and_a_retry_closes() {
     assert!(reader.store().get_upper_vector(1).is_some());
 
     drop(reader);
-    assert_eq!(
-        registry.retire(&handle).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&handle).await;
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -351,13 +348,7 @@ async fn concurrent_retirements_both_close_once_the_reader_drains() {
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut second).is_pending());
     drop(reader);
-    assert_eq!(
-        tokio::join!(first, second),
-        (
-            VectorCacheRetirement::ClosedResident,
-            VectorCacheRetirement::ClosedResident
-        )
-    );
+    tokio::join!(first, second);
     assert_eq!(
         lifecycle(&registry, &handle),
         Some(VectorCacheLifecycle::Closed)
@@ -388,8 +379,8 @@ async fn a_retiring_store_still_evicts_resolved_commits() {
     assert!(reader.store().get_upper_vector(8).is_some());
     let store = Arc::clone(reader.store());
     drop(reader);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
-    assert!(store.get_upper_vector(8).is_none());
+    retirement.await;
+    assert_eq!(Arc::strong_count(&store), 1);
 }
 
 #[tokio::test]
@@ -405,7 +396,7 @@ async fn vacant_hydrating_and_unseen_identities_retire() {
         Some(VectorCacheLifecycle::Retiring)
     );
     drop(initial);
-    assert_eq!(retirement.await, VectorCacheRetirement::ClosedResident);
+    retirement.await;
     assert_eq!(
         lifecycle(&registry, &hydrating),
         Some(VectorCacheLifecycle::Closed)
@@ -417,24 +408,99 @@ async fn vacant_hydrating_and_unseen_identities_retire() {
         lifecycle(&registry, &vacant),
         Some(VectorCacheLifecycle::Vacant)
     );
-    assert_eq!(
-        registry.retire(&vacant).await,
-        VectorCacheRetirement::ClosedResident
-    );
+    registry.retire(&vacant).await;
     assert_eq!(
         lifecycle(&registry, &vacant),
         Some(VectorCacheLifecycle::Closed)
     );
 
     let (_, unseen) = active_vector(9, 91);
-    assert_eq!(
-        registry.retire(&unseen).await,
-        VectorCacheRetirement::ClosedEmpty
-    );
+    registry.retire(&unseen).await;
     assert_eq!(
         lifecycle(&registry, &unseen),
         Some(VectorCacheLifecycle::Closed)
     );
+}
+
+/// A load charges each row's bytes, an index entry per node and SimHash, and a
+/// handle per slab chunk it opens: rows sharing a chunk, a row longer than a
+/// chunk, an empty row that occupies none, and a row after a full chunk. A
+/// bounded pass admits the longest scan prefix (SimHashes first) that fits.
+#[tokio::test]
+async fn a_load_charges_rows_index_entries_and_opened_chunks() {
+    let db = raw_db("cache-entry-pins-charges").await;
+    let (active, handle) = active_vector(12, 121);
+    let simhash = DataKey::Data {
+        scope: SCOPE,
+        kind: DataKeyKind::Vector(VectorKey::SimHash(VectorSimHashKey::new(121, 1))),
+    }
+    .to_bytes();
+    db.put(simhash, Bytes::copy_from_slice(&encode_simhash(0x5EED)))
+        .await
+        .unwrap();
+    put_upper_vector(&db, 121, 1, &[1; 10]).await;
+    put_upper_vector(&db, 121, 2, &[2; 20_000]).await;
+    put_upper_vector(&db, 121, 3, b"").await;
+    put_upper_vector(&db, 121, 4, &[4; 5]).await;
+
+    let registry = VectorCacheRegistry::default();
+    hydrate(&db, &registry, vec![active.clone()]).await.unwrap();
+    assert_eq!(registry.estimated_bytes(), 20_838);
+    let guard = registry.resident_guard_for(&handle).unwrap();
+    let store = guard.store();
+    assert_eq!(store.estimated_bytes(), 20_838);
+    assert_eq!(store.get_simhash(1).map(|hash| hash.bits()), Some(0x5EED));
+    assert_eq!(store.get_upper_vector(1).as_deref(), Some(&[1; 10][..]));
+    assert_eq!(store.get_upper_vector(2).as_deref(), Some(&[2; 20_000][..]));
+    assert_eq!(store.get_upper_vector(3).as_deref(), Some(&[][..]));
+    assert_eq!(store.get_upper_vector(4).as_deref(), Some(&[4; 5][..]));
+    assert_eq!(store.get_upper_vector(5), None);
+
+    let bounded = VectorCacheRegistry::default();
+    hydrate_active_generations(
+        VectorCacheSnapshotSource::Writer(&db),
+        SCOPE,
+        vec![active],
+        &bounded,
+        VectorCacheHydrationBudget::Bounded(20_608),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bounded.estimated_bytes(), 20_497);
+    let guard = bounded.resident_guard_for(&handle).unwrap();
+    assert!(guard.store().get_upper_vector(2).is_some());
+    assert_eq!(
+        guard.store().get_upper_vector(3),
+        None,
+        "the next row's index entry no longer fits"
+    );
+    assert_eq!(guard.store().get_upper_vector(4), None);
+}
+
+/// The registry keeps no reference to a store it replaced or retired, so the
+/// last outside holder frees it.
+#[tokio::test]
+async fn replaced_and_retired_stores_are_released_by_the_registry() {
+    let db = raw_db("cache-entry-pins-release").await;
+    let registry = VectorCacheRegistry::default();
+    let (active, handle) = active_vector(13, 131);
+    put_upper_vector(&db, 131, 1, b"first").await;
+    hydrate(&db, &registry, vec![active.clone()]).await.unwrap();
+    let replaced = Arc::clone(registry.resident_guard_for(&handle).unwrap().store());
+
+    put_upper_vector(&db, 131, 2, b"second").await;
+    hydrate(&db, &registry, vec![active]).await.unwrap();
+    let current = Arc::clone(registry.resident_guard_for(&handle).unwrap().store());
+    assert!(!Arc::ptr_eq(&replaced, &current));
+    assert_eq!(Arc::strong_count(&replaced), 1);
+    assert!(
+        replaced.get_upper_vector(1).is_some(),
+        "a replaced store is never emptied in place"
+    );
+
+    registry.retire(&handle).await;
+    assert_eq!(Arc::strong_count(&current), 1);
 }
 
 /// Kept as found: one target's load error ends the whole pass, so targets

@@ -216,13 +216,11 @@ pub(crate) async fn hydrate_active_generations(
             match reservation.retain_if_current(snapshot.seq()).await {
                 Ok(retained_bytes) => (retained_bytes, None),
                 Err(reservation) => {
-                    let store = Arc::new(VectorMemoryStore::new(
+                    let load = VectorMemoryStore::load(
+                        snapshot.as_ref(),
                         handle.scope(),
                         handle.physical_index_id(),
                         snapshot.seq(),
-                    ));
-                    let load = store.load_descriptor_bound_with_budget(
-                        snapshot.as_ref(),
                         admission,
                         shutdown.as_deref_mut(),
                     );
@@ -250,8 +248,8 @@ pub(crate) async fn hydrate_active_generations(
                         outcome = VectorCacheHydrationOutcome::Outrun;
                         continue;
                     };
-                    let summary = match loaded {
-                        Ok(summary) => summary,
+                    let (store, summary) = match loaded {
+                        Ok(loaded) => loaded,
                         // Dropping the reservation returns an initial entry to
                         // `Vacant` or keeps a refreshed entry's published store.
                         Err(error) => return Err(error),

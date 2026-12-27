@@ -899,10 +899,10 @@ async fn publication_that_reclaims_a_partition_retires_its_cache_store() {
         .vector_cache_registry()
         .resident_guard_for(&source)
         .is_err());
-    assert_eq!(store.estimated_bytes(), 0, "retirement clears the store");
-    assert!(
-        store.get_simhash(id).is_none(),
-        "retirement drops the doc's row"
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "retirement releases the registry's store"
     );
     let (destination, _, _) = only_partition(&writer).await;
     assert_ne!(
