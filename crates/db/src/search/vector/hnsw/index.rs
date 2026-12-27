@@ -55,7 +55,7 @@ use super::mutation::MutationScratch;
 use super::mutation::{ItemBatch, MutationOpCache};
 #[cfg(test)]
 use super::randomness::ScriptedLayerSelectorError;
-use super::search::{SearchObserver, SearchSession};
+use super::search::SearchSession;
 #[cfg(test)]
 use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::search::vector::cache::store::{
@@ -243,6 +243,18 @@ impl<D: Distance> VectorIndex<D> {
         self.seam = self.seam.arm();
         self.seam.seed_searches(seed);
         self
+    }
+
+    /// Arms this handle's seam, so a test can observe its searches.
+    #[cfg(test)]
+    pub(crate) fn with_armed_seam(mut self) -> Self {
+        self.seam = self.seam.arm();
+        self
+    }
+
+    /// Where a test scripts and observes this handle's inserts and searches.
+    pub(in crate::search::vector) const fn seam(&self) -> &crate::search::vector::seam::VectorSeam {
+        &self.seam
     }
 
     /// Returns the stable ID bound to every persisted row for this handle.
@@ -552,7 +564,7 @@ impl<D: Distance> VectorIndex<D> {
         query: &[f32],
         params: &SearchParams,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
-        SearchSession::new(self, read, SearchObserver::disabled())
+        SearchSession::new(self, read)
             .run_proven(metadata, query, params)
             .await
     }

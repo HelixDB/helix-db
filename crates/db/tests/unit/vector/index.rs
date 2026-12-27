@@ -2026,7 +2026,7 @@ async fn test_phase0_public_result_and_io_baseline() {
 }
 
 #[tokio::test]
-async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass() {
+async fn test_layer0_search_modes_cover_sampling_and_filtering() {
     let db = test_inner_db("layer0_search_modes").await;
     let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
         test_support::handle::<Cosine>(
@@ -2101,8 +2101,6 @@ async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass()
                 .unwrap()
                 .with_simhash_mode(SimHashMode::Always)
                 .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap()
-                .with_simhash_sampling_ratio(0.0)
                 .unwrap(),
         )
         .await
@@ -2111,33 +2109,6 @@ async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass()
     assert!(always_stats.simhash_examined > 0);
     assert!(always_stats.simhash_passed_before_sampling > 0);
     assert_eq!(always_stats.avg_active_simhash_threshold, 0.0);
-
-    let (fixed_exhaustive_results, fixed_exhaustive_stats) = index
-        .search_with_stats(
-            &txn,
-            &[1.0, 0.0],
-            &SearchParams::new(5)
-                .unwrap()
-                .with_ef(16)
-                .unwrap()
-                .with_simhash_mode(SimHashMode::Always)
-                .with_pre_simhash_sampling_ratio(1.0)
-                .unwrap()
-                .with_simhash_sampling_ratio(1.0)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        fixed_exhaustive_results
-            .iter()
-            .map(|result| result.entity_id())
-            .collect::<Vec<_>>(),
-        off_results
-            .iter()
-            .map(|result| result.entity_id())
-            .collect::<Vec<_>>()
-    );
 
     let (adaptive_results, adaptive_stats) = index
         .search_with_stats(
@@ -2149,12 +2120,6 @@ async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass()
                 .unwrap()
                 .with_simhash_mode(SimHashMode::Adaptive)
                 .with_pre_simhash_sampling_ratio(0.25)
-                .unwrap()
-                .with_simhash_sampling_ratio(0.5)
-                .unwrap()
-                .with_simhash_failure_prob(0.5)
-                .unwrap()
-                .with_simhash_bypass_tuning(1, 1, 1.0, 1)
                 .unwrap(),
         )
         .await
@@ -2163,14 +2128,8 @@ async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass()
     assert!(adaptive_stats.expansion_steps > 0);
     assert!(adaptive_stats.txn_get_total > 0);
     assert!(adaptive_stats.avg_effective_beam_len >= 1.0);
-    assert!(adaptive_stats.simhash_bypass_expansions > 0);
 
-    for stats in [
-        &off_stats,
-        &always_stats,
-        &fixed_exhaustive_stats,
-        &adaptive_stats,
-    ] {
+    for stats in [&off_stats, &always_stats, &adaptive_stats] {
         assert_eq!(
             stats.txn_get_simhash,
             stats
@@ -2190,6 +2149,84 @@ async fn test_layer0_search_modes_cover_sampling_filtering_and_adaptive_bypass()
                 .saturating_add(stats.simhash_fetch_ns_key_derivation)
         );
     }
+}
+
+/// An index that stores full sampling and a zero threshold makes `Always`
+/// filter nothing and sample everything, so it finds what the exact search
+/// finds.
+#[tokio::test]
+async fn always_mode_at_full_sampling_and_zero_threshold_matches_the_exact_search() {
+    let db = test_inner_db("layer0_full_sampling").await;
+    let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
+        test_support::handle::<Cosine>(
+            "layer0_full_sampling_idx",
+            crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+            2,
+        ),
+        |definition| {
+            definition
+                .with_m(8)?
+                .with_m0(16)?
+                .with_ef_construction(32)?
+                .with_simhash_threshold(0)?
+                .with_sampling_ratio(1.0)
+        },
+    ));
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    index
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
+            VectorIndexConfig::new(index.name(), "embedding", 2)
+                .with_m(8)
+                .with_m0(16)
+                .with_ef_construction(32)
+                .with_simhash_threshold(0)
+                .with_sampling_ratio(1.0),
+        )
+        .await
+        .unwrap();
+    for offset in 0..32u64 {
+        let angle = (offset as f32) * std::f32::consts::TAU / 32.0;
+        test_support::insert_fresh(
+            &index,
+            &MeasuredVectorTransaction::new(&txn),
+            offset + 1,
+            &[angle.cos(), angle.sin()],
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let search = |mode| {
+        SearchParams::new(5)
+            .unwrap()
+            .with_ef(16)
+            .unwrap()
+            .with_simhash_mode(mode)
+            .with_pre_simhash_sampling_ratio(1.0)
+            .unwrap()
+    };
+    let ids = |results: Vec<SearchResult>| {
+        results
+            .into_iter()
+            .map(|result| result.entity_id())
+            .collect::<Vec<_>>()
+    };
+    let exact = index
+        .search(&txn, &[1.0, 0.0], &search(SimHashMode::Off))
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), 5);
+    assert_eq!(
+        ids(index
+            .search(&txn, &[1.0, 0.0], &search(SimHashMode::Always))
+            .await
+            .unwrap()),
+        ids(exact)
+    );
 }
 
 #[tokio::test]

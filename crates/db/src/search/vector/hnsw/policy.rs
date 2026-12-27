@@ -236,47 +236,52 @@ impl PrunedLayer0Query {
     }
 }
 
+/// Smallest candidate frontier on which an adaptive bypass window starts.
+const BYPASS_MIN_FRONTIER: usize = 24;
+
+/// Expansion epochs a bypass window and its cooldown each last, and the
+/// length of the rolling window whose filter yield can start a bypass.
+pub(crate) const BYPASS_WINDOW_EXPANSIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
+/// Bypassing epochs left once a window starts: the starting epoch is one.
+const BYPASS_REMAINING_AFTER_START: NonZeroUsize =
+    NonZeroUsize::new(BYPASS_WINDOW_EXPANSIONS.get() - 1).unwrap();
+
+/// Filter yield below which a full rolling window starts a bypass.
+const BYPASS_MIN_FILTER_RATE: f32 = 0.12;
+
+/// SimHash filter reads a query may spend per beam slot before a bypass.
+const BYPASS_READS_PER_BEAM_SLOT: usize = 3;
+
 /// Closed query policy for adaptive SimHash bypass windows.
 ///
-/// Search supplies validated tuning and storage-free observations. This ADT
-/// owns the budget/quality trigger calculation and every window transition, so
-/// the traversal loop cannot manufacture a bypass boolean independently.
+/// Search supplies the beam and storage-free observations. This ADT owns the
+/// budget/quality trigger calculation and every window transition, so the
+/// traversal loop cannot manufacture a bypass boolean independently.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum AdaptiveBypassPolicy {
     /// Fixed/off query modes never bypass filtering adaptively.
     Disabled,
     /// Adaptive mode uses bounded bypass and cooldown windows.
     Windowed {
-        min_frontier: NonZeroUsize,
-        window_expansions: NonZeroUsize,
-        min_filter_rate: UnitInterval,
+        /// SimHash filter reads after which a bypass window starts.
         read_budget: NonZeroUsize,
     },
 }
 
 impl AdaptiveBypassPolicy {
-    /// Projects validated query settings into the complete bypass policy.
-    pub(crate) fn from_deployed(
-        mode: SimHashMode,
-        ef: SearchBeamWidth,
-        min_frontier: NonZeroUsize,
-        window_expansions: NonZeroUsize,
-        min_filter_rate: UnitInterval,
-        read_budget_multiplier: NonZeroUsize,
-    ) -> Self {
+    /// Projects the query's mode and beam into the complete bypass policy.
+    pub(crate) fn from_deployed(mode: SimHashMode, ef: SearchBeamWidth) -> Self {
         let SimHashMode::Adaptive = mode else {
             return Self::Disabled;
         };
         let read_budget = ef
             .get()
-            .saturating_mul(read_budget_multiplier.get())
-            .max(min_frontier.get());
+            .saturating_mul(BYPASS_READS_PER_BEAM_SLOT)
+            .max(BYPASS_MIN_FRONTIER);
         Self::Windowed {
-            min_frontier,
-            window_expansions,
-            min_filter_rate,
             read_budget: NonZeroUsize::new(read_budget)
-                .expect("validated search beam and multiplier produce a non-zero budget"),
+                .expect("the read budget is at least the non-zero minimum frontier"),
         }
     }
 
@@ -285,13 +290,7 @@ impl AdaptiveBypassPolicy {
         candidate_frontier_len: usize,
         observation: AdaptiveBypassObservation,
     ) -> AdaptiveBypassDecision {
-        let Self::Windowed {
-            min_frontier,
-            window_expansions,
-            min_filter_rate,
-            read_budget,
-        } = self
-        else {
+        let Self::Windowed { read_budget } = self else {
             return AdaptiveBypassDecision::inactive();
         };
 
@@ -300,7 +299,7 @@ impl AdaptiveBypassPolicy {
                 let next_state = match NonZeroUsize::new(remaining.get() - 1) {
                     Some(remaining) => AdaptiveBypassState::Bypassing { remaining },
                     None => AdaptiveBypassState::CoolingDown {
-                        remaining: window_expansions,
+                        remaining: BYPASS_WINDOW_EXPANSIONS,
                     },
                 };
                 return AdaptiveBypassDecision {
@@ -328,24 +327,20 @@ impl AdaptiveBypassPolicy {
         } else {
             observation.window_filtered as f32 / observation.window_examined as f32
         };
-        let low_yield = observation.window_expansions >= window_expansions.get()
-            && filter_rate < min_filter_rate.get();
+        let low_yield = observation.window_expansions >= BYPASS_WINDOW_EXPANSIONS.get()
+            && filter_rate < BYPASS_MIN_FILTER_RATE;
         let trigger = AdaptiveBypassTrigger::from_causes(budget_exhausted, low_yield);
-        if candidate_frontier_len < min_frontier.get()
+        if candidate_frontier_len < BYPASS_MIN_FRONTIER
             || matches!(trigger, AdaptiveBypassTrigger::None)
         {
             return AdaptiveBypassDecision::inactive();
         }
 
-        let next_state = match NonZeroUsize::new(window_expansions.get() - 1) {
-            Some(remaining) => AdaptiveBypassState::Bypassing { remaining },
-            None => AdaptiveBypassState::CoolingDown {
-                remaining: window_expansions,
-            },
-        };
         AdaptiveBypassDecision {
             bypassed: true,
-            next_state,
+            next_state: AdaptiveBypassState::Bypassing {
+                remaining: BYPASS_REMAINING_AFTER_START,
+            },
             trigger,
         }
     }

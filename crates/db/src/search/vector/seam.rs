@@ -15,15 +15,19 @@
 //! gives every shipped answer, and it records nothing that grows unless a
 //! test asks for it.
 //!
-//! Hooks sit at entity, step and storage-call boundaries. None runs per
-//! scored candidate: a distance memo counts its own lookups and hands the
-//! totals over once per entity ([`VectorSeam::replayed`]).
+//! Hooks sit at entity, step, search and storage-call boundaries. None runs
+//! per scored candidate: a distance memo counts its own lookups and hands the
+//! totals over once per entity ([`VectorSeam::replayed`]), and a search asks
+//! once whether its counters are wanted ([`VectorSeam::observes_searches`]),
+//! keeping none in the traversal it runs when they are not.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
 
 use parking_lot::Mutex;
+
+use crate::search::vector::hnsw::search::SearchStats;
 
 /// Storage calls a fault position leaves alone: no fault is set.
 const NO_FAULT: usize = usize::MAX;
@@ -69,6 +73,9 @@ struct Hooks {
     /// The seed every search of the index handle starts from instead of its
     /// query-derived one.
     search_seed: OnceLock<u64>,
+    /// The counters of the index handle's last search, once a test asks for
+    /// them; until then searches keep none.
+    search_stats: Mutex<Option<SearchStats>>,
 }
 
 impl Default for Hooks {
@@ -84,6 +91,7 @@ impl Default for Hooks {
             reads: AtomicU64::new(0),
             layers: OnceLock::new(),
             search_seed: OnceLock::new(),
+            search_stats: Mutex::new(None),
         }
     }
 }
@@ -184,6 +192,26 @@ impl VectorSeam {
     #[inline]
     pub(crate) fn search_seed(&self) -> Option<u64> {
         self.live()?.search_seed.get().copied()
+    }
+
+    /// Whether a test asked for the counters of the index handle's searches.
+    #[inline]
+    pub(crate) fn observes_searches(&self) -> bool {
+        self.live()
+            .is_some_and(|hooks| hooks.search_stats.lock().is_some())
+    }
+
+    /// Keeps the counters of one completed search, if a test asked for them.
+    #[inline]
+    pub(crate) fn searched(&self, stats: SearchStats) {
+        let Some(hooks) = self.live() else {
+            return;
+        };
+        let mut observed = hooks.search_stats.lock();
+        let Some(last) = observed.as_mut() else {
+            return;
+        };
+        *last = stats;
     }
 }
 
@@ -319,6 +347,21 @@ impl VectorSeam {
             .layers
             .set((layers, AtomicUsize::new(0)))
             .expect("layers are scripted once");
+    }
+
+    /// Starts keeping the counters of later searches, from an empty
+    /// snapshot that a search with no layer-0 pass leaves as it is.
+    pub(crate) fn observe_searches(&self) {
+        *self.hooks().search_stats.lock() = Some(SearchStats::default());
+    }
+
+    /// The counters of the last search since observing started, which stops.
+    pub(crate) fn take_search_stats(&self) -> SearchStats {
+        self.armed_hooks()
+            .search_stats
+            .lock()
+            .take()
+            .expect("searches are observed")
     }
 
     /// Makes every search start from `seed` instead of its query.
