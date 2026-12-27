@@ -411,15 +411,21 @@ async fn run_neighbor_write_contracts(db: &Db) {
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
         test_support::upsert(&index, &measured, 90, &[1.0, 0.0], Some(0)).await,
-        Err(HelixDbError::InvalidDimension { .. })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(_)
+        ))
     ));
     assert!(matches!(
         test_support::upsert(&index, &measured, 91, &[1.0, f32::NAN, 0.0], Some(0)).await,
-        Err(HelixDbError::InvalidVectorComponent { index: 1 })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::NonFiniteComponent { index: 1 }
+        ))
     ));
     assert!(matches!(
         test_support::upsert(&index, &measured, 92, &[0.0, 0.0, 0.0], Some(0)).await,
-        Err(HelixDbError::ZeroNormCosineVector)
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::ZeroNormCosineVector
+        ))
     ));
     txn.rollback();
 

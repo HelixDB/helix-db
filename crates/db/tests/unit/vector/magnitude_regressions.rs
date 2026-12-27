@@ -117,13 +117,13 @@ fn record_rejection(
     let inclusive_maximum =
         magnitude_oracle::inclusive_limit(metric, DIMENSION).expect("bounded metric has a limit");
     match result {
-        Err(HelixDbError::VectorComponentMagnitudeExceeded {
+        Err(HelixDbError::InvalidVector(VectorValidationError::ComponentMagnitudeExceeded {
             metric: actual_metric,
             dimension,
             component_index,
             observed_magnitude: actual_magnitude,
             inclusive_maximum: actual_maximum,
-        }) if actual_metric == metric
+        })) if actual_metric == metric
             && dimension == DIMENSION
             && component_index == 0
             && actual_magnitude == observed_magnitude
@@ -384,13 +384,13 @@ fn current_rows_fail_closed() {
     assert!(decode_item_borrowed::<Euclidean>(&exact, dimension).is_ok());
     assert_eq!(
         decode_item_borrowed::<Euclidean>(&outside, dimension).unwrap_err(),
-        VectorItemDecodeError::ComponentMagnitudeExceeded {
+        VectorItemDecodeError::InvalidVector(VectorValidationError::ComponentMagnitudeExceeded {
             metric: VectorDistanceMetric::Euclidean,
             dimension: DIMENSION,
             component_index: 0,
             observed_magnitude: euclidean_next,
             inclusive_maximum: euclidean_limit,
-        }
+        })
     );
 
     let manhattan_limit =
@@ -407,13 +407,13 @@ fn current_rows_fail_closed() {
     assert!(decode_item_borrowed::<Manhattan>(&exact, dimension).is_ok());
     assert_eq!(
         decode_item_borrowed::<Manhattan>(&outside, dimension).unwrap_err(),
-        VectorItemDecodeError::ComponentMagnitudeExceeded {
+        VectorItemDecodeError::InvalidVector(VectorValidationError::ComponentMagnitudeExceeded {
             metric: VectorDistanceMetric::Manhattan,
             dimension: DIMENSION,
             component_index: 0,
             observed_magnitude: manhattan_next,
             inclusive_maximum: manhattan_limit,
-        }
+        })
     );
 }
 

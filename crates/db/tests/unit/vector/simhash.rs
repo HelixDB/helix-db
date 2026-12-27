@@ -14,7 +14,7 @@ use slatedb::{Db, IsolationLevel};
 
 use super::*;
 use crate::encoding::keys::scope::{DataScope, TenantId};
-use crate::search::vector::{SimHasherRegistryLimits, VectorDimension, VectorDistanceMetric};
+use crate::search::vector::{self, SimHasherRegistryLimits, VectorDimension, VectorDistanceMetric};
 
 /// Verifies every fallible cache-construction and descriptor-identity boundary.
 #[test]
@@ -101,11 +101,19 @@ async fn transaction_contracts() {
     assert_eq!(cache.get(&txn, 2).await.unwrap(), Some(computed));
     assert!(matches!(
         cache.compute_and_cache(&txn, 3, &[1.0, 2.0]),
-        Err(HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                expected: 3,
+                actual: 2,
+            })
+        ))
     ));
+    let short = cache.compute_and_cache(&txn, 3, &[1.0, 2.0]).unwrap_err();
+    assert_eq!(
+        short.to_string(),
+        "Invalid vector dimension: expected 3, got 2"
+    );
+    assert_eq!(short.error_code().as_str(), "invalid_vector_dimension");
     cache.delete(&txn, 1).unwrap();
     assert_eq!(cache.get(&txn, 1).await.unwrap(), None);
     txn.commit().await.unwrap();
@@ -136,11 +144,21 @@ async fn transaction_contracts() {
     .unwrap();
     assert!(matches!(
         cache.compute_and_cache_measured(&measured, 5, &validated_short),
-        Err(HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                expected: 3,
+                actual: 2,
+            })
+        ))
     ));
+    let short = cache
+        .compute_and_cache_measured(&measured, 5, &validated_short)
+        .unwrap_err();
+    assert_eq!(
+        short.to_string(),
+        "Invalid vector dimension: expected 3, got 2"
+    );
+    assert_eq!(short.error_code().as_str(), "invalid_vector_dimension");
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();

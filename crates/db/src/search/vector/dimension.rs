@@ -74,9 +74,9 @@ impl<'a> VectorRef<'a> {
     pub fn try_new(
         values: &'a UnalignedVector,
         expected: VectorDimension,
-    ) -> Result<Self, VectorDimensionError> {
+    ) -> Result<Self, VectorDimensionMismatch> {
         if values.len() != expected.get() {
-            return Err(VectorDimensionError::DimensionMismatch {
+            return Err(VectorDimensionMismatch {
                 expected: expected.get(),
                 actual: values.len(),
             });
@@ -159,13 +159,41 @@ pub enum VectorDimensionError {
         actual: usize,
     },
     /// A vector did not match the authoritative dimension.
-    #[error("vector dimension mismatch: expected {expected}, got {actual}")]
-    DimensionMismatch {
-        /// Authoritative element count.
-        expected: usize,
-        /// Observed element count.
-        actual: usize,
-    },
+    #[error(transparent)]
+    DimensionMismatch(#[from] VectorDimensionMismatch),
+}
+
+/// A vector whose length is not the dimension it was checked against.
+///
+/// Every vector length check reports this one type, and the errors that can
+/// carry a length failure hold it.
+///
+/// ```
+/// use db::search::vector::unaligned_vector::UnalignedVector;
+/// use db::search::vector::{VectorDimension, VectorDimensionMismatch, VectorRef};
+///
+/// let values = UnalignedVector::from_slice(&[1.0_f32, 2.0]);
+/// let mismatch = VectorRef::try_new(&values, VectorDimension::try_new(3)?).unwrap_err();
+/// assert_eq!(
+///     mismatch,
+///     VectorDimensionMismatch {
+///         expected: 3,
+///         actual: 2,
+///     }
+/// );
+/// assert_eq!(
+///     mismatch.to_string(),
+///     "vector dimension mismatch: expected 3, got 2"
+/// );
+/// # Ok::<(), db::search::vector::VectorDimensionError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("vector dimension mismatch: expected {expected}, got {actual}")]
+pub struct VectorDimensionMismatch {
+    /// Authoritative element count.
+    pub expected: usize,
+    /// Observed element count.
+    pub actual: usize,
 }
 
 #[cfg(test)]
@@ -182,7 +210,7 @@ mod tests {
 
         assert_eq!(
             VectorRef::try_new(&values, VectorDimension::try_new(2).unwrap()).unwrap_err(),
-            VectorDimensionError::DimensionMismatch {
+            VectorDimensionMismatch {
                 expected: 2,
                 actual: 3,
             }
@@ -217,10 +245,10 @@ mod tests {
         let right = UnalignedVector::from_slice(&[1.0]);
         assert_eq!(
             SameDimensionPair::try_new(&left, &right).unwrap_err(),
-            VectorDimensionError::DimensionMismatch {
+            VectorDimensionError::DimensionMismatch(VectorDimensionMismatch {
                 expected: 2,
                 actual: 1,
-            }
+            })
         );
         assert_eq!(
             SameDimensionPair::try_new(&empty, &right).unwrap_err(),
@@ -228,10 +256,10 @@ mod tests {
         );
         assert_eq!(
             SameDimensionPair::try_new(&left, &empty).unwrap_err(),
-            VectorDimensionError::DimensionMismatch {
+            VectorDimensionError::DimensionMismatch(VectorDimensionMismatch {
                 expected: 2,
                 actual: 0,
-            }
+            })
         );
     }
 }

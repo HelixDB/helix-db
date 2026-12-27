@@ -1415,7 +1415,7 @@ mod tests {
     use crate::search::vector::cache::store::VectorMemoryDirtyRows;
     use crate::search::vector::distance::{Cosine, Euclidean};
     use crate::search::vector::test_support;
-    use crate::search::vector::{SimHash, VectorConfigError, VectorDimensionError};
+    use crate::search::vector::{self, SimHash, VectorConfigError, VectorDimensionError};
 
     async fn test_inner_db(name: &str) -> Arc<slatedb::Db> {
         let object_store = Arc::new(InMemory::new());
@@ -1644,10 +1644,14 @@ mod tests {
         assert!(matches!(
             index.get_item(&txn, 1).await,
             Err(HelixDbError::InvalidVectorItem(
-                crate::search::vector::VectorItemDecodeError::DimensionMismatch {
-                    expected: 2,
-                    actual: 3,
-                }
+                vector::VectorItemDecodeError::InvalidVector(
+                    vector::VectorValidationError::DimensionMismatch(
+                        vector::VectorDimensionMismatch {
+                            expected: 2,
+                            actual: 3,
+                        }
+                    )
+                )
             ))
         ));
     }
@@ -1977,17 +1981,21 @@ mod tests {
         assert_eq!(empty_stats.txn_get_total, 0);
         assert!(matches!(
             index.search(&txn, &[1.0], &params).await,
-            Err(HelixDbError::InvalidDimension {
-                expected: 2,
-                got: 1,
-            })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                    expected: 2,
+                    actual: 1,
+                })
+            ))
         ));
         assert!(matches!(
             index.search_with_stats(&txn, &[1.0], &params).await,
-            Err(HelixDbError::InvalidDimension {
-                expected: 2,
-                got: 1,
-            })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                    expected: 2,
+                    actual: 1,
+                })
+            ))
         ));
         assert!(matches!(
             test_support::upsert(
@@ -1998,10 +2006,12 @@ mod tests {
                 None
             )
             .await,
-            Err(HelixDbError::InvalidDimension {
-                expected: 2,
-                got: 1,
-            })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                    expected: 2,
+                    actual: 1,
+                })
+            ))
         ));
         assert!(matches!(
             test_support::upsert(
@@ -2012,17 +2022,23 @@ mod tests {
                 None
             )
             .await,
-            Err(HelixDbError::InvalidVectorComponent { index: 0 })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::NonFiniteComponent { index: 0 }
+            ))
         ));
         assert!(matches!(
             index.search(&txn, &[0.0, f32::INFINITY], &params).await,
-            Err(HelixDbError::InvalidVectorComponent { index: 1 })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::NonFiniteComponent { index: 1 }
+            ))
         ));
         assert!(matches!(
             index
                 .search_with_stats(&txn, &[f32::NEG_INFINITY, 0.0], &params)
                 .await,
-            Err(HelixDbError::InvalidVectorComponent { index: 0 })
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::NonFiniteComponent { index: 0 }
+            ))
         ));
         assert!(matches!(
             test_support::upsert(
@@ -2033,11 +2049,15 @@ mod tests {
                 None
             )
             .await,
-            Err(HelixDbError::ZeroNormCosineVector)
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::ZeroNormCosineVector
+            ))
         ));
         assert!(matches!(
             index.search(&txn, &[0.0, 0.0], &params).await,
-            Err(HelixDbError::ZeroNormCosineVector)
+            Err(HelixDbError::InvalidVector(
+                vector::VectorValidationError::ZeroNormCosineVector
+            ))
         ));
         test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 999)
             .await

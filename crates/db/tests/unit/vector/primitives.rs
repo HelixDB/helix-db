@@ -40,10 +40,12 @@ fn item_decoder_contracts() {
     ));
     assert!(matches!(
         decode_item_borrowed::<distance::Cosine>(&encoded, VectorDimension::try_new(2).unwrap(),),
-        Err(VectorItemDecodeError::DimensionMismatch {
-            expected: 2,
-            actual: 3,
-        })
+        Err(VectorItemDecodeError::InvalidVector(
+            VectorValidationError::DimensionMismatch(VectorDimensionMismatch {
+                expected: 2,
+                actual: 3,
+            })
+        ))
     ));
 
     let mut non_finite = encoded.to_vec();
@@ -52,7 +54,9 @@ fn item_decoder_contracts() {
         .copy_from_slice(&f32::NAN.to_ne_bytes());
     assert!(matches!(
         decode_item_borrowed::<distance::Cosine>(&non_finite, dimension),
-        Err(VectorItemDecodeError::NonFiniteComponent { index: 0 })
+        Err(VectorItemDecodeError::InvalidVector(
+            VectorValidationError::NonFiniteComponent { index: 0 }
+        ))
     ));
 
     let mut wrong_header = encoded.to_vec();
@@ -64,25 +68,6 @@ fn item_decoder_contracts() {
         decode_item_borrowed::<distance::Cosine>(&wrong_header, dimension),
         Err(VectorItemDecodeError::HeaderMismatch)
     ));
-
-    assert_eq!(
-        VectorItemDecodeError::from(VectorValidationError::DimensionMismatch {
-            expected: 3,
-            actual: 2,
-        }),
-        VectorItemDecodeError::DimensionMismatch {
-            expected: 3,
-            actual: 2,
-        }
-    );
-    assert_eq!(
-        VectorItemDecodeError::from(VectorValidationError::MagnitudeDomain(
-            super::domain::VectorMagnitudeDomainError::DimensionArithmeticOverflow {
-                dimension: usize::MAX,
-            },
-        )),
-        VectorItemDecodeError::DimensionArithmeticOverflow
-    );
 }
 
 /// Exercises both allocation-free f32 SimHash paths and their closed errors.

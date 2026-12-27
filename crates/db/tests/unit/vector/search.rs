@@ -22,7 +22,7 @@ use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::storage::{VectorRows, VectorWriteRows};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    encode_item, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
+    self, encode_item, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
 };
 
 /// Verifies deterministic prefetch ranking and deferred visited-state ownership.
@@ -129,19 +129,25 @@ async fn session_contracts() {
         session
             .run(&[1.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
-        Err(HelixDbError::InvalidDimension { .. })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(_)
+        ))
     ));
     assert!(matches!(
         session
             .run(&[1.0, f32::NAN, 0.0], &SearchParams::new(1).unwrap(),)
             .await,
-        Err(HelixDbError::InvalidVectorComponent { index: 1 })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::NonFiniteComponent { index: 1 }
+        ))
     ));
     assert!(matches!(
         session
             .run(&[0.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
-        Err(HelixDbError::ZeroNormCosineVector)
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::ZeroNormCosineVector
+        ))
     ));
     assert!(SearchParams::new(0).is_err());
     assert!(session
