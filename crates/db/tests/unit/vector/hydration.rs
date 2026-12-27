@@ -1318,7 +1318,7 @@ async fn reader_refresh_contracts() {
     let (_shutdown_tx, shutdown) = watch::channel(true);
     let (initial_tx, initial) = watch::channel(false);
     let passes = AtomicUsize::new(0);
-    crate::search::vector::run_reader_refreshes(
+    crate::search::vector::cache::reader_refresh::run_reader_refreshes(
         status,
         |sequence: &u64| *sequence,
         INTERVAL,
@@ -1341,7 +1341,7 @@ async fn reader_refresh_contracts() {
     let (initial_tx, initial) = watch::channel(false);
     let mut status_tx = Some(status_tx);
     let passes = AtomicUsize::new(0);
-    crate::search::vector::run_reader_refreshes(
+    crate::search::vector::cache::reader_refresh::run_reader_refreshes(
         status,
         |sequence: &u64| *sequence,
         INTERVAL,

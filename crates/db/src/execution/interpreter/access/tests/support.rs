@@ -329,11 +329,13 @@ pub(super) fn parameterized_i64_between(
     )
 }
 
+/// Commits an Active unpartitioned generation of `definition` holding
+/// `vectors`, and returns it.
 pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vector::Distance>(
     db: &HelixDB,
     definition: &config::VectorIndexDefinition,
     vectors: &[(u64, Vec<f32>)],
-) {
+) -> search::vector::ValidatedVectorGenerationHandle {
     let definition =
         crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(definition)
             .expect("test vector definition satisfies V2 validation");
@@ -414,6 +416,7 @@ pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vect
         .commit()
         .await
         .expect("active generation seed commits");
+    generation
 }
 
 pub(super) async fn seed_text_manifest(

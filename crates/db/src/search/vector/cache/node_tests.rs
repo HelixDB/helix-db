@@ -243,16 +243,12 @@ async fn search_until(
 
 /// Stops the background refresh loop so a scenario controls every refresh.
 async fn stop_background_refresh(db: &HelixDB) {
-    db.inner
-        .caches
-        .vector_memory
-        .refresh_task
-        .lock()
-        .await
-        .take()
-        .expect("the node owns a vector refresh task")
-        .stop()
-        .await;
+    assert_ne!(
+        db.inner.caches.vector_memory.started_tasks().await,
+        crate::search::vector::StartedTasks::None,
+        "the node owns a vector refresh task"
+    );
+    db.inner.caches.vector_memory.stop().await;
 }
 
 /// Runs one manual refresh, retrying only a reader poller race.
