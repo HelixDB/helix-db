@@ -38,6 +38,7 @@ use crate::encoding::v2::values::indexes::vector::{
         decode_empty_marker, decode_simhash_directory_marker_v1, encode_empty_marker,
         encode_simhash_directory_marker_v1,
     },
+    metadata::{decode_metadata, encode_metadata},
     neighbors::{decode_upper_neighbors, encode_upper_neighbors},
     simhash::decode_simhash,
 };
@@ -50,8 +51,8 @@ use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndex
 #[cfg(test)]
 use super::index_id_from_name;
 use super::{
-    decode_item_borrowed, decode_metadata, encode_metadata, Distance, MeasuredVectorTransaction,
-    SimHash, VectorDimension, VectorIndexConfig, VectorIndexMetadata, VectorWriteMeasurement,
+    decode_item_borrowed, Distance, MeasuredVectorTransaction, SimHash, VectorDimension,
+    VectorIndexConfig, VectorIndexMetadata, VectorWriteMeasurement,
 };
 
 /// Bytes one [`VectorRows::warm_object_store_parts`] pass charged: each
@@ -1484,8 +1485,9 @@ where
                     decode_legacy_metadata(&metadata_value).map_err(HelixDbError::Encoding)
                 }
                 SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint => {
-                    decode_metadata(&metadata_value)
-                        .map_err(|error| HelixDbError::Encoding(EncodingError::Rkyv(error)))
+                    decode_metadata(&metadata_value).map_err(|error| {
+                        HelixDbError::Encoding(EncodingError::Rkyv(error.to_string()))
+                    })
                 }
                 SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence => unreachable!(),
             };
@@ -1892,7 +1894,7 @@ where
             return Ok(None);
         };
         let metadata = decode_metadata(&data)
-            .map_err(|error| HelixDbError::Encoding(EncodingError::Rkyv(error)))?;
+            .map_err(|error| HelixDbError::Encoding(EncodingError::Rkyv(error.to_string())))?;
         metadata.validated_state()?;
         if metadata.config.index_name != self.keyspace.physical_name() {
             return Err(HelixDbError::Config(format!(

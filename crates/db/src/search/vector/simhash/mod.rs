@@ -5,7 +5,7 @@
 //! This keeps lookup and refresh paths independent from layer-0 edge rows.
 use slatedb::DbTransaction;
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
@@ -102,43 +102,6 @@ fn current_simhash_identity(dimension: usize) -> Result<SimHashIdentity, SimHash
 }
 
 impl SimHashCache {
-    /// Create a new SimHash cache
-    ///
-    /// # Arguments
-    /// * `index_id` - Stable index id (for key namespacing)
-    /// * `dimension` - Dimension of vectors (for SimHasher initialization)
-    pub fn new(index_id: u64, dimension: usize) -> Self {
-        Self::try_new(index_id, dimension)
-            .expect("SimHash cache dimension must fit the configured registry")
-    }
-
-    /// Creates a legacy-unscoped cache with bounded hasher admission.
-    pub(crate) fn try_new(index_id: u64, dimension: usize) -> Result<Self, SimHasherRegistryError> {
-        Self::try_new_scoped(index_id, dimension, DataScope::LegacyUnscoped)
-    }
-
-    /// Creates a scoped cache after reserving its descriptor-bound projection table.
-    #[cfg(test)]
-    pub(crate) fn new_scoped(index_id: u64, dimension: usize, tenant_scope: DataScope) -> Self {
-        Self::try_new_scoped(index_id, dimension, tenant_scope)
-            .expect("SimHash cache dimension must fit the configured registry")
-    }
-
-    /// Fallible scoped constructor used by production vector operations.
-    pub(crate) fn try_new_scoped(
-        index_id: u64,
-        dimension: usize,
-        tenant_scope: DataScope,
-    ) -> Result<Self, SimHasherRegistryError> {
-        static COMPATIBILITY_REGISTRY: OnceLock<SimHasherRegistry> = OnceLock::new();
-        Self::try_new_scoped_in(
-            index_id,
-            dimension,
-            tenant_scope,
-            COMPATIBILITY_REGISTRY.get_or_init(SimHasherRegistry::default),
-        )
-    }
-
     /// Constructs a cache through the registry owned by the calling runtime.
     pub(crate) fn try_new_scoped_in(
         index_id: u64,
@@ -238,15 +201,12 @@ impl SimHashCache {
         node_id: NodeId,
         vector: &[f32],
     ) -> Result<SimHash, HelixDbError> {
-        let simhash = self.simhasher.hash_from_slice(vector).map_err(|error| {
-            let SimHashError::DimensionMismatch { expected, actual } = error else {
-                return HelixDbError::InvariantViolation(error.to_string());
-            };
-            HelixDbError::InvalidDimension {
+        let simhash = self.simhasher.hash_from_slice(vector).map_err(
+            |SimHashError::DimensionMismatch { expected, actual }| HelixDbError::InvalidDimension {
                 expected,
                 got: actual,
-            }
-        })?;
+            },
+        )?;
         self.set(txn, node_id, simhash)?;
         Ok(simhash)
     }
@@ -261,18 +221,12 @@ impl SimHashCache {
         node_id: NodeId,
         vector: &ValidatedMetricVector<'_>,
     ) -> Result<SimHash, HelixDbError> {
-        let simhash = vector
-            .values()
-            .compute_simhash(&self.simhasher)
-            .map_err(|error| {
-                let SimHashError::DimensionMismatch { expected, actual } = error else {
-                    return HelixDbError::InvariantViolation(error.to_string());
-                };
-                HelixDbError::InvalidDimension {
-                    expected,
-                    got: actual,
-                }
-            })?;
+        let simhash = vector.values().compute_simhash(&self.simhasher).map_err(
+            |SimHashError::DimensionMismatch { expected, actual }| HelixDbError::InvalidDimension {
+                expected,
+                got: actual,
+            },
+        )?;
         let key = self.make_simhash_key(node_id);
         txn.put(key, encode_simhash(simhash.bits()))?;
         Ok(simhash)
@@ -333,9 +287,16 @@ mod tests {
 
     #[test]
     fn simhash_cache_reuses_shared_hasher_per_dimension() {
-        let first = SimHashCache::new(1, 3);
-        let second = SimHashCache::new(2, 3);
-        let third = SimHashCache::new(3, 4);
+        let registry = SimHasherRegistry::default();
+        let [first, second, third] = [(1, 3), (2, 3), (3, 4)].map(|(index_id, dimension)| {
+            SimHashCache::try_new_scoped_in(
+                index_id,
+                dimension,
+                DataScope::LegacyUnscoped,
+                &registry,
+            )
+            .unwrap()
+        });
         assert!(Arc::ptr_eq(&first.simhasher, &second.simhasher));
         assert!(!Arc::ptr_eq(&first.simhasher, &third.simhasher));
         assert!(std::ptr::eq(first.simhasher(), first.simhasher.as_ref()));
@@ -343,7 +304,9 @@ mod tests {
 
     #[test]
     fn simhash_cache_builds_legacy_and_tenant_scoped_keys() {
-        let legacy = SimHashCache::new(7, 3);
+        let registry = SimHasherRegistry::default();
+        let legacy =
+            SimHashCache::try_new_scoped_in(7, 3, DataScope::LegacyUnscoped, &registry).unwrap();
         let legacy_key = legacy.make_simhash_key(42);
         assert_eq!(
             VectorKey::parse_from_slice(&legacy_key).expect("legacy vector key"),
@@ -351,7 +314,8 @@ mod tests {
         );
 
         let tenant = TenantId::from_ulid_str("0000000000000000000000000A").expect("valid tenant");
-        let scoped = SimHashCache::new_scoped(7, 3, DataScope::Tenant(tenant));
+        let scoped =
+            SimHashCache::try_new_scoped_in(7, 3, DataScope::Tenant(tenant), &registry).unwrap();
         let scoped_key = scoped.make_simhash_key(42);
         assert_eq!(
             DataScope::Tenant(tenant).strip_key(&scoped_key),
@@ -366,7 +330,13 @@ mod tests {
         let txn = db
             .begin(IsolationLevel::Snapshot)
             .expect("transaction should open");
-        let cache = SimHashCache::new(7, 3);
+        let cache = SimHashCache::try_new_scoped_in(
+            7,
+            3,
+            DataScope::LegacyUnscoped,
+            &SimHasherRegistry::default(),
+        )
+        .unwrap();
         let vector = [0.25, -0.5, 1.0];
 
         assert_eq!(cache.get_counted(&txn, 42).await.unwrap(), (None, 1));
@@ -391,7 +361,13 @@ mod tests {
         let txn = db
             .begin(IsolationLevel::Snapshot)
             .expect("transaction should open");
-        let cache = SimHashCache::new(7, 3);
+        let cache = SimHashCache::try_new_scoped_in(
+            7,
+            3,
+            DataScope::LegacyUnscoped,
+            &SimHasherRegistry::default(),
+        )
+        .unwrap();
 
         txn.put(
             cache.make_simhash_key(42),

@@ -1,8 +1,7 @@
 //! Production contracts for request-scoped vector reads.
 //!
-//! This child module exercises every `DbReadOps` delegation arm
-//! for transaction and snapshot views plus descriptor-bound reader
-//! construction. Cache access is proven by exact generation and snapshot
+//! This child module exercises descriptor-bound reader construction.
+//! Cache access is proven by exact generation and snapshot
 //! sequence; every mismatch falls back to storage without changing persisted
 //! rows or their codecs. No descriptorless reader constructor exists.
 
@@ -10,98 +9,21 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use slatedb::object_store::memory::InMemory;
-use slatedb::{Db, DbReadOps, IsolationLevel};
+use slatedb::Db;
 
 use super::*;
 use crate::encoding::keys::scope::DataScope;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-use crate::search::vector::{
-    VectorDimension, VectorGenerationIdentity, VectorMemoryStore, VectorReadView,
-};
+use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStore};
 
-/// Asserts each option-taking read returns the rows its convenience form does.
-///
-/// Vector storage reads only through the convenience methods, so these
-/// SlateDB-required delegations are reached only here.
-async fn assert_option_reads(read: &(impl DbReadOps + Sync)) {
-    let options = slatedb::config::ReadOptions::default();
-    let scan_options = slatedb::config::ScanOptions::default();
-    assert_eq!(
-        read.get_with_options(b"alpha", &options)
-            .await
-            .unwrap()
-            .unwrap(),
-        b"one"[..]
-    );
-    assert_eq!(
-        read.get_key_value_with_options(b"beta", &options)
-            .await
-            .unwrap()
-            .unwrap()
-            .value,
-        b"two"[..]
-    );
-    let values = read
-        .multi_get_with_options(&[&b"alpha"[..], &b"missing"[..]], &options)
-        .await
-        .unwrap();
-    assert_eq!(values[0].as_deref(), Some(&b"one"[..]));
-    assert!(values[1].is_none());
-    let mut scan = read.scan_with_options(.., &scan_options).await.unwrap();
-    assert_eq!(scan.next().await.unwrap().unwrap().key, b"alpha"[..]);
-    assert_eq!(scan.next().await.unwrap().unwrap().key, b"beta"[..]);
-    assert!(scan.next().await.unwrap().is_none());
-    let mut prefix = read
-        .scan_prefix_with_options(b"b", .., &scan_options)
-        .await
-        .unwrap();
-    assert_eq!(prefix.next().await.unwrap().unwrap().value, b"two"[..]);
-    assert!(prefix.next().await.unwrap().is_none());
-}
-
-/// Exercises transaction/snapshot delegation and exact-generation cache guards.
+/// Exercises exact-generation cache guards on a snapshot read.
 #[tokio::test]
-async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
+async fn managed_reads_guard_generations() {
     let db = Db::open("production-vector-read-boundary", Arc::new(InMemory::new()))
         .await
         .unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    txn.put(b"alpha", b"one").unwrap();
-    txn.put(b"beta", b"two").unwrap();
-    {
-        let read = VectorReadView::<slatedb::DbSnapshot>::transaction(&txn);
-        assert_eq!(read.get(b"alpha").await.unwrap().unwrap(), b"one"[..]);
-        assert!(read.get_key_value(b"beta").await.unwrap().is_some());
-        let values = read
-            .multi_get(&[&b"alpha"[..], &b"missing"[..]])
-            .await
-            .unwrap();
-        assert_eq!(values[0].as_deref(), Some(&b"one"[..]));
-        assert!(values[1].is_none());
-        let mut scan = read.scan(..).await.unwrap();
-        assert!(scan.next().await.unwrap().is_some());
-        let mut prefix = read.scan_prefix(b"a", ..).await.unwrap();
-        assert!(prefix.next().await.unwrap().is_some());
-        assert_option_reads(&read).await;
-    }
-    txn.commit().await.unwrap();
-
     let snapshot = db.snapshot().unwrap();
-    let read = VectorReadView::snapshot(snapshot.as_ref());
-    assert_eq!(read.get(b"alpha").await.unwrap().unwrap(), b"one"[..]);
-    assert!(read.get_key_value(b"beta").await.unwrap().is_some());
-    let values = read
-        .multi_get(&[&b"alpha"[..], &b"missing"[..]])
-        .await
-        .unwrap();
-    assert_eq!(values[0].as_deref(), Some(&b"one"[..]));
-    assert!(values[1].is_none());
-    let mut scan = read.scan(..).await.unwrap();
-    assert!(scan.next().await.unwrap().is_some());
-    let mut prefix = read.scan_prefix(b"a", ..).await.unwrap();
-    assert!(prefix.next().await.unwrap().is_some());
-    assert_option_reads(&read).await;
+    let read = snapshot.as_ref();
 
     let handle = ValidatedVectorGenerationHandle::create_current::<Cosine>(
         VectorGenerationIdentity::try_new(
@@ -135,10 +57,10 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
     )
     .unwrap();
     assert!(exact._cache_read_guard.is_some());
-    assert!(exact.get_metadata(&read).await.unwrap().is_none());
+    assert!(exact.get_metadata(read).await.unwrap().is_none());
     assert!(matches!(
         exact
-            .search(&read, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
+            .search(read, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
             .await,
         Err(HelixDbError::IndexNotFound(_))
     ));

@@ -1009,6 +1009,8 @@ fn take_range_direction(
     }
 }
 
+/// Stored metric byte: 0x01 cosine, 0x02 Euclidean, 0x03 Manhattan. 0x04 is
+/// reserved for a Hamming metric; no stored row carries it.
 fn put_metric(encoder: &mut ValueEncoder, metric: VectorDistanceMetric) {
     encoder.put_u8(match metric {
         VectorDistanceMetric::Cosine => 0x01,

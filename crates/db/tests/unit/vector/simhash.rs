@@ -19,17 +19,19 @@ use crate::search::vector::{SimHasherRegistryLimits, VectorDimension, VectorDist
 /// Verifies every fallible cache-construction and descriptor-identity boundary.
 #[test]
 fn constructor_contracts() {
+    let registry = SimHasherRegistry::default();
     assert!(matches!(
-        SimHashCache::try_new(1, 0),
+        SimHashCache::try_new_scoped_in(1, 0, DataScope::LegacyUnscoped, &registry),
         Err(SimHasherRegistryError::ZeroDimension)
     ));
-    let legacy = SimHashCache::new(1, 3);
+    let legacy =
+        SimHashCache::try_new_scoped_in(1, 3, DataScope::LegacyUnscoped, &registry).unwrap();
     assert!(legacy.simhasher().hash_from_slice(&[1.0, 2.0, 3.0]).is_ok());
 
     let tenant = TenantId::from_u128(7);
-    let scoped = SimHashCache::new_scoped(2, 3, DataScope::Tenant(tenant));
+    let scoped =
+        SimHashCache::try_new_scoped_in(2, 3, DataScope::Tenant(tenant), &registry).unwrap();
     assert!(scoped.simhasher().hash_from_slice(&[1.0, 2.0, 3.0]).is_ok());
-    assert!(SimHashCache::try_new_scoped(3, 3, DataScope::Tenant(tenant)).is_ok());
 
     let bytes = SimHasher::allocation_bytes(3).unwrap();
     let constrained = SimHasherRegistry::new(
@@ -77,7 +79,13 @@ async fn transaction_contracts() {
     )
     .await
     .unwrap();
-    let cache = SimHashCache::new(11, 3);
+    let cache = SimHashCache::try_new_scoped_in(
+        11,
+        3,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(cache.get_counted(&txn, 1).await.unwrap(), (None, 1));

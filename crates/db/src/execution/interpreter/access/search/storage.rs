@@ -16,7 +16,7 @@ use crate::search;
 #[cfg(test)]
 use crate::search::vector::ValidatedVectorGenerationHandle;
 use crate::search::vector::{
-    Distance, RestrictedVectorCandidates, SearchParams, ValidatedVectorReadIndex, VectorReadView,
+    Distance, RestrictedVectorCandidates, SearchParams, ValidatedVectorReadIndex,
     VectorReadVisibility,
 };
 #[cfg(test)]
@@ -100,12 +100,10 @@ impl<'db> ExecutionContext<'db> {
         })?
         .with_batch_reads(self.db.batch_reads());
         let metadata = if let Some(active) = self.active_write_tx() {
-            let view = VectorReadView::<
-                crate::execution::interpreter::read_view::StableRequestReadView,
-            >::transaction(&active.txn);
+            let view = crate::transaction::Mutation::mutation_view(&active.txn);
             index.get_metadata(&view).await
         } else if let Some(view) = self.request_read_view() {
-            index.get_metadata(&VectorReadView::snapshot(view)).await
+            index.get_metadata(view).await
         } else {
             outside_request_view!(
                 relaxed: {
@@ -136,9 +134,7 @@ impl<'db> ExecutionContext<'db> {
         let params = SearchParams::new(k)
             .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
         let results = if let Some(active) = self.active_write_tx() {
-            let view = VectorReadView::<
-                crate::execution::interpreter::read_view::StableRequestReadView,
-            >::transaction(&active.txn);
+            let view = crate::transaction::Mutation::mutation_view(&active.txn);
             match candidates {
                 Some(candidates) => {
                     index
@@ -148,14 +144,13 @@ impl<'db> ExecutionContext<'db> {
                 None => index.search(&view, query, &params).await,
             }
         } else if let Some(view) = self.request_read_view() {
-            let view = VectorReadView::snapshot(view);
             match candidates {
                 Some(candidates) => {
                     index
-                        .search_restricted(&view, query, &params, candidates)
+                        .search_restricted(view, query, &params, candidates)
                         .await
                 }
-                None => index.search(&view, query, &params).await,
+                None => index.search(view, query, &params).await,
             }
         } else {
             outside_request_view!(
