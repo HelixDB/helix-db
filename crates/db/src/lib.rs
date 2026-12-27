@@ -5738,12 +5738,12 @@ async fn build_slate_db_cache(config: &CacheMode) -> Result<Option<slate_cache::
 mod tests {
     use super::*;
     use crate::encoding::keys::scope::TenantId;
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
     use helix_ast::batch::{read_batch, write_batch};
     use helix_ast::graph::NodeRef;
     use helix_ast::query::QueryRequest;
     use helix_ast::traversal::g;
     use helix_ast::value::PropertyInput;
+    use helix_db_testkit::gated_wal::GatedWalStore;
     use index_lifecycle::outbox::step_pause::StepPause;
 
     fn tenant_scope(value: &str) -> DataScope {
@@ -7917,7 +7917,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_build_runs_at_most_one_slice_ahead_of_its_upload() {
         let scope = DataScope::LegacyUnscoped;
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         // One entity per step keeps the build running for many slices.
         let config = DbConfig::new().with_secondary_index_lifecycle_tuning(
             config::SecondaryIndexLifecycleTuning::default().with_batch_rows(
@@ -7974,7 +7974,7 @@ mod tests {
         .await
         .expect("the build runs its steps");
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         // A slice is one second; by then the task waits for its upload.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let stalled = entities().await;
@@ -7988,7 +7988,7 @@ mod tests {
             stalled < 50_000,
             "the build must still be scanning when it stops"
         );
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while entities().await == stalled {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -8864,7 +8864,7 @@ mod tests {
         request: impl std::future::Future<Output = T>,
         applied: impl AsyncFn() -> bool,
     ) {
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         let mut request = Box::pin(request);
         tokio::time::timeout(CANCELLED_WORK_BOUND, async {
             loop {
@@ -8887,7 +8887,7 @@ mod tests {
     /// nothing else asking for it.
     #[tokio::test]
     async fn abort_cancelled_during_its_commit_still_cleans_up() {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let (db, operation_id) =
             open_with_blocked_unique_build("cancelled-abort-cleans-up", &store).await;
         let scope = DataScope::LegacyUnscoped;
@@ -8902,7 +8902,7 @@ mod tests {
             },
         )
         .await;
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         wait_for_operation_status(&db, operation_id, |status| {
             matches!(
                 status,
@@ -8917,7 +8917,7 @@ mod tests {
     /// the idle worker, which finishes the repaired build.
     #[tokio::test]
     async fn retry_cancelled_during_its_commit_still_finishes_the_build() {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let (db, operation_id) =
             open_with_blocked_unique_build("cancelled-retry-finishes", &store).await;
         let scope = DataScope::LegacyUnscoped;
@@ -8938,7 +8938,7 @@ mod tests {
             },
         )
         .await;
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         wait_for_operation_status(&db, operation_id, |status| {
             matches!(
                 status,
@@ -8953,7 +8953,7 @@ mod tests {
     /// the idle worker, which builds the index.
     #[tokio::test]
     async fn create_cancelled_during_its_commit_still_builds_the_index() {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = HelixDB::open_with_object_store_for_tests(
             "cancelled-create-builds",
             Arc::clone(&store) as Arc<dyn ObjectStore>,
@@ -8981,7 +8981,7 @@ mod tests {
             async || record().await.is_some(),
         )
         .await;
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         tokio::time::timeout(CANCELLED_WORK_BOUND, async {
             while !matches!(
                 record().await.expect("the index stays recorded").state(),
@@ -9095,7 +9095,7 @@ mod tests {
     async fn abort_or_retry_cancelled_before_its_commit_changes_nothing() {
         let unlimited = execution_control::ExecutionControl::unlimited();
         for resolution in Resolution::ALL {
-            let store = Arc::new(GatedWalStore::new());
+            let store = Arc::new(GatedWalStore::default());
             let (db, operation_id) =
                 open_with_blocked_unique_build("cancelled-before-commit", &store).await;
             let applied = || applied_operation(&db, DataScope::LegacyUnscoped, operation_id);
@@ -9152,7 +9152,7 @@ mod tests {
     #[tokio::test]
     async fn close_finishes_a_cancelled_abort_or_retry() {
         for resolution in Resolution::ALL {
-            let store = Arc::new(GatedWalStore::new());
+            let store = Arc::new(GatedWalStore::default());
             let (db, operation_id) =
                 open_with_blocked_unique_build("cancelled-then-closed", &store).await;
             let scope = DataScope::LegacyUnscoped;
@@ -9181,7 +9181,7 @@ mod tests {
                 futures::poll!(Box::pin(db.inner.commit_completions.seal_and_wait())).is_pending(),
                 "{resolution:?}: the detached commit is tracked until it finishes"
             );
-            store.uploads.send_replace(WalUploads::Open);
+            store.release();
             tokio::time::timeout(CANCELLED_WORK_BOUND, close)
                 .await
                 .expect("close ends once the commit does")
@@ -9220,7 +9220,7 @@ mod tests {
             (Resolution::Abort, HelixDB::DDL_CONFLICT_RETRIES),
             (Resolution::Retry, 0),
         ] {
-            let store = Arc::new(GatedWalStore::new());
+            let store = Arc::new(GatedWalStore::default());
             let (db, operation_id) =
                 open_with_blocked_unique_build("conflicting-resolution", &store).await;
             let applied = || applied_operation(&db, DataScope::LegacyUnscoped, operation_id);
@@ -10021,7 +10021,7 @@ mod tests {
     /// still wakes the idle worker for the requeued operation.
     #[tokio::test]
     async fn repair_cancelled_during_its_commit_still_wakes_the_worker() {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = HelixDB::open_with_object_store_for_tests(
             "cancelled-repair-wakes",
             Arc::clone(&store) as Arc<dyn ObjectStore>,
@@ -10051,7 +10051,7 @@ mod tests {
             requeued.execution_state(),
             index_lifecycle::IndexOperationExecutionState::Queued { .. }
         ));
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         tokio::time::timeout(CANCELLED_WORK_BOUND, async {
             while applied_operation(&db, scope, operation_id)
                 .await

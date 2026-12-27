@@ -4336,10 +4336,7 @@ mod tests {
         ))
     }
 
-    async fn gated_db(
-        name: &str,
-        store: &Arc<crate::search::vector::gated_wal::GatedWalStore>,
-    ) -> Db {
+    async fn gated_db(name: &str, store: &Arc<helix_db_testkit::gated_wal::GatedWalStore>) -> Db {
         Db::builder(
             name,
             Arc::clone(store) as Arc<dyn slatedb::object_store::ObjectStore>,
@@ -4399,7 +4396,7 @@ mod tests {
     /// blocked and completed steps return only once their commit is durable.
     #[tokio::test]
     async fn progress_skips_the_wal_wait_and_fate_waits_for_it() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
         const RETURNS: std::time::Duration = std::time::Duration::from_secs(10);
         const WAITS: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -4417,7 +4414,7 @@ mod tests {
                 IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation),
             ),
         ] {
-            let store = Arc::new(GatedWalStore::new());
+            let store = Arc::new(GatedWalStore::default());
             let db = gated_db(name, &store).await;
             let (index, operation) = fixture(id_byte);
             enqueue_operation(
@@ -4429,7 +4426,7 @@ mod tests {
             )
             .await
             .unwrap();
-            store.uploads.send_replace(WalUploads::Held);
+            store.hold();
             let epoch = WriterEpoch::from_bytes([id_byte; 16]).unwrap();
 
             let claimed = tokio::time::timeout(RETURNS, claim(&db, &operation, epoch, 1))
@@ -4466,7 +4463,7 @@ mod tests {
                 tokio::time::timeout(WAITS, &mut deciding).await.is_err(),
                 "a step that decides the operation's fate waits for its WAL upload"
             );
-            store.uploads.send_replace(WalUploads::Open);
+            store.release();
             let decided = tokio::time::timeout(RETURNS, deciding)
                 .await
                 .expect("the step returns once its upload lands");
@@ -4674,10 +4671,10 @@ mod tests {
     /// new writer resumes from the last durable checkpoint.
     #[tokio::test]
     async fn a_crash_loses_only_the_steps_after_the_last_durable_commit() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
         let name = "outbox-durability-crash";
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = gated_db(name, &store).await;
         let scope = DataScope::LegacyUnscoped;
         let (index, operation) = fixture(92);
@@ -4717,7 +4714,7 @@ mod tests {
             .unwrap();
         assert_eq!(durable.progress(), &activate_progress(2));
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         let lost = claim(&db, &durable, crashed, 2).await;
         let lost = step(
             &db,

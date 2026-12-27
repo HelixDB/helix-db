@@ -14,6 +14,7 @@ use helix_ast::{
     value::PropertyInput,
     value::PropertyValue,
 };
+use helix_db_testkit::gated_wal::GatedWalStore;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use tokio::sync::oneshot;
@@ -50,7 +51,6 @@ use crate::index_lifecycle::{
     ActiveIndexHandle, IndexElementKind, IndexEntityId, ValidatedDynamicIndexDefinition,
     VectorPhysicalLayout,
 };
-use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::search::vector::{
     ValidatedVectorGenerationHandle, VectorDistanceMetric, VectorMemoryStore,
 };
@@ -2007,7 +2007,7 @@ struct FencedPublication {
 impl FencedPublication {
     /// Publishes both entities, hydrates the cache, then queues the move.
     async fn open(name: &str) -> Self {
-        let gate = Arc::new(GatedWalStore::new());
+        let gate = Arc::new(GatedWalStore::default());
         let db = open(
             name,
             Arc::clone(&gate) as Arc<dyn ObjectStore>,
@@ -2120,7 +2120,7 @@ impl FencedPublication {
 #[tokio::test]
 async fn publication_fences_resolve_once_applied_before_the_wal_is_durable() {
     let fixture = FencedPublication::open("publish-fence-durable").await;
-    fixture.gate.uploads.send_replace(WalUploads::Held);
+    fixture.gate.hold();
     let mut publishing = Box::pin(publisher(&fixture.db).publish_once(fixture.target));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2145,7 +2145,7 @@ async fn publication_fences_resolve_once_applied_before_the_wal_is_durable() {
         "the attempt still waits for its acknowledgement to become durable"
     );
 
-    fixture.gate.uploads.send_replace(WalUploads::Open);
+    fixture.gate.release();
     assert_eq!(
         publishing.await.unwrap(),
         PublicationOutcome::Published {
@@ -2248,7 +2248,7 @@ async fn a_failure_after_the_batch_applies_evicts_its_rows_and_leaves_the_acknow
         .planning_cache()
         .retained_publication(fixture.target)
         .is_some());
-    fixture.gate.uploads.send_replace(WalUploads::Failing);
+    fixture.gate.fail();
     assert_eq!(
         publisher(&fixture.db)
             .publish_once(fixture.target)
@@ -2300,7 +2300,7 @@ async fn a_failure_after_the_batch_applies_evicts_its_rows_and_leaves_the_acknow
 #[tokio::test]
 async fn a_dropped_publication_still_resolves_its_fence() {
     let fixture = FencedPublication::open("publish-fence-dropped").await;
-    fixture.gate.uploads.send_replace(WalUploads::Held);
+    fixture.gate.hold();
     let mut publishing = Box::pin(publisher(&fixture.db).publish_once(fixture.target));
     // The attempt spawns its commit in the poll that takes the fence. This
     // current-thread test does not yield between that poll and the drop, so
@@ -2330,7 +2330,7 @@ async fn a_dropped_publication_still_resolves_its_fence() {
     .expect("the detached commit resolves its fence after the attempt is gone");
     // A fence dropped unresolved would leave the store unattachable instead.
     fixture.assert_only_moved_evicted().await;
-    fixture.gate.uploads.send_replace(WalUploads::Open);
+    fixture.gate.release();
     fixture.db.inner_db().flush().await.unwrap();
     assert_eq!(
         queued_operations(&fixture.db).await,

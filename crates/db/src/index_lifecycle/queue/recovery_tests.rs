@@ -1682,11 +1682,11 @@ async fn only_writes_to_a_drained_key_or_charges_of_its_target_keep_it() {
 /// deletes.
 #[tokio::test]
 async fn a_crash_during_the_tombstones_leaves_them_to_the_next_load() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     let (fixture, first, second) = two_drained_fixture().await;
     // Every gate outlives the test: a crashed handle's upload waits on it.
     let mut gates = Vec::new();
-    for uploads in [WalUploads::Held, WalUploads::Failing] {
+    for failing in [false, true] {
         let gate = Arc::new(GatedWalStore::from_memory(fixture.fork()));
         gates.push(Arc::clone(&gate));
         let db = raw_db_at(OWNERS, Arc::clone(&gate) as Arc<dyn ObjectStore>).await;
@@ -1698,30 +1698,27 @@ async fn a_crash_during_the_tombstones_leaves_them_to_the_next_load() {
         );
         let backlog = ledger();
         let loaded = load_backlog(&db, &queues, &backlog).await.unwrap();
-        gate.uploads.send_replace(uploads);
-        match uploads {
-            WalUploads::Held => {
-                let writer = db.clone();
-                let tombstoning =
-                    tokio::spawn(async move { loaded.tombstone_drained(&writer, &backlog).await });
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while newest(&db, &first.key()).await != Some(Stored::Tombstone) {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("the tombstone applies while its upload is held");
-                assert_eq!(
-                    newest(&db, &second.key()).await,
-                    Some(Stored::Tombstone),
-                    "the tombstones apply together"
-                );
-                tombstoning.abort();
-            }
-            WalUploads::Failing => {
-                assert!(loaded.tombstone_drained(&db, &backlog).await.is_err());
-            }
-            WalUploads::Open => unreachable!("only failures are injected"),
+        if failing {
+            gate.fail();
+            assert!(loaded.tombstone_drained(&db, &backlog).await.is_err());
+        } else {
+            gate.hold();
+            let writer = db.clone();
+            let tombstoning =
+                tokio::spawn(async move { loaded.tombstone_drained(&writer, &backlog).await });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while newest(&db, &first.key()).await != Some(Stored::Tombstone) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the tombstone applies while its upload is held");
+            assert_eq!(
+                newest(&db, &second.key()).await,
+                Some(Stored::Tombstone),
+                "the tombstones apply together"
+            );
+            tombstoning.abort();
         }
         // The held or failed upload never lands: this is the crash.
         drop(db);
@@ -1730,7 +1727,7 @@ async fn a_crash_during_the_tombstones_leaves_them_to_the_next_load() {
             assert_eq!(
                 newest(&db, &target.key()).await,
                 Some(Stored::Merge),
-                "{uploads:?}: {target:?}'s tombstone was lost with the WAL tail"
+                "uploads failing {failing}: {target:?}'s tombstone was lost with the WAL tail"
             );
         }
         let reloaded = ledger();
@@ -1738,7 +1735,7 @@ async fn a_crash_during_the_tombstones_leaves_them_to_the_next_load() {
         assert_eq!(
             loaded.tombstone_drained(&db, &reloaded).await.unwrap(),
             super::recovery::DrainedTombstones::Committed { queues: 2 },
-            "{uploads:?}"
+            "uploads failing {failing}"
         );
         db.close().await.unwrap();
     }

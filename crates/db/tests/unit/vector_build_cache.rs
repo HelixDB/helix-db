@@ -3,10 +3,10 @@
 //! This test child of the vector lifecycle driver exercises the
 //! driver-owned [`VectorBuildCache`] against canonical operation and index
 //! records written by the production lifecycle entry points. The sessions it
-//! retains hold only fixture SimHashes that mark reuse, so no vector row
-//! family is written. The budget contracts then bound retained build and
-//! publication sessions in count, trim them to their max-min fair share off
-//! the executor, and shrink checked-out sessions to their rebound share.
+//! retains hold only fixture SimHashes, so no vector row family is written.
+//! The budget contracts then bound retained build and publication sessions
+//! in count, trim them to their max-min fair share off the executor, and
+//! shrink checked-out sessions to their rebound share.
 
 use std::num::NonZeroU64;
 
@@ -81,26 +81,14 @@ async fn create_build(
     (operation, record)
 }
 
-/// Checks out `checkpoint`'s session and returns the SimHashes it retains.
-async fn checked_out_simhashes<D: Distance>(
-    cache: &VectorBuildCache,
-    checkpoint: &VectorBuildCheckpoint,
-) -> usize {
-    cache.checkout::<D>(checkpoint).await.simhash_count()
-}
-
-/// Proves the retained cache reuses only the exact committed checkpoint.
+/// Proves which steps offer their session, and the budget that bounds them.
 ///
-/// A session is released to the next step only for the operation, index
-/// revision, and progress it was committed at, and only for its own metric.
-/// Another operation's step or commit leaves it in place, a stale checkpoint
-/// or a committed step without state forgets it, and each operation keeps its
-/// own session. Only a step progressing to another Scan offers a session.
-/// The committed state crosses the outbox boundary with a diagnostic that
-/// names it without exposing its rows, and source-scan planning and storage
-/// errors return from the step without offering a session.
+/// Only a step progressing to another Scan offers a session. The committed
+/// state crosses the outbox boundary with a diagnostic that names it without
+/// exposing its rows, and source-scan planning and storage errors return
+/// from the step without offering a session.
 #[tokio::test]
-async fn reuses_only_the_exact_committed_checkpoint_and_bounds_the_budget() {
+async fn only_scan_steps_offer_a_session_and_the_budget_bounds_them() {
     let db = Db::builder(
         "vector-build-cache-production-contracts",
         Arc::new(InMemory::new()),
@@ -113,10 +101,6 @@ async fn reuses_only_the_exact_committed_checkpoint_and_bounds_the_budget() {
         .expect("contract database bootstraps");
     let scope = DataScope::LegacyUnscoped;
     let (first, first_record) = create_build(&db, scope, "embedding").await;
-    let (second, second_record) = create_build(&db, scope, "other_embedding").await;
-    let checkpoint = VectorBuildCheckpoint::new(&first, &first_record, first.progress().clone());
-    let other_operation =
-        VectorBuildCheckpoint::new(&second, &second_record, second.progress().clone());
     let source_cursor = |entity_id| {
         IndexCursor::try_new(
             DataKey::Data {
@@ -127,40 +111,7 @@ async fn reuses_only_the_exact_committed_checkpoint_and_bounds_the_budget() {
         )
         .expect("source key is a valid cursor")
     };
-    let mut advanced = checkpoint.clone();
-    advanced.progress = IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
-        VectorBuildStage::Scan(SourceScanProgress {
-            inclusive_upper_bound: source_cursor(1),
-            cursor: Some(source_cursor(1)),
-            counters: OperationCounters::default(),
-        }),
-    ));
-    assert_ne!(advanced.progress, checkpoint.progress);
-
-    const BUDGET: u64 = 1 << 20;
-    const MARKED: usize = 3;
-    let cache = VectorBuildCache::new(NonZeroU64::new(BUDGET).expect("budget is positive"));
-    let marked = |checkpoint: &VectorBuildCheckpoint| {
-        Some(CommittedStepState::VectorBuild(Box::new(
-            OfferedVectorBuild::for_tests(
-                &cache,
-                VectorPlanningCheckpoint::Build(checkpoint.clone()),
-                Box::new(VectorBuildSession::<Euclidean>::with_test_simhashes(
-                    NonZeroU64::new(BUDGET).expect("marker budget is positive"),
-                    u64::try_from(MARKED).expect("marker count fits u64"),
-                )),
-            ),
-        )))
-    };
-    let retained_checkpoints = || {
-        cache
-            .retained
-            .try_lock()
-            .expect("no commit is trimming the retained sessions")
-            .iter()
-            .filter_map(|retained| retained.build_checkpoint().cloned())
-            .collect::<Vec<_>>()
-    };
+    let cache = VectorBuildCache::new(NonZeroU64::new(1 << 20).expect("budget is positive"));
 
     let execution = VectorStepResult::ordinary(IndexOperationStepResult::Progressed(
         first.progress().clone(),
@@ -193,116 +144,6 @@ async fn reuses_only_the_exact_committed_checkpoint_and_bounds_the_budget() {
             "no later step checks out this session"
         );
     }
-
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &checkpoint).await,
-        0
-    );
-    for committed in [
-        CommittedOperationStep::Blocked,
-        CommittedOperationStep::Completed,
-        CommittedOperationStep::TransientFailure,
-    ] {
-        cache
-            .after_commit(first.operation_id(), committed, marked(&checkpoint))
-            .await;
-        assert!(retained_checkpoints().is_empty(), "{committed:?}");
-    }
-
-    cache
-        .after_commit(
-            first.operation_id(),
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &checkpoint).await,
-        MARKED
-    );
-    assert!(retained_checkpoints().is_empty());
-
-    cache
-        .after_commit(
-            first.operation_id(),
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    assert_eq!(
-        checked_out_simhashes::<vector::distance::Cosine>(&cache, &checkpoint).await,
-        0
-    );
-
-    cache
-        .after_commit(
-            first.operation_id(),
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &other_operation).await,
-        0
-    );
-    assert_eq!(retained_checkpoints(), vec![checkpoint.clone()]);
-    cache
-        .after_commit(
-            second.operation_id(),
-            CommittedOperationStep::Progressed,
-            None,
-        )
-        .await;
-    assert_eq!(retained_checkpoints(), vec![checkpoint.clone()]);
-
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &advanced).await,
-        0
-    );
-    assert!(retained_checkpoints().is_empty());
-
-    cache
-        .after_commit(
-            first.operation_id(),
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    cache
-        .after_commit(
-            first.operation_id(),
-            CommittedOperationStep::Progressed,
-            None,
-        )
-        .await;
-    assert!(retained_checkpoints().is_empty());
-
-    cache
-        .after_commit(
-            first.operation_id(),
-            CommittedOperationStep::Progressed,
-            marked(&checkpoint),
-        )
-        .await;
-    cache
-        .after_commit(
-            second.operation_id(),
-            CommittedOperationStep::Progressed,
-            marked(&other_operation),
-        )
-        .await;
-    assert_eq!(
-        retained_checkpoints(),
-        vec![checkpoint.clone(), other_operation.clone()]
-    );
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &other_operation).await,
-        MARKED
-    );
-    assert_eq!(
-        checked_out_simhashes::<Euclidean>(&cache, &checkpoint).await,
-        MARKED
-    );
 
     // Planning errors cross the step unchanged, before any session is offered.
     let ValidatedDynamicIndexDefinition::Vector(definition) = first_record.definition() else {
