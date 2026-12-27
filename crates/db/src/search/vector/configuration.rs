@@ -6,13 +6,11 @@
 //! enter the vector core. The resulting algebraic types prevent contradictory
 //! runtime states without changing serialized bytes.
 
-use std::num::NonZeroUsize;
-
 use super::{
     CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
     LayerMultiplier, UnitInterval, VectorDimension, VectorIndexConfig, VectorIndexMetadata,
 };
-use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BIT_WIDTH;
 pub use crate::vector_model::VectorConfigError;
 
 impl VectorIndexConfig {
@@ -80,10 +78,7 @@ impl VectorIndexConfig {
         Layer0Connections::try_new(self.m0, connections)?;
         ConstructionBeamWidth::try_new(self.ef_construction, connections)?;
         LayerMultiplier::try_new(self.ml)?;
-        CollisionThreshold::try_new(
-            self.simhash_threshold,
-            NonZeroUsize::new(SIMHASH_BITS).expect("SimHash bit width is nonzero"),
-        )?;
+        CollisionThreshold::try_new(self.simhash_threshold, SIMHASH_BIT_WIDTH)?;
         UnitInterval::try_new(self.sampling_ratio)?;
         FailureProbability::try_new(self.adaptive_failure_prob)?;
         Ok(())
@@ -295,10 +290,10 @@ mod tests {
         assert!(config.validate().is_err());
 
         config.ml = 0.5;
-        config.simhash_threshold = SIMHASH_BITS + 1;
+        config.simhash_threshold = SIMHASH_BIT_WIDTH.get() + 1;
         assert!(config.validate().is_err());
 
-        config.simhash_threshold = SIMHASH_BITS;
+        config.simhash_threshold = SIMHASH_BIT_WIDTH.get();
         config.sampling_ratio = f32::INFINITY;
         assert!(config.validate().is_err());
 

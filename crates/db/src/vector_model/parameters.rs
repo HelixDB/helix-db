@@ -163,6 +163,17 @@ impl LayerMultiplier {
     }
 }
 
+/// The layer multiplier a definition gets for `m` connections when none is
+/// set: `1 / ln(m)`.
+///
+/// An `m` below 2 counts as 2, so the result is finite and positive for
+/// every `m`.
+#[inline]
+pub(crate) fn default_ml_for_m(m: usize) -> f32 {
+    let effective_m = m.max(2) as f32;
+    1.0 / effective_m.ln()
+}
+
 /// A finite probability or ratio in the closed interval `[0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UnitInterval(f32);
@@ -418,6 +429,23 @@ mod tests {
             assert!(FailureProbability::try_new(invalid).is_err());
         }
         assert_eq!(FailureProbability::try_new(0.1).unwrap().get(), 0.1);
+    }
+
+    #[test]
+    fn default_layer_multiplier_is_a_valid_multiplier_for_every_m() {
+        assert_eq!(
+            default_ml_for_m(16).to_bits(),
+            (1.0 / 16.0_f32.ln()).to_bits()
+        );
+        for m in [0, 1] {
+            assert_eq!(default_ml_for_m(m).to_bits(), default_ml_for_m(2).to_bits());
+        }
+        for m in [0, 1, 2, 3, 16, 64, usize::MAX] {
+            assert_eq!(
+                LayerMultiplier::try_new(default_ml_for_m(m)).unwrap().get(),
+                default_ml_for_m(m)
+            );
+        }
     }
 
     #[test]

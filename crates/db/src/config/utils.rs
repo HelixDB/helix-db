@@ -24,6 +24,13 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// A refused vector parameter reads exactly as its parameter type words it.
+impl From<crate::vector_model::parameters::VectorParameterError> for ConfigError {
+    fn from(error: crate::vector_model::parameters::VectorParameterError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
 /// Result type for checked configuration construction.
 pub type ConfigResult<T> = std::result::Result<T, ConfigError>;
 

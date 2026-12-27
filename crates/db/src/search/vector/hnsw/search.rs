@@ -12,7 +12,6 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(not(test))]
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use slatedb::DbReadOps;
@@ -290,10 +289,7 @@ impl<D: Distance> VectorIndex<D> {
             params.simhash_mode,
             CollisionThreshold::try_new(
                 simhash_threshold,
-                NonZeroUsize::new(
-                    crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS,
-                )
-                .expect("SimHash bit width is nonzero"),
+                crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BIT_WIDTH,
             )
             .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?,
             base_sampling_ratio,
