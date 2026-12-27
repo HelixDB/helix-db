@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel};
 
-use super::super::driver_contracts::{
+use super::super::test_support::{
     create_build, drive_one, drive_to_terminal, driver, mapping_values, read_index, read_operation,
     source_cursor, source_key, test_db,
 };

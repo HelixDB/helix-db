@@ -17,12 +17,12 @@ use bytes::Bytes;
 use super::super::cleanup::{
     delete_delta_and_applied_rows, CleanupWorkOutcome, VectorCleanupResume,
 };
-use super::super::driver_contracts::{
+use super::super::planner::vector_layout;
+use super::super::rows::{generation_prefix, scoped_index_key};
+use super::super::test_support::{
     create_build, definition, drive_one, driver, properties, put_build_delta, put_source,
     read_index, read_operation, source_cursor, source_key, test_db, NOW_MILLIS,
 };
-use super::super::planner::vector_layout;
-use super::super::rows::{generation_prefix, scoped_index_key};
 use super::super::validate::VALIDATION_STEP_ROWS;
 use super::super::*;
 use super::discard::DiscardResume;
@@ -1016,7 +1016,7 @@ async fn a_bulk_build_stores_its_source_in_bounded_steps_and_activates() {
     assert_eq!(stored.counters.input_bytes, source_bytes);
 
     // Validation and activation need no graph.
-    let restarted = super::super::driver_contracts::driver();
+    let restarted = super::super::test_support::driver();
     assert_eq!(
         drive(&db, &restarted, build_id, &mut claim_sequence, limits)
             .await

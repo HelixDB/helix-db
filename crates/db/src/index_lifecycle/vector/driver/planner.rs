@@ -1018,5 +1018,5 @@ impl VectorBatchAccounting {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/vector_publication_contracts.rs"]
+#[path = "../../../../tests/unit/vector_driver/planner.rs"]
 mod tests;

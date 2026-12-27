@@ -183,3 +183,7 @@ pub(super) async fn step_build<D: Distance>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/vector_driver/activate.rs"]
+mod tests;

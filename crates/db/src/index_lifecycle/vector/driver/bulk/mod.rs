@@ -863,5 +863,5 @@ fn waiting(step: &ScanStep<'_>) -> VectorStepResult {
 }
 
 #[cfg(test)]
-#[path = "../../../../../tests/unit/vector_bulk_build_contracts.rs"]
+#[path = "../../../../../tests/unit/vector_driver/bulk.rs"]
 mod contract_tests;

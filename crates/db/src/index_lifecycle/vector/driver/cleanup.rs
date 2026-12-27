@@ -1054,3 +1054,7 @@ pub(super) fn progressed_cleanup(
         CleanupEnd::Drop => IndexOperationProgress::VectorCleanup(progress),
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/vector_driver/cleanup.rs"]
+mod tests;

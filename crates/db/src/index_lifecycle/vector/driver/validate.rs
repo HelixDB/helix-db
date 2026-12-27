@@ -384,3 +384,7 @@ async fn validate_partition_metadata<D: Distance>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/vector_driver/validate.rs"]
+mod tests;

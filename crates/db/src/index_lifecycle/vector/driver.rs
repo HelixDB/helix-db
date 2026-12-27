@@ -724,5 +724,8 @@ fn progressed_build(stage: VectorBuildStage) -> IndexOperationStepResult {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/vector_driver_contracts.rs"]
-pub(super) mod driver_contracts;
+#[path = "../../../tests/unit/vector_driver/test_support.rs"]
+mod test_support;
+#[cfg(test)]
+#[path = "../../../tests/unit/vector_driver/driver.rs"]
+mod tests;
