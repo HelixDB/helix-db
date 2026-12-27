@@ -23,6 +23,7 @@ use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support;
+use crate::search::vector::VectorBuildSession;
 use crate::search::vector::{
     encode_item, CanonicalVectorDirectoryBackfillOutcome, Item, LegacyVectorValidationMode,
     LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
@@ -956,7 +957,7 @@ where
         .await
         .unwrap();
     session.restore_cache(identity, relink_cache);
-    session.flush_all(&measured).unwrap();
+    let _ = session.begin_entity(None).flush(&measured).unwrap();
     txn.rollback();
 
     // Growing beyond the current maximum covers metadata promotion, empty

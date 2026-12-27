@@ -23,7 +23,9 @@ use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::hnsw::mutation::{
     FreshVectorBuildProof, MutationOpCache, MutationScratch,
 };
+use crate::search::vector::hnsw::mutation::{InsertQuery, MutationContext};
 use crate::search::vector::storage::VectorRows;
+use crate::search::vector::VectorDimension;
 use crate::search::vector::{
     self, Candidate, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
     VectorGenerationIdentity,
@@ -220,19 +222,24 @@ async fn store_serially<D: Distance>(
     index.stage_create(&measured, config.clone()).await.unwrap();
     let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
     for (entity_id, vector, layer) in source {
-        index
-            .stage_known_fresh_at_layer_with_session(
+        let mut staging = session.begin_entity(None);
+        staging
+            .insert_known_fresh_at_layer(
+                index,
                 &measured,
                 *entity_id,
                 vector,
                 *layer,
                 FreshVectorBuildProof::for_test(),
-                &mut session,
             )
             .await
             .unwrap();
-        session.flush_all(&measured).unwrap();
-        session.admit_entity();
+        staging
+            .flush(&measured)
+            .unwrap()
+            .enforce_limits(&measured)
+            .unwrap()
+            .admit();
     }
     transaction.commit().await.unwrap();
 }
@@ -647,14 +654,18 @@ async fn a_serial_beam_enters_each_entry_point_once() {
             .unwrap();
             index
                 .search_layer_beam(
-                    measured,
-                    query,
+                    &mut MutationContext {
+                        txn: measured,
+                        cache: &mut cache,
+                        scratch: &mut MutationScratch::default(),
+                    },
+                    InsertQuery {
+                        node_id: 10,
+                        item: query,
+                    },
                     &entry_points,
                     0,
                     ef,
-                    10,
-                    &mut cache,
-                    &mut MutationScratch::default(),
                 )
                 .await
                 .unwrap()
@@ -1107,8 +1118,8 @@ fn a_layer_0_insert_starts_from_a_layer_1_beam_from_the_entry() {
         .descend(
             &graph.vectors.item(5),
             5,
-            0,
-            entry,
+            InsertDescent::new(0, entry.layer),
+            entry.node,
             &mut seeds,
             &mut Scratch::default(),
         )
@@ -1584,24 +1595,22 @@ async fn write_serially<D: Distance>(
     let measured = MeasuredVectorTransaction::new(&transaction);
     let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
     for write in writes {
+        let mut staging = session.begin_entity(None);
         match write {
-            SerialWrite::Upsert(entity, vector, layer) => index
-                .stage_upsert_at_layer_with_session(
-                    &measured,
-                    *entity,
-                    vector,
-                    *layer,
-                    &mut session,
-                )
+            SerialWrite::Upsert(entity, vector, layer) => staging
+                .upsert_at_layer(index, &measured, *entity, vector, *layer)
                 .await
                 .unwrap(),
-            SerialWrite::Delete(entity) => index
-                .stage_delete_with_build_session(&measured, *entity, &mut session)
-                .await
-                .unwrap(),
+            SerialWrite::Delete(entity) => {
+                staging.delete(index, &measured, *entity).await.unwrap();
+            }
         }
-        session.flush_all(&measured).unwrap();
-        session.admit_entity();
+        staging
+            .flush(&measured)
+            .unwrap()
+            .enforce_limits(&measured)
+            .unwrap()
+            .admit();
     }
     transaction.commit().await.unwrap();
 }

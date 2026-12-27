@@ -505,27 +505,25 @@ const CHANGES: [Change; 6] = [
 /// A node's namespace, vector, and layer.
 type Placement = (usize, [f32; 2], u16);
 
-/// One direct run's namespaces and planning state.
+/// One direct run's namespaces.
 struct Direct<D: Distance> {
     indexes: [vector::test_support::TestVectorIndex<D>; 2],
-    session: VectorBuildSession<D>,
-    budget: NonZeroU64,
 }
 
 impl<D: Distance> Direct<D> {
-    /// Upserts `node` into namespace `slot`, through the session unless the
-    /// planner is one-off.
+    /// Upserts `node` into namespace `slot`, through the session's `staging`
+    /// unless the planner is one-off.
     async fn upsert(
-        &mut self,
+        &self,
         write: &MeasuredVectorTransaction<'_>,
-        planner: Planner,
+        staging: &mut Option<vector::EntityStaging<'_, D>>,
         slot: usize,
         node: u64,
         (vector, layer): ([f32; 2], u16),
     ) {
         let index = &self.indexes[slot];
-        match planner {
-            Planner::OneOff => {
+        match staging {
+            None => {
                 crate::search::vector::test_support::upsert(
                     index,
                     write,
@@ -535,49 +533,37 @@ impl<D: Distance> Direct<D> {
                 )
                 .await
             }
-            Planner::Session | Planner::Discarding => {
-                index
-                    .stage_upsert_at_layer_with_session(
-                        write,
-                        node,
-                        &vector,
-                        layer,
-                        &mut self.session,
-                    )
+            Some(staging) => {
+                staging
+                    .upsert_at_layer(index, write, node, &vector, layer)
                     .await
             }
         }
         .unwrap();
     }
 
-    /// Deletes `node` from namespace `slot`, through the session unless the
-    /// planner is one-off.
+    /// Deletes `node` from namespace `slot`, through the session's `staging`
+    /// unless the planner is one-off.
     async fn remove(
-        &mut self,
+        &self,
         write: &MeasuredVectorTransaction<'_>,
-        planner: Planner,
+        staging: &mut Option<vector::EntityStaging<'_, D>>,
         slot: usize,
         node: u64,
     ) {
         let index = &self.indexes[slot];
-        match planner {
-            Planner::OneOff => {
-                crate::search::vector::test_support::delete(index, write, node).await
-            }
-            Planner::Session | Planner::Discarding => {
-                index
-                    .stage_delete_with_build_session(write, node, &mut self.session)
-                    .await
-            }
+        match staging {
+            None => crate::search::vector::test_support::delete(index, write, node).await,
+            Some(staging) => staging.delete(index, write, node).await,
         }
         .unwrap();
     }
 
     /// Plans `change` of `node`, returning its placement afterwards.
     async fn plan(
-        &mut self,
+        &self,
         write: &MeasuredVectorTransaction<'_>,
-        planner: Planner,
+        staging: &mut Option<vector::EntityStaging<'_, D>>,
         rng: &mut Rng,
         change: Change,
         node: u64,
@@ -587,36 +573,36 @@ impl<D: Distance> Direct<D> {
         let Some((slot, vector, layer)) = placed else {
             let slot = rng.below(2);
             if change == Change::UpsertAfterStaleRemoval {
-                self.remove(write, planner, 1 - slot, node).await;
+                self.remove(write, staging, 1 - slot, node).await;
             }
-            self.upsert(write, planner, slot, node, fresh).await;
+            self.upsert(write, staging, slot, node, fresh).await;
             return Some((slot, fresh.0, fresh.1));
         };
         match change {
             Change::Upsert | Change::UpsertAfterStaleRemoval => {
                 if change == Change::UpsertAfterStaleRemoval {
-                    self.remove(write, planner, 1 - slot, node).await;
+                    self.remove(write, staging, 1 - slot, node).await;
                 }
-                self.upsert(write, planner, slot, node, fresh).await;
+                self.upsert(write, staging, slot, node, fresh).await;
                 Some((slot, fresh.0, fresh.1))
             }
             Change::Replay => {
-                self.upsert(write, planner, slot, node, (vector, layer))
+                self.upsert(write, staging, slot, node, (vector, layer))
                     .await;
                 placed
             }
             Change::Delete => {
-                self.remove(write, planner, slot, node).await;
+                self.remove(write, staging, slot, node).await;
                 None
             }
             Change::Reinsert => {
-                self.remove(write, planner, slot, node).await;
-                self.upsert(write, planner, slot, node, fresh).await;
+                self.remove(write, staging, slot, node).await;
+                self.upsert(write, staging, slot, node, fresh).await;
                 Some((slot, fresh.0, fresh.1))
             }
             Change::Move => {
-                self.remove(write, planner, slot, node).await;
-                self.upsert(write, planner, 1 - slot, node, fresh).await;
+                self.remove(write, staging, slot, node).await;
+                self.upsert(write, staging, 1 - slot, node, fresh).await;
                 Some((1 - slot, fresh.0, fresh.1))
             }
         }
@@ -670,11 +656,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
         12 * 1024
     };
     let budget = NonZeroU64::new(budget).unwrap();
-    let mut direct = Direct {
-        indexes,
-        session: VectorBuildSession::new(budget),
-        budget,
-    };
+    let direct = Direct { indexes };
+    let mut session = VectorBuildSession::new(budget);
     let mut evictions = 0;
     let history = History::new();
     let mut placed = BTreeMap::<u64, Placement>::new();
@@ -693,22 +676,28 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             let node = rng.below(DIRECT_NODES) as u64;
             let change = CHANGES[rng.below(CHANGES.len())];
             let checkpoint = write.checkpoint();
+            let mut staging = (planner != Planner::OneOff).then(|| session.begin_entity(None));
             let next = direct
                 .plan(
                     &write,
-                    planner,
+                    &mut staging,
                     &mut rng,
                     change,
                     node,
                     placed.get(&node).copied(),
                 )
                 .await;
-            if planner != Planner::OneOff {
-                direct.session.flush_all(&write).unwrap();
-                direct.session.enforce_limits(&write).unwrap();
-            }
+            let settled = staging.map(|staging| {
+                staging
+                    .flush(&write)
+                    .unwrap()
+                    .enforce_limits(&write)
+                    .unwrap()
+            });
             if planner == Planner::Discarding && entity + 1 == entities {
-                direct.session.discard_entity();
+                settled
+                    .expect("a discarding planner plans through the session")
+                    .discard();
                 *applied.entry("discarded".to_string()).or_default() += 1;
                 break;
             }
@@ -717,8 +706,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
                 .unwrap()
                 .apply_to(&commit)
                 .unwrap();
-            if planner != Planner::OneOff {
-                direct.session.admit_entity();
+            if let Some(settled) = settled {
+                settled.admit();
             }
             let kind = match placed.get(&node) {
                 Some(_) => format!("{change:?} by {planner:?}"),
@@ -733,8 +722,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
         }
         commit.commit().await.unwrap();
         if planner == Planner::OneOff || rng.below(4) == 0 {
-            evictions += direct.session.stats().neighbor_evictions();
-            direct.session = VectorBuildSession::new(direct.budget);
+            evictions += session.stats().neighbor_evictions();
+            session = VectorBuildSession::new(budget);
         }
 
         let context = format!("{name}, attempt {attempt}");
@@ -774,7 +763,7 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             );
         }
     }
-    evictions += direct.session.stats().neighbor_evictions();
+    evictions += session.stats().neighbor_evictions();
     assert!(
         evictions == 0 || budget.get() < 1 << 20,
         "{name}: only the small budget evicts ({evictions} evictions)"

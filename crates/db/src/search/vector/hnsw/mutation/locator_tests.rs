@@ -918,13 +918,17 @@ async fn inserting_node_run<D: Distance>() {
             .unwrap();
         let descended = index
             .search_layer_greedy_for_mutation(
-                &measured,
-                &query,
+                &mut MutationContext {
+                    txn: &measured,
+                    cache: &mut cache,
+                    scratch: &mut MutationScratch::default(),
+                },
+                InsertQuery {
+                    node_id: GHOST,
+                    item: &query,
+                },
                 source,
                 layer,
-                GHOST,
-                &mut cache,
-                &mut MutationScratch::default(),
             )
             .await
             .unwrap();
@@ -939,13 +943,17 @@ async fn inserting_node_run<D: Distance>() {
     assert_ne!(
         index
             .search_layer_greedy_for_mutation(
-                &measured,
-                &query,
+                &mut MutationContext {
+                    txn: &measured,
+                    cache: &mut cache,
+                    scratch: &mut MutationScratch::default()
+                },
+                InsertQuery {
+                    node_id: target,
+                    item: &query
+                },
                 source,
-                layer,
-                target,
-                &mut cache,
-                &mut MutationScratch::default()
+                layer
             )
             .await
             .unwrap(),
