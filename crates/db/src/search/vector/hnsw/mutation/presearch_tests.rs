@@ -71,6 +71,7 @@ fn state(jobs: usize, window: usize) -> RunState {
 fn run(state: RunState) -> PresearchRun<Euclidean> {
     PresearchRun {
         run: Arc::new(state),
+        seam: VectorSeam::default(),
         workers: Vec::new(),
         changed: Arc::default(),
     }
@@ -115,7 +116,10 @@ fn only_a_replay_serves_distances_and_only_a_capture_keeps_them() {
     let BeamDistances::Capture(capture) = capture else {
         unreachable!("the fixture captures");
     };
-    let replay = BeamDistances::Replay(capture.memo);
+    let mut replay = BeamDistances::Replay {
+        memo: capture.memo,
+        lookups: [0, 0],
+    };
     assert_eq!(replay.memoized(1, 1), Some(0.5));
     assert_eq!(replay.memoized(0, 1), None, "a hit proves its own layer");
     assert_eq!(
@@ -124,6 +128,8 @@ fn only_a_replay_serves_distances_and_only_a_capture_keeps_them() {
         "a changed node is never shared"
     );
     assert!(!replay.cancelled());
+    assert_eq!(replay.replayed_lookups(), [1, 2], "one served, two lacked");
+    assert_eq!(compute.replayed_lookups(), [0, 0]);
 }
 
 #[test]

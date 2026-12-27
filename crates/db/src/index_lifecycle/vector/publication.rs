@@ -195,7 +195,7 @@ async fn stage_with_distance<D: Distance + 'static>(
     retain: VectorPublicationCheckpoint,
 ) -> Result<StagedEffects> {
     let planning = db.begin(IsolationLevel::Snapshot)?;
-    let recorder = VectorWriteRecorder::new();
+    let recorder = VectorWriteRecorder::with_seam(resources.planning_cache.seam().search().clone());
     let mut accounting =
         VectorBatchAccounting::reserving(limits, reserved.operations, reserved.bytes);
     let mut session = resources
@@ -272,14 +272,10 @@ async fn stage_with_distance<D: Distance + 'static>(
     if let Some(presearch) = presearch {
         presearch.finish(&mut session).await;
     }
-    #[cfg(test)]
-    {
-        let stats = session.stats();
-        resources.planning_cache.record_publication_planning(
-            recorder.reads(),
-            stats.item_evictions() + stats.neighbor_evictions() + stats.simhash_evictions(),
-        );
-    }
+    let stats = session.stats();
+    resources.planning_cache.seam().publication_evicted(
+        stats.item_evictions() + stats.neighbor_evictions() + stats.simhash_evictions(),
+    );
     let Some(staged) = NonZeroUsize::new(staged) else {
         return Ok(StagedEffects::NoneFits);
     };

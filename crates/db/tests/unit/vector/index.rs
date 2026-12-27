@@ -691,7 +691,10 @@ async fn run_row_contracts(db: &Db) {
 
     // A failed SimHash batch read crosses the cached resolver unchanged.
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&txn);
+    let measured = MeasuredVectorTransaction::with_seam(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     measured.fail_read_after(0);
     let mut unread = MutationOpCache::<Cosine>::default();
     assert!(index
@@ -813,7 +816,10 @@ where
         .with_m0(2)
         .with_ef_construction(8);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&txn);
+    let measured = MeasuredVectorTransaction::with_seam(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     measured.fail_read_after(0);
     assert!(index.stage_create(&measured, config.clone()).await.is_err());
     txn.rollback();
@@ -824,7 +830,10 @@ where
         .with_m0(4)
         .with_ef_construction(8);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&txn);
+    let measured = MeasuredVectorTransaction::with_seam(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     measured.fail_next_write();
     assert!(failed_index
         .stage_create(&measured, failed_config)

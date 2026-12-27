@@ -1741,70 +1741,54 @@ pub(super) async fn run_traversal_vector_prefilter() {
         })
         .collect::<Vec<_>>();
 
-    let mut beam_measurements = Vec::new();
-    for beam_scale in [
-        crate::search::vector::RestrictedBeamScale::Base,
-        crate::search::vector::RestrictedBeamScale::OneAndHalf,
-        crate::search::vector::RestrictedBeamScale::Double,
-    ] {
-        let _beam_guard = crate::search::vector::RestrictedBeamOverrideGuard::acquire(beam_scale);
-        let mut end_to_end_latencies = Vec::with_capacity(QUERY_COUNT);
-        let mut vector_increment_latencies = Vec::with_capacity(QUERY_COUNT);
-        let mut matched = 0_usize;
-        for (query_index, (query, exact)) in queries.iter().enumerate() {
-            let plan = traversal_prefilter_vector_plan("vector-candidate", query.clone());
-            let started = Instant::now();
-            let actual = projected_node_ids(
-                db.execute(&plan, context::ParamBindings::default())
-                    .await
-                    .expect("indexed one-hop restricted vector search succeeds"),
-            );
-            let end_to_end = started.elapsed();
-            end_to_end_latencies.push(end_to_end);
-            vector_increment_latencies
-                .push(end_to_end.saturating_sub(prefilter_latencies[query_index]));
-            assert_eq!(actual.len(), 10);
-            assert!(actual
-                .iter()
-                .all(|entity_id| prefilter_ids.contains(entity_id)));
-            matched = matched.saturating_add(
-                actual
-                    .iter()
-                    .filter(|entity_id| exact.contains(entity_id))
-                    .count(),
-            );
-        }
-        end_to_end_latencies.sort_unstable();
-        vector_increment_latencies.sort_unstable();
-        let end_to_end_p95 = end_to_end_latencies[percentile_index];
-        let vector_increment_p95 = vector_increment_latencies[percentile_index];
-        let recall = matched as f64 / (QUERY_COUNT * 10) as f64;
-        eprintln!(
-            "TRAVERSAL_VECTOR_PREFILTER dataset=dbpedia-openai3-large entities={TRAVERSAL_ENTITY_COUNT} dimension={TRAVERSAL_VECTOR_DIMENSION} m=16 m0=32 ef_construction=200 ef_search=100 filtered_beam={} filtered_beam_percent={} hop_count=1 prefilter_rows={TRAVERSAL_PREFILTER_COUNT} held_out_queries={QUERY_COUNT} recall_at_10={recall:.6} prefilter_p50_us={} prefilter_p95_us={} end_to_end_p50_us={} end_to_end_p95_us={} vector_increment_p95_us={}",
-            beam_scale.width(100),
-            beam_scale.percent(),
-            sorted_prefilter_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
-            prefilter_p95.as_micros(),
-            end_to_end_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
-            end_to_end_p95.as_micros(),
-            vector_increment_p95.as_micros(),
+    // The deployed filtered beam, at the request's base width of 100.
+    let mut end_to_end_latencies = Vec::with_capacity(QUERY_COUNT);
+    let mut vector_increment_latencies = Vec::with_capacity(QUERY_COUNT);
+    let mut matched = 0_usize;
+    for (query_index, (query, exact)) in queries.iter().enumerate() {
+        let plan = traversal_prefilter_vector_plan("vector-candidate", query.clone());
+        let started = Instant::now();
+        let actual = projected_node_ids(
+            db.execute(&plan, context::ParamBindings::default())
+                .await
+                .expect("indexed one-hop restricted vector search succeeds"),
         );
-        beam_measurements.push((beam_scale, recall, vector_increment_p95, end_to_end_p95));
-    }
-    let Some((selected_beam, _, _, _)) =
-        beam_measurements
+        let end_to_end = started.elapsed();
+        end_to_end_latencies.push(end_to_end);
+        vector_increment_latencies
+            .push(end_to_end.saturating_sub(prefilter_latencies[query_index]));
+        assert_eq!(actual.len(), 10);
+        assert!(actual
             .iter()
-            .find(|(_, recall, vector_p95, end_to_end_p95)| {
-                *recall >= 0.92
-                    && *vector_p95 <= Duration::from_millis(15)
-                    && *end_to_end_p95 <= Duration::from_millis(50)
-            })
-    else {
-        panic!("no filtered beam satisfied the DBpedia accuracy and latency gates");
-    };
+            .all(|entity_id| prefilter_ids.contains(entity_id)));
+        matched = matched.saturating_add(
+            actual
+                .iter()
+                .filter(|entity_id| exact.contains(entity_id))
+                .count(),
+        );
+    }
+    end_to_end_latencies.sort_unstable();
+    vector_increment_latencies.sort_unstable();
+    let end_to_end_p95 = end_to_end_latencies[percentile_index];
+    let vector_increment_p95 = vector_increment_latencies[percentile_index];
+    let recall = matched as f64 / (QUERY_COUNT * 10) as f64;
     eprintln!(
-        "TRAVERSAL_VECTOR_PREFILTER selected_filtered_beam={} recall_target=0.92 vector_p95_target_ms=15 end_to_end_p95_target_ms=50",
-        selected_beam.width(100),
+        "TRAVERSAL_VECTOR_PREFILTER dataset=dbpedia-openai3-large entities={TRAVERSAL_ENTITY_COUNT} dimension={TRAVERSAL_VECTOR_DIMENSION} m=16 m0=32 ef_construction=200 ef_search=100 filtered_beam={} filtered_beam_percent={} hop_count=1 prefilter_rows={TRAVERSAL_PREFILTER_COUNT} held_out_queries={QUERY_COUNT} recall_at_10={recall:.6} prefilter_p50_us={} prefilter_p95_us={} end_to_end_p50_us={} end_to_end_p95_us={} vector_increment_p95_us={}",
+        // At the base width of 100, the beam's width is its percent.
+        crate::search::vector::FILTERED_BEAM_PERCENT,
+        crate::search::vector::FILTERED_BEAM_PERCENT,
+        sorted_prefilter_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
+        prefilter_p95.as_micros(),
+        end_to_end_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
+        end_to_end_p95.as_micros(),
+        vector_increment_p95.as_micros(),
+    );
+    assert!(
+        recall >= 0.92
+            && vector_increment_p95 <= Duration::from_millis(15)
+            && end_to_end_p95 <= Duration::from_millis(50),
+        "the deployed filtered beam misses the DBpedia accuracy and latency gates"
     );
     db.close()
         .await

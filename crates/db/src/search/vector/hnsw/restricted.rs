@@ -10,14 +10,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(any(test, feature = "production-scale"))]
 use std::future::Future;
-#[cfg(feature = "production-scale")]
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(any(test, feature = "production-scale"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use futures::future::try_join_all;
-#[cfg(any(test, feature = "production-scale"))]
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 use slatedb::DbReadOps;
@@ -65,7 +61,8 @@ const FRONTIER_BATCH_SIZE: usize = 16;
 /// floor and keep layer-zero row reads proportional to useful work; rounds that
 /// fall short double the batch they expanded (see [`BridgeBatchSize`]).
 const BRIDGE_BATCH_SIZE: usize = 32;
-const FILTERED_BEAM_PERCENT: usize = 150;
+/// Width of the filtered beam, in percent of the request's base beam width.
+pub(crate) const FILTERED_BEAM_PERCENT: usize = 150;
 const FILTERED_BEAM_PERCENT_DENOMINATOR: usize = 100;
 const FILTERED_SAMPLED_SEEDS: usize = 64;
 const FILTERED_DIRECTORY_SEEDS: usize = 256;
@@ -84,70 +81,6 @@ const BRIDGE_HOP_PENALTY_BITS: u32 = 1;
 /// Inherited rank when the discovering row has no known rank (uncorrelated).
 const BRIDGE_UNKNOWN_HAMMING: u32 = (SIMHASH_BITS / 2) as u32;
 const FILTERED_VECTOR_PAYLOAD_LIMIT: usize = MAX_RESTRICTED_RESULT_COUNT;
-
-#[cfg(feature = "production-scale")]
-static FILTERED_BEAM_PERCENT_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-
-/// Closed benchmark-only choices for comparing the deployed restricted beam.
-#[cfg(feature = "production-scale")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RestrictedBeamScale {
-    Base,
-    OneAndHalf,
-    Double,
-}
-
-#[cfg(feature = "production-scale")]
-impl RestrictedBeamScale {
-    pub(crate) const fn percent(self) -> usize {
-        match self {
-            Self::Base => 100,
-            Self::OneAndHalf => 150,
-            Self::Double => 200,
-        }
-    }
-
-    pub(crate) const fn width(self, base_ef: usize) -> usize {
-        base_ef.saturating_mul(self.percent()) / FILTERED_BEAM_PERCENT_DENOMINATOR
-    }
-}
-
-/// Exclusive process-local override used only by production-scale benchmarks.
-#[cfg(feature = "production-scale")]
-pub(crate) struct RestrictedBeamOverrideGuard {
-    scale: RestrictedBeamScale,
-}
-
-#[cfg(feature = "production-scale")]
-impl RestrictedBeamOverrideGuard {
-    pub(crate) fn acquire(scale: RestrictedBeamScale) -> Self {
-        FILTERED_BEAM_PERCENT_OVERRIDE
-            .compare_exchange(0, scale.percent(), Ordering::AcqRel, Ordering::Acquire)
-            .expect("only one restricted beam benchmark override may be active");
-        Self { scale }
-    }
-}
-
-#[cfg(feature = "production-scale")]
-impl Drop for RestrictedBeamOverrideGuard {
-    fn drop(&mut self) {
-        FILTERED_BEAM_PERCENT_OVERRIDE
-            .compare_exchange(self.scale.percent(), 0, Ordering::AcqRel, Ordering::Acquire)
-            .expect("restricted beam benchmark guard owns the active override");
-    }
-}
-
-/// The filtered beam percent a request's restricted search uses.
-pub(in crate::search::vector) fn effective_filtered_beam_percent() -> usize {
-    #[cfg(feature = "production-scale")]
-    {
-        let percent = FILTERED_BEAM_PERCENT_OVERRIDE.load(Ordering::Acquire);
-        if percent > 0 {
-            return percent;
-        }
-    }
-    FILTERED_BEAM_PERCENT
-}
 
 /// Restricted-search execution selected by exact candidate cardinality and bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +130,11 @@ pub(crate) struct RestrictedSearchStats {
     pub(crate) distance_computations: usize,
 }
 
-#[cfg(any(test, feature = "production-scale"))]
 tokio::task_local! {
+    /// Where `observe_restricted_search` collects the counters of the
+    /// restricted searches its future runs. Outside such a scope, which only
+    /// tests and production-scale benchmarks open, recording is one
+    /// task-local lookup that finds nothing.
     static RESTRICTED_SEARCH_OBSERVER: Arc<Mutex<Option<RestrictedSearchStats>>>;
 }
 
@@ -218,7 +154,6 @@ where
     (output, stats)
 }
 
-#[cfg(any(test, feature = "production-scale"))]
 fn record_restricted_search(stats: &RestrictedSearchStats) {
     let _ = RESTRICTED_SEARCH_OBSERVER.try_with(|observation| {
         *observation.lock() = Some(stats.clone());
@@ -737,7 +672,7 @@ impl<D: Distance> VectorIndex<D> {
                 query,
                 params,
                 allowed,
-                effective_filtered_beam_percent(),
+                FILTERED_BEAM_PERCENT,
             )
             .await?;
         tracing::debug!(
@@ -757,7 +692,6 @@ impl<D: Distance> VectorIndex<D> {
             vector_bytes = stats.vector_bytes,
             "restricted vector search"
         );
-        #[cfg(any(test, feature = "production-scale"))]
         record_restricted_search(&stats);
         Ok(results)
     }

@@ -466,6 +466,7 @@ use crate::index_lifecycle::label_source::{self, LabelRead, LabelSource};
 use crate::index_lifecycle::outbox::{
     self, CommittedStepState, IndexOperationStepResult, StepCounters, VectorPlanningUsage,
 };
+use crate::index_lifecycle::vector::seam::VectorDriverSeam;
 use crate::index_lifecycle::vector::VectorIndexedDocument;
 use crate::index_lifecycle::worker::IndexWorkerWakeHandle;
 use crate::index_lifecycle::{
@@ -632,38 +633,32 @@ pub(crate) struct VectorBuildReports {
     /// applied and the durable record equal off that stage, the durable one
     /// may still be at it.
     bulk_stage: parking_lot::Mutex<VecDeque<(IndexOperationId, u64)>>,
-    /// Where a test stops status reads ([`Self::before_status_records`]).
-    #[cfg(test)]
-    pub(crate) status_gate: parking_lot::Mutex<Option<Arc<StatusGate>>>,
-}
-
-/// A test's hold on status reads, between their first look at the sightings
-/// and their read of the operation's records.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct StatusGate {
-    /// One permit for each status read that has reached the gate.
-    pub(crate) arrived: tokio::sync::Semaphore,
-    /// One permit lets one status read through.
-    pub(crate) open: tokio::sync::Semaphore,
+    /// The seam of the driver whose builds these are.
+    seam: VectorDriverSeam,
 }
 
 impl VectorBuildReports {
-    /// Stops a status read at the gate a test set, until the test lets it
-    /// through: steps the worker takes meanwhile happen between the two
-    /// looks at the sightings.
-    #[cfg(test)]
+    /// Reports of the builds of the driver `seam` belongs to.
+    fn with_seam(seam: VectorDriverSeam) -> Self {
+        Self {
+            recent: parking_lot::Mutex::default(),
+            active: parking_lot::Mutex::default(),
+            bulk_stage: parking_lot::Mutex::default(),
+            seam,
+        }
+    }
+
+    /// Where a status read stops, if a test gates status reads, between its
+    /// first look at the sightings and its read of the operation's records
+    /// ([`VectorDriverSeam::before_status_records`]).
     pub(crate) async fn before_status_records(&self) {
-        let gate = self.status_gate.lock().clone();
-        let Some(gate) = gate else {
-            return;
-        };
-        gate.arrived.add_permits(1);
-        gate.open
-            .acquire()
-            .await
-            .expect("the status gate stays open")
-            .forget();
+        self.seam.before_status_records().await;
+    }
+
+    /// The seam of the driver whose builds these are.
+    #[cfg(test)]
+    pub(crate) fn seam(&self) -> &VectorDriverSeam {
+        &self.seam
     }
 
     /// Path the latest scan of `operation_id` in this process took.
@@ -778,18 +773,16 @@ impl VectorBuildReports {
 pub(super) struct Parking {
     parked: parking_lot::Mutex<HashMap<IndexOperationId, Instant>>,
     worker: IndexWorkerWakeHandle,
-    /// What a test runs at the moment every parked operation is woken.
-    #[cfg(test)]
-    woken: parking_lot::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Told each time every parked operation is woken.
+    seam: VectorDriverSeam,
 }
 
 impl Parking {
-    fn new(worker: IndexWorkerWakeHandle) -> Self {
+    fn new(worker: IndexWorkerWakeHandle, seam: VectorDriverSeam) -> Self {
         Self {
             parked: parking_lot::Mutex::new(HashMap::new()),
             worker,
-            #[cfg(test)]
-            woken: parking_lot::Mutex::new(None),
+            seam,
         }
     }
 
@@ -827,11 +820,7 @@ impl Parking {
         }
         parked.clear();
         drop(parked);
-        #[cfg(test)]
-        match &*self.woken.lock() {
-            None => {}
-            Some(woken) => woken(),
-        }
+        self.seam.bulk_builds_woken();
         self.worker.wake();
     }
 }
@@ -883,45 +872,35 @@ enum WriteAhead {
     Windowed,
 }
 
-/// Where the memory figures of the process come from.
+/// Where the memory figures of the process come from: the process's own,
+/// its cgroup or machine ceiling and its resident anonymous memory, unless a
+/// test fixed them on the driver's seam
+/// ([`VectorDriverSeam::fixed_host_memory`]).
 #[derive(Debug, Clone)]
-enum HostMemory {
-    /// The process's own: its cgroup or machine ceiling and its resident
-    /// anonymous memory.
-    Process,
-    /// Figures a test sets.
-    #[cfg(test)]
-    Fixed {
-        ceiling: Option<u64>,
-        resident: Arc<AtomicU64>,
-    },
-}
+struct HostMemory(VectorDriverSeam);
 
 impl HostMemory {
     fn ceiling(&self) -> Option<u64> {
-        match self {
-            Self::Process => config::memory_ceiling_bytes(),
-            #[cfg(test)]
-            Self::Fixed { ceiling, .. } => *ceiling,
-        }
+        self.0
+            .fixed_host_memory()
+            .map_or_else(config::memory_ceiling_bytes, |(ceiling, _)| ceiling)
     }
 
     fn resident(&self) -> Option<u64> {
-        match self {
-            Self::Process => config::resident_anonymous_bytes(),
-            #[cfg(test)]
-            Self::Fixed { resident, .. } => Some(resident.load(Ordering::Relaxed)),
-        }
+        self.0
+            .fixed_host_memory()
+            .map_or_else(config::resident_anonymous_bytes, |(_, resident)| {
+                Some(resident)
+            })
     }
 
     /// Least time between two looks at the resident memory that the steps
-    /// of running builds ask for ([`BuildMemory::observe`]).
+    /// of running builds ask for ([`BuildMemory::observe`]): none for fixed
+    /// figures, which a test changes between steps.
     fn observe_every(&self) -> Duration {
-        match self {
-            Self::Process => OBSERVE_EVERY,
-            #[cfg(test)]
-            Self::Fixed { .. } => Duration::ZERO,
-        }
+        self.0
+            .fixed_host_memory()
+            .map_or(OBSERVE_EVERY, |_| Duration::ZERO)
     }
 }
 
@@ -1691,13 +1670,8 @@ pub(super) struct BulkBuilds {
     unlink: UnlinkBounds,
     reports: Arc<VectorBuildReports>,
     parking: Arc<Parking>,
-    #[cfg(test)]
-    faults: Arc<TestFaults>,
-    /// Steps that found their build waiting. A test cannot tell one from a
-    /// step that ran by looking for the parked operation afterwards: what
-    /// the build waited for may have woken it by then.
-    #[cfg(test)]
-    parked_steps: AtomicU64,
+    /// The seam of the driver these builds belong to.
+    seam: VectorDriverSeam,
 }
 
 impl BulkBuilds {
@@ -1705,14 +1679,15 @@ impl BulkBuilds {
     /// the process hold ([`crate::config::DbConfig::configured_memory_bytes`]),
     /// and `write_buffer_bytes` the part of it that is SlateDB's
     /// `max_unflushed_bytes`. `worker` wakes the lifecycle worker when a
-    /// build that waited can step again.
+    /// build that waited can step again, and `seam` is the driver's.
     pub(super) fn new(
         tuning: VectorBulkBuildTuning,
         configured_memory_bytes: u64,
         write_buffer_bytes: u64,
         worker: IndexWorkerWakeHandle,
+        seam: VectorDriverSeam,
     ) -> Self {
-        let parking = Arc::new(Parking::new(worker));
+        let parking = Arc::new(Parking::new(worker, seam.clone()));
         Self {
             tuning,
             builds: parking_lot::Mutex::new(HashMap::new()),
@@ -1720,7 +1695,7 @@ impl BulkBuilds {
                 policy: tuning.memory(),
                 configured_bytes: configured_memory_bytes,
                 write_buffer_bytes,
-                host: HostMemory::Process,
+                host: HostMemory(seam.clone()),
                 ledger: parking_lot::Mutex::new(Ledger::default()),
                 parking: Arc::clone(&parking),
             }),
@@ -1735,12 +1710,9 @@ impl BulkBuilds {
                 step_time: UNLINK_STEP_TIME,
                 judged_after: UNLINKS_BEFORE_JUDGING,
             },
-            reports: Arc::new(VectorBuildReports::default()),
+            reports: Arc::new(VectorBuildReports::with_seam(seam.clone())),
             parking,
-            #[cfg(test)]
-            faults: Arc::default(),
-            #[cfg(test)]
-            parked_steps: AtomicU64::new(0),
+            seam,
         }
     }
 
@@ -1767,13 +1739,6 @@ impl BulkBuilds {
     #[cfg(test)]
     pub(super) fn reserved_bytes(&self) -> u64 {
         self.memory.reserved()
-    }
-
-    /// Holds the construction thread of every later pass 2 until its build
-    /// is cancelled.
-    #[cfg(test)]
-    pub(super) fn hold_linking_until_cancelled(&self) {
-        self.faults.hold_linking.store(true, Ordering::Relaxed);
     }
 
     /// Forgets every build ([`Self::forget`]): each drops its graph and its
@@ -1817,8 +1782,7 @@ impl BulkBuilds {
         self.reports.publish(operation_id, state.activity());
         match stepped {
             Ok(Stepped::Parked) => {
-                #[cfg(test)]
-                self.parked_steps.fetch_add(1, Ordering::Relaxed);
+                self.seam.bulk_step_parked();
                 Ok(ScanOutcome::Bulk(Box::new(waiting(step))))
             }
             Ok(Stepped::Ran(outcome)) => {
@@ -1869,8 +1833,7 @@ impl BulkBuilds {
                     StoredScan::Bulk(stored) => {
                         let discarded =
                             discard::<D>(step, stored, *physical_index_id, resume.as_ref()).await;
-                        #[cfg(test)]
-                        let discarded = self.faults.discard_fault().map_or(discarded, Err);
+                        let discarded = self.seam.bulk_discard_fault().map_or(discarded, Err);
                         match discarded {
                             Ok(Some(result)) => return ran(result),
                             // A build whose rows cannot be deleted cannot
@@ -1952,8 +1915,7 @@ impl BulkBuilds {
                     // attempt as it is, to start at the next step; any other
                     // failure is the attempt's.
                     let flushed = step.db.flush().await.map_err(HelixDbError::from);
-                    #[cfg(test)]
-                    let flushed = self.faults.flush_fault().map_or(flushed, Err);
+                    let flushed = self.seam.bulk_flush_fault().map_or(flushed, Err);
                     match flushed {
                         Ok(()) => {}
                         Err(error) if !blocks(&error) => return Err(error),
@@ -2028,8 +1990,7 @@ impl BulkBuilds {
                         Ok(Prepared::Serial(reason)) => Ok(self.serial(operation_id, reason)),
                         Ok(Prepared::Blocked { key, entity_id }) => {
                             let blocker = source_blocker(step, &key, entity_id).await;
-                            #[cfg(test)]
-                            let blocker = self.faults.row_read_fault().map_or(blocker, Err);
+                            let blocker = self.seam.bulk_row_read_fault().map_or(blocker, Err);
                             let pending = match blocker {
                                 Ok(blocker) => Ok(blocker.is_some()),
                                 // The row cannot be read for now. The block
@@ -2172,8 +2133,7 @@ impl BulkBuilds {
                     // would start another attempt.
                     let row = match blocking {
                         Blocking::Row { key, .. } => {
-                            #[cfg(test)]
-                            self.faults.row_read_fault().map_or(Ok(()), Err)?;
+                            self.seam.bulk_row_read_fault().map_or(Ok(()), Err)?;
                             step.transaction.get(&*key).await?
                         }
                         Blocking::Unconditional(_) | Blocking::Failure(_) => None,
@@ -2273,8 +2233,7 @@ impl BulkBuilds {
         use futures::FutureExt;
         let started = Instant::now();
         let stepped = std::panic::AssertUnwindSafe(async {
-            #[cfg(test)]
-            self.faults.before_write();
+            self.seam.before_bulk_write();
             write_step(step, graph, writing).await
         })
         .catch_unwind()
@@ -2624,12 +2583,7 @@ impl BulkBuilds {
         let parameters = BulkParameters::try_from_config(&config)?;
         // The label's members now, in the snapshot the attempt would read:
         // exactly the rows its memory is reserved for.
-        let source = step.source(self.read_run).await?;
-        #[cfg(test)]
-        let source = Source {
-            faults: Arc::clone(&self.faults),
-            ..source
-        };
+        let source = step.source(self.read_run, &self.seam).await?;
         let rows = source.members.len();
         // A source too small for a bulk build is found out before the build
         // waits for a turn or for memory, so it never queues behind another.
@@ -2788,7 +2742,7 @@ impl ScanStep<'_> {
     /// committed, so every later write to a row of theirs has a queued
     /// operation. The snapshot is dropped with this call: the rows are read
     /// later, each run under a snapshot of its own ([`SourceRows`]).
-    async fn source(&self, read_run: ReadRun) -> Result<Source> {
+    async fn source(&self, read_run: ReadRun, seam: &VectorDriverSeam) -> Result<Source> {
         let kind = self.definition.element_kind();
         let upper = label_source::upper_id(self.scope, kind, self.stored.progress())?;
         let snapshot = self.db.begin(IsolationLevel::Snapshot)?;
@@ -2814,8 +2768,7 @@ impl ScanStep<'_> {
             members,
             max_input_bytes: self.limits.max_input_bytes().get(),
             read_run,
-            #[cfg(test)]
-            faults: Arc::default(),
+            seam: seam.clone(),
         })
     }
 
@@ -2988,104 +2941,8 @@ struct Source {
     members: roaring::RoaringTreemap,
     max_input_bytes: u64,
     read_run: ReadRun,
-    #[cfg(test)]
-    faults: Arc<TestFaults>,
-}
-
-/// Failures and pauses a test puts into the passes of a driver's builds.
-#[cfg(test)]
-#[derive(Default)]
-struct TestFaults {
-    /// Pass-1 runs that fail, before they read, with an error the outbox
-    /// retries.
-    read: std::sync::atomic::AtomicUsize,
-    /// Pass-1 runs that fail, before they read, with an error that would
-    /// block the operation, before any of `read`.
-    read_blocked: std::sync::atomic::AtomicUsize,
-    /// Permits pass-1 runs take before they read, one each: a test that
-    /// sets it lets runs through one at a time.
-    read_gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
-    /// Uploads of an attempt's count that fail with an error that would
-    /// block the operation.
-    flush: std::sync::atomic::AtomicUsize,
-    /// Uploads of an attempt's count that fail with an error the outbox
-    /// retries, before any of `flush`.
-    flush_retried: std::sync::atomic::AtomicUsize,
-    /// Steps that delete a partly written graph and fail with an error the
-    /// outbox retries.
-    discard: std::sync::atomic::AtomicUsize,
-    /// Reads of a row that blocks a build that fail with an error the
-    /// outbox retries.
-    row_read: std::sync::atomic::AtomicUsize,
-    /// Pass-3 steps that panic before they read.
-    write_panics: std::sync::atomic::AtomicUsize,
-    /// Runs read, by the probe and by pass 1.
-    runs: std::sync::atomic::AtomicUsize,
-    /// Whether pass 2 holds its construction thread, before it links
-    /// anything, until the build is cancelled.
-    hold_linking: AtomicBool,
-}
-
-#[cfg(test)]
-impl TestFaults {
-    /// Takes one of `faults`, if any is left.
-    fn take(faults: &std::sync::atomic::AtomicUsize) -> bool {
-        faults
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |faults| {
-                faults.checked_sub(1)
-            })
-            .is_ok()
-    }
-
-    /// Waits for the run's permit, then fails the run if a fault is set.
-    async fn before_read(&self) -> Result<()> {
-        self.runs.fetch_add(1, Ordering::Relaxed);
-        let gate = self.read_gate.lock().clone();
-        match gate {
-            None => {}
-            Some(gate) => gate
-                .acquire()
-                .await
-                .expect("the read gate stays open")
-                .forget(),
-        }
-        Self::take(&self.read_blocked)
-            .then(|| HelixDbError::InvariantViolation("injected pass-1 read fault".to_string()))
-            .or_else(|| {
-                Self::take(&self.read).then(|| {
-                    HelixDbError::TransactionConflict("injected pass-1 read fault".to_string())
-                })
-            })
-            .map_or(Ok(()), Err)
-    }
-
-    /// The failure of the next step that deletes a partly written graph, if
-    /// one is set.
-    fn discard_fault(&self) -> Option<HelixDbError> {
-        Self::take(&self.discard)
-            .then(|| HelixDbError::TransactionConflict("injected discard fault".to_string()))
-    }
-
-    /// The failure of the next read of a blocking row, if one is set.
-    fn row_read_fault(&self) -> Option<HelixDbError> {
-        Self::take(&self.row_read)
-            .then(|| HelixDbError::TransactionConflict("injected row read fault".to_string()))
-    }
-
-    /// Panics if a pass-3 panic is set.
-    fn before_write(&self) {
-        assert!(!Self::take(&self.write_panics), "injected pass-3 panic");
-    }
-
-    /// The failure of the next upload of an attempt's count, if one is set.
-    fn flush_fault(&self) -> Option<HelixDbError> {
-        Self::take(&self.flush_retried)
-            .then(|| HelixDbError::TransactionConflict("injected flush fault".to_string()))
-            .or_else(|| {
-                Self::take(&self.flush)
-                    .then(|| HelixDbError::InvariantViolation("injected flush fault".to_string()))
-            })
-    }
+    /// The seam of the driver whose build reads this source.
+    seam: VectorDriverSeam,
 }
 
 /// What one run of a pass-1 read came to.
@@ -3177,8 +3034,7 @@ impl Source {
     /// the member set: its node is stored only if pass 3 still finds the
     /// vector this read (see "Source changes" in the module documentation).
     async fn read(&self, taken: Vec<u64>, more: bool, bytes: u64) -> Result<Run> {
-        #[cfg(test)]
-        self.faults.before_read().await?;
+        self.seam.before_bulk_read().await?;
         let snapshot = self.db.begin(IsolationLevel::Snapshot)?;
         let mut run = LabelSource::over(
             &snapshot,
@@ -3425,8 +3281,7 @@ async fn prepare<D: Distance>(
     }
     drop(rows);
     let operation_id = source.operation_id;
-    #[cfg(test)]
-    let hold_linking = source.faults.hold_linking.load(Ordering::Relaxed);
+    let hold_linking = source.seam.holds_bulk_linking();
     drop(source);
     // Only a source too large to count before it was read gets here with
     // fewer vectors than a bulk build is started for.
@@ -3458,7 +3313,7 @@ async fn prepare<D: Distance>(
     std::thread::Builder::new()
         .name("vector-bulk-build".to_string())
         .spawn(move || {
-            #[cfg(test)]
+            // Held only by a test, so it can act while pass 2 is running.
             while hold_linking && !cancelled.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }

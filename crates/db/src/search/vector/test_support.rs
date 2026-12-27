@@ -16,9 +16,7 @@ use crate::error::HelixDbError;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::mutation::{FreshVectorBuildProof, VectorInsertContract};
-use crate::search::vector::hnsw::restricted::{
-    effective_filtered_beam_percent, RestrictedSearchStats,
-};
+use crate::search::vector::hnsw::restricted::{RestrictedSearchStats, FILTERED_BEAM_PERCENT};
 use crate::search::vector::hnsw::search::{SearchObserver, SearchSession};
 use crate::search::vector::{
     generation, MeasuredVectorTransaction, ProvenVectorMetadata, RestrictedVectorCandidates,
@@ -271,7 +269,7 @@ impl<D: Distance> TestVectorIndex<D> {
                 query,
                 params,
                 allowed,
-                effective_filtered_beam_percent(),
+                FILTERED_BEAM_PERCENT,
             )
             .await
     }

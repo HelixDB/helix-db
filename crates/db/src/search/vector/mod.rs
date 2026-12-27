@@ -90,6 +90,7 @@ mod primitive_tests;
 #[path = "../../../tests/unit/vector/read_fault.rs"]
 pub(crate) mod read_fault;
 mod result;
+pub(crate) mod seam;
 pub mod simhash;
 pub mod spaces;
 mod storage;
@@ -163,20 +164,13 @@ pub(crate) use hnsw::mutation::{
     default_presearch_workers, shrink_off_executor, DistanceMemo, EntityStaging, PresearchJob,
     PresearchRun, VectorBuildSession, VectorBuildSessionStats,
 };
-#[cfg(test)]
-pub(crate) use hnsw::mutation::{
-    AWAIT_WORKERS, DISCARDED_ENTITIES, MEMOIZED_LOOKUPS, PRESEARCH_START_FAILS, REPLACE_REPLAYS,
-    REPLAYED_LOOKUPS,
-};
 #[cfg(any(test, feature = "production-scale"))]
 pub(crate) use hnsw::restricted::observe_restricted_search;
 #[cfg(any(test, feature = "production-scale"))]
 pub use hnsw::restricted::RestrictedSearchStrategy;
 pub(crate) use hnsw::restricted::RestrictedVectorCandidates;
 #[cfg(feature = "production-scale")]
-pub(crate) use hnsw::restricted::{
-    RestrictedBeamOverrideGuard, RestrictedBeamScale, RestrictedSearchTermination,
-};
+pub(crate) use hnsw::restricted::{RestrictedSearchTermination, FILTERED_BEAM_PERCENT};
 pub(crate) use hnsw::search::score_exact_in_memory;
 pub use item::Item;
 pub use parameters::{

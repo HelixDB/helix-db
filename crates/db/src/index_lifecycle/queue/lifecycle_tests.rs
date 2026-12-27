@@ -716,7 +716,6 @@ async fn a_status_reports_the_bulk_stage_until_leaving_it_is_durable() {
 /// release that cannot open the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
-    use crate::index_lifecycle::vector::StatusGate;
     use helix_db_testkit::gated_wal::GatedWalStore;
     const BOUND: Duration = Duration::from_secs(60);
 
@@ -748,20 +747,15 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
     assert_eq!(reports.bulk_stage_sightings(id), None);
 
     // A status takes its first look at the sightings and stops there.
-    let gate = Arc::new(StatusGate {
-        arrived: tokio::sync::Semaphore::new(0),
-        open: tokio::sync::Semaphore::new(0),
-    });
-    *reports.status_gate.lock() = Some(Arc::clone(&gate));
+    let gate = reports.seam();
+    gate.gate_status_reads(true);
     let reported = tokio::spawn({
         let (db, operation) = (Arc::clone(&db), operation.clone());
         async move { status(&db, &operation).await }
     });
-    tokio::time::timeout(BOUND, gate.arrived.acquire())
+    tokio::time::timeout(BOUND, gate.status_read_arrived())
         .await
-        .expect("the status reaches its first look")
-        .unwrap()
-        .forget();
+        .expect("the status reaches its first look");
 
     // Meanwhile the build's steps leave the bulk stage, and none uploads.
     store.hold();
@@ -788,7 +782,7 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
     }
 
     // The status reads the records now, and reports what is stored.
-    gate.open.add_permits(1);
+    gate.open_status_read();
     let reported = tokio::time::timeout(BOUND, reported)
         .await
         .expect("the status ends")
@@ -799,7 +793,7 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
         serde_json::json!({"path": "bulk"})
     );
 
-    *reports.status_gate.lock() = None;
+    gate.gate_status_reads(false);
     store.release();
     assert_eq!(wait_terminal(&db, &operation).await, "succeeded");
     status(&db, &operation).await;
@@ -1700,12 +1694,14 @@ async fn build_then_drain_places_every_node_as_the_unskipped_run_does() {
 
         let target = target(&db, QueueFamily::Vector).await;
         if replace {
-            crate::search::vector::REPLACE_REPLAYS
-                .scope((), drain(&db, target))
-                .await;
-        } else {
-            drain(&db, target).await;
+            db.index_queue_publisher()
+                .expect("the writer runs a publisher")
+                .planning_cache()
+                .seam()
+                .search()
+                .set_exact_replay(crate::search::vector::seam::ExactReplay::Replace);
         }
+        drain(&db, target).await;
         assert!(queue(&db, QueueFamily::Vector).await.is_none());
         for consistency in [SearchConsistency::Strong, SearchConsistency::Eventual] {
             assert_exact_vectors(&db, &state, consistency).await;

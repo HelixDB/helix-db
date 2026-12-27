@@ -59,7 +59,6 @@ use super::mutation::{ItemBatch, MutationOpCache};
 use super::neighbor_set::{NeighborDegreeLimit, NeighborSet};
 #[cfg(test)]
 use super::randomness::ScriptedLayerSelectorError;
-use super::randomness::{LayerSelector, SearchRandomness};
 #[cfg(test)]
 use super::search;
 use super::search::{SearchObserver, SearchSession};
@@ -136,10 +135,9 @@ pub(crate) struct VectorIndex<D: Distance> {
     simhash_cache: OnceLock<SimHashCache>,
     /// Complete shared-cache capability for this handle.
     memory_access: VectorMemoryAccess,
-    /// Layer policy owned by this index handle.
-    layer_selector: LayerSelector,
-    /// Factory for query-local sampling state.
-    search_randomness: SearchRandomness,
+    /// Where a test scripts this handle's insertion layers and search seeds;
+    /// unarmed, layers are drawn and seeds derived from each query.
+    seam: crate::search::vector::seam::VectorSeam,
     /// Phantom data to hold the distance type
     _phantom: PhantomData<D>,
 }
@@ -162,8 +160,7 @@ impl<D: Distance> VectorIndex<D> {
             simhash_directory_enabled: handle.has_simhash_directory(),
             simhash_cache: OnceLock::new(),
             memory_access: VectorMemoryAccess::uncached(),
-            layer_selector: LayerSelector::random(),
-            search_randomness: SearchRandomness::QueryDerived,
+            seam: crate::search::vector::seam::VectorSeam::default(),
             _phantom: PhantomData,
         }
     }
@@ -212,24 +209,30 @@ impl<D: Distance> VectorIndex<D> {
 
     /// Selects the HNSW layer for one mutation when no replay layer was supplied.
     ///
-    /// The façade owns the configured selector, while the mutation module owns
-    /// graph insertion. Keeping selection behind this method avoids exposing
-    /// mutable randomness state across the module boundary.
+    /// Draws from the process RNG unless a test scripted the handle's layers.
+    /// The mutation module owns graph insertion; keeping selection behind
+    /// this method avoids exposing randomness state across the boundary.
     pub(in crate::search::vector) fn select_mutation_layer(&self, level_multiplier: f32) -> u16 {
-        self.layer_selector.select(level_multiplier)
+        self.seam.scripted_layer().unwrap_or_else(|| {
+            crate::search::vector::select_layer(level_multiplier, &mut rand::rng())
+        })
     }
 
     /// Starts isolated sampling state for one layer-zero search.
     ///
-    /// The handle retains the configured seed policy while `search.rs` owns all
-    /// mutable query-local randomness and traversal decisions.
+    /// Seeded from the query unless a test fixed the handle's seed, while
+    /// `search.rs` owns all mutable query-local randomness and traversal
+    /// decisions.
     pub(in crate::search::vector) fn start_search_randomness(
         &self,
         query_simhash: &crate::search::vector::SimHash,
         entry_point: NodeId,
         ef: usize,
     ) -> super::randomness::SearchSession {
-        self.search_randomness.start(query_simhash, entry_point, ef)
+        match self.seam.search_seed() {
+            Some(seed) => super::randomness::SearchSession::seeded(seed),
+            None => super::randomness::SearchSession::for_query(query_simhash, entry_point, ef),
+        }
     }
 
     #[cfg(test)]
@@ -238,14 +241,19 @@ impl<D: Distance> VectorIndex<D> {
         mut self,
         layers: Vec<u16>,
     ) -> Result<Self, ScriptedLayerSelectorError> {
-        self.layer_selector = LayerSelector::scripted(layers)?;
+        if layers.is_empty() {
+            return Err(ScriptedLayerSelectorError::Empty);
+        }
+        self.seam = self.seam.arm();
+        self.seam.script_layers(layers.into());
         Ok(self)
     }
 
     #[cfg(test)]
     /// Installs a query-independent seed so complete search choices can replay.
     fn with_search_seed(mut self, seed: u64) -> Self {
-        self.search_randomness = SearchRandomness::Seeded(seed);
+        self.seam = self.seam.arm();
+        self.seam.seed_searches(seed);
         self
     }
 
@@ -2139,7 +2147,10 @@ mod tests {
     async fn failed_neighbor_flush_retains_dirty_state_for_exact_retry() {
         let db = test_inner_db("failed_neighbor_flush_retries_exactly").await;
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_seam(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         let identity = test_support::index::<Cosine>("embeddings", 3)
             .build_session_identity()
             .clone();
@@ -2235,14 +2246,48 @@ mod tests {
         assert_eq!(measured.measurement().unwrap().encoded_bytes(), 0);
     }
 
+    /// A handle no test seeded derives each search's seed from the query's
+    /// SimHash, the entry point and the beam width, as shipped.
+    #[test]
+    fn unseeded_handles_derive_every_search_seed_from_the_query() {
+        let index = test_support::index::<Cosine>("query_derived_search_seed", 2);
+        for (bits, entry_point, ef) in [
+            (0x0123_4567_89AB_CDEF_u64, 42_u64, 128_usize),
+            (1, 2, 3),
+            (u64::MAX, u64::MAX, usize::MAX),
+        ] {
+            let simhash = SimHash::from_bits(bits);
+            let seed = bits ^ entry_point.rotate_left(17) ^ (ef as u64).rotate_left(7);
+            let mut actual = index.start_search_randomness(&simhash, entry_point, ef);
+            let mut expected = super::super::randomness::SearchSession::seeded(seed);
+            for _ in 0..64 {
+                assert_eq!(actual.should_sample(0.37), expected.should_sample(0.37));
+                assert_eq!(actual.choose_index(11), expected.choose_index(11));
+            }
+        }
+    }
+
+    /// A layer script must hold a layer, and a scripted handle cycles through
+    /// it instead of drawing layers.
+    #[test]
+    fn scripted_layers_require_a_layer_and_cycle() {
+        assert!(matches!(
+            test_support::index::<Cosine>("empty_layer_script", 2).with_scripted_layers(Vec::new()),
+            Err(ScriptedLayerSelectorError::Empty)
+        ));
+        let index = test_support::index::<Cosine>("layer_script", 2)
+            .with_scripted_layers(vec![0, 1, 7])
+            .unwrap();
+        let picked: Vec<u16> = (0..4).map(|_| index.select_mutation_layer(0.0)).collect();
+        assert_eq!(picked, [0, 1, 7, 0]);
+    }
+
     #[test]
     fn test_fixed_search_seed_replays_independently_of_query_inputs() {
         let index = test_support::index::<Cosine>("fixed_search_seed", 2).with_search_seed(7);
-        let mut first = index.search_randomness.start(&SimHash::from_bits(1), 2, 3);
+        let mut first = index.start_search_randomness(&SimHash::from_bits(1), 2, 3);
         let mut second =
-            index
-                .search_randomness
-                .start(&SimHash::from_bits(u64::MAX), u64::MAX, usize::MAX);
+            index.start_search_randomness(&SimHash::from_bits(u64::MAX), u64::MAX, usize::MAX);
 
         for _ in 0..100 {
             assert_eq!(first.should_sample(0.37), second.should_sample(0.37));

@@ -18,15 +18,12 @@ use crate::transaction::Mutation;
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 
-#[cfg(test)]
-const NO_INJECTED_FAILURE: usize = usize::MAX;
+use crate::search::vector::seam::VectorSeam;
 
 /// Exact final vector writes staged in one SlateDB transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,69 +80,41 @@ impl VectorWriteMeasurement {
 pub(crate) struct MeasuredVectorTransaction<'txn> {
     inner: crate::transaction::View<'txn>,
     recorder: VectorWriteRecorder,
-    #[cfg(test)]
-    writes_until_failure: AtomicUsize,
-    #[cfg(test)]
-    reads_until_failure: AtomicUsize,
 }
 
 impl<'txn> MeasuredVectorTransaction<'txn> {
     /// Starts empty measurement around an existing caller-owned transaction.
     pub(crate) fn new(inner: &'txn impl Mutation) -> Self {
-        Self {
-            inner: inner.mutation_view(),
-            recorder: VectorWriteRecorder::new(),
-            #[cfg(test)]
-            writes_until_failure: AtomicUsize::new(NO_INJECTED_FAILURE),
-            #[cfg(test)]
-            reads_until_failure: AtomicUsize::new(NO_INJECTED_FAILURE),
-        }
+        VectorWriteRecorder::new().bind(inner)
     }
 
-    /// Injects one pre-write storage failure for transaction-boundary tests.
+    /// Starts empty measurement whose storage calls read `seam`, for tests
+    /// that fail one of them.
+    #[cfg(test)]
+    pub(crate) fn with_seam(inner: &'txn impl Mutation, seam: VectorSeam) -> Self {
+        VectorWriteRecorder::with_seam(seam).bind(inner)
+    }
+
+    /// Fails the next measured write.
     #[cfg(test)]
     pub(crate) fn fail_next_write(&self) {
         self.fail_write_after(0);
     }
 
-    /// Injects one storage failure after `successful_writes` measured writes.
+    /// Fails one measured write after `successful_writes` succeed.
     #[cfg(test)]
     pub(crate) fn fail_write_after(&self, successful_writes: usize) {
-        assert_ne!(successful_writes, NO_INJECTED_FAILURE);
-        self.writes_until_failure
-            .store(successful_writes, Ordering::Release);
+        self.recorder.seam.fail_write_after(successful_writes);
     }
 
-    /// Injects one storage failure after `successful_reads` delegated reads.
+    /// Fails one measured read after `successful_reads` succeed.
     ///
-    /// This deterministic test seam faults the complete measured transaction
-    /// read boundary, allowing mutation contracts to visit every async error
-    /// continuation without replacing SlateDB or duplicating vector codecs.
+    /// This faults the complete measured transaction read boundary, so
+    /// mutation contracts can visit every async error continuation without
+    /// replacing SlateDB or duplicating vector codecs.
     #[cfg(test)]
     pub(crate) fn fail_read_after(&self, successful_reads: usize) {
-        assert_ne!(successful_reads, NO_INJECTED_FAILURE);
-        self.reads_until_failure
-            .store(successful_reads, Ordering::Release);
-    }
-
-    /// Consumes one configured I/O position and reports whether it must fail.
-    #[cfg(test)]
-    fn take_injected_failure(counter: &AtomicUsize) -> bool {
-        counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                (remaining != NO_INJECTED_FAILURE).then_some(if remaining == 0 {
-                    NO_INJECTED_FAILURE
-                } else {
-                    remaining - 1
-                })
-            })
-            .is_ok_and(|remaining| remaining == 0)
-    }
-
-    /// Returns the deterministic backend error used by measured read seams.
-    #[cfg(test)]
-    fn injected_read_error() -> slatedb::Error {
-        slatedb::Error::unavailable("injected measured vector read failure".to_string())
+        self.recorder.seam.fail_read_after(successful_reads);
     }
 
     /// Captures an opaque boundary before one indivisible vector mutation.
@@ -174,12 +143,7 @@ impl<'txn> MeasuredVectorTransaction<'txn> {
 
     /// Stages an owned-byte put without changing its current encoded bytes.
     pub(crate) fn put_bytes(&self, key: Bytes, value: Bytes) -> Result<(), slatedb::Error> {
-        #[cfg(test)]
-        if Self::take_injected_failure(&self.writes_until_failure) {
-            return Err(slatedb::Error::unavailable(
-                "injected measured vector write failure".to_string(),
-            ));
-        }
+        self.recorder.seam.before_write()?;
         self.inner.put_bytes(key.clone(), value.clone())?;
         #[cfg(feature = "bench-internals")]
         crate::search::vector::record_benchmark_put(key.len(), value.len());
@@ -195,12 +159,7 @@ impl<'txn> MeasuredVectorTransaction<'txn> {
     where
         K: AsRef<[u8]>,
     {
-        #[cfg(test)]
-        if Self::take_injected_failure(&self.writes_until_failure) {
-            return Err(slatedb::Error::unavailable(
-                "injected measured vector write failure".to_string(),
-            ));
-        }
+        self.recorder.seam.before_write()?;
         let key = Bytes::copy_from_slice(key.as_ref());
         self.inner.delete(key.clone())?;
         #[cfg(feature = "bench-internals")]
@@ -309,32 +268,24 @@ impl PlannedVectorMutation {
 pub(crate) struct VectorWriteRecorder {
     identity: Arc<()>,
     writes: Arc<Mutex<VectorWriteState>>,
-    /// Keys read through every transaction bound to this recorder.
-    #[cfg(test)]
-    reads: Arc<std::sync::atomic::AtomicU64>,
+    /// What every transaction bound to this recorder reads before each
+    /// storage call.
+    seam: VectorSeam,
 }
 
 impl VectorWriteRecorder {
     /// Creates an empty transaction-local write recorder.
     pub(crate) fn new() -> Self {
+        Self::with_seam(VectorSeam::default())
+    }
+
+    /// Creates an empty recorder whose bound transactions read `seam`.
+    pub(crate) fn with_seam(seam: VectorSeam) -> Self {
         Self {
             identity: Arc::new(()),
             writes: Arc::new(Mutex::new(VectorWriteState::default())),
-            #[cfg(test)]
-            reads: Arc::default(),
+            seam,
         }
-    }
-
-    /// Returns the keys read through every transaction bound to this recorder.
-    #[cfg(test)]
-    pub(crate) fn reads(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
-    }
-
-    /// Counts `keys` read through a bound transaction.
-    #[cfg(test)]
-    fn record_reads(&self, keys: usize) {
-        self.reads.fetch_add(keys as u64, Ordering::Relaxed);
     }
 
     /// Borrows a SlateDB transaction while sharing this recorder's write state.
@@ -342,10 +293,6 @@ impl VectorWriteRecorder {
         MeasuredVectorTransaction {
             inner: inner.mutation_view(),
             recorder: self.clone(),
-            #[cfg(test)]
-            writes_until_failure: AtomicUsize::new(NO_INJECTED_FAILURE),
-            #[cfg(test)]
-            reads_until_failure: AtomicUsize::new(NO_INJECTED_FAILURE),
         }
     }
 }
@@ -356,29 +303,20 @@ impl crate::transaction::ReadSource for MeasuredVectorTransaction<'_> {
     }
 
     fn before_read(&self, kind: crate::transaction::ReadKind) -> Result<(), slatedb::Error> {
-        #[cfg(test)]
-        if Self::take_injected_failure(&self.reads_until_failure) {
-            return Err(Self::injected_read_error());
-        }
+        self.recorder.seam.before_read(match kind {
+            crate::transaction::ReadKind::Point => 1,
+            crate::transaction::ReadKind::MultiGet { keys } => keys,
+            crate::transaction::ReadKind::Scan => 0,
+        })?;
+        #[cfg(feature = "bench-internals")]
         match kind {
             crate::transaction::ReadKind::Point => {
-                #[cfg(feature = "bench-internals")]
                 crate::search::vector::record_benchmark_point_get();
-                #[cfg(test)]
-                self.recorder.record_reads(1);
             }
             crate::transaction::ReadKind::MultiGet { keys } => {
-                #[cfg(feature = "bench-internals")]
                 crate::search::vector::record_benchmark_multi_get(keys);
-                #[cfg(test)]
-                self.recorder.record_reads(keys);
-                #[cfg(not(test))]
-                let _ = keys;
             }
-            crate::transaction::ReadKind::Scan => {
-                #[cfg(feature = "bench-internals")]
-                crate::search::vector::record_benchmark_scan();
-            }
+            crate::transaction::ReadKind::Scan => crate::search::vector::record_benchmark_scan(),
         }
         Ok(())
     }

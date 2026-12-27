@@ -46,6 +46,7 @@ use crate::error::HelixDbError;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::index::VectorIndex;
 use crate::search::vector::item::Item;
+use crate::search::vector::seam::VectorSeam;
 use crate::search::vector::{MeasuredVectorTransaction, VectorIndexMetadata, VectorIndexState};
 
 use super::{
@@ -103,11 +104,6 @@ impl DistanceMemo {
     }
 }
 
-/// Lookups served from a memo, proving a test's planner replayed some.
-#[cfg(test)]
-pub(crate) static MEMOIZED_LOOKUPS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 /// What one beam does with the distances it scores.
 #[derive(Debug, Default)]
 pub(super) enum BeamDistances {
@@ -117,7 +113,12 @@ pub(super) enum BeamDistances {
     /// Scores every neighbor, keeping each distance a worker may share.
     Capture(DistanceCapture),
     /// Scores only what a worker's memo lacks.
-    Replay(DistanceMemo),
+    Replay {
+        memo: DistanceMemo,
+        /// Lookups the memo served, then those it lacked, handed to the
+        /// session's seam once the entity is planned.
+        lookups: [u64; 2],
+    },
 }
 
 /// The state of one worker's beams for one job.
@@ -133,25 +134,22 @@ pub(super) struct DistanceCapture {
 impl BeamDistances {
     /// Returns the memoized distance from the query to `node_id` at `layer`.
     #[inline]
-    pub(super) fn memoized(&self, layer: u16, node_id: NodeId) -> Option<f32> {
-        let Self::Replay(memo) = self else {
+    pub(super) fn memoized(&mut self, layer: u16, node_id: NodeId) -> Option<f32> {
+        let Self::Replay { memo, lookups } = self else {
             return None;
         };
         let distance = memo.distances.get(&(layer, node_id)).copied();
-        #[cfg(test)]
-        {
-            if distance.is_some() {
-                MEMOIZED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
-            }
-            let _outside_scope = REPLAYED_LOOKUPS.try_with(|counts| {
-                let [served, missed] = counts.get();
-                counts.set(match distance {
-                    Some(_) => [served + 1, missed],
-                    None => [served, missed + 1],
-                });
-            });
-        }
+        lookups[usize::from(distance.is_none())] += 1;
         distance
+    }
+
+    /// Lookups a replaying beam served from its memo, then those it lacked;
+    /// none for a beam that does not replay.
+    pub(super) const fn replayed_lookups(&self) -> [u64; 2] {
+        match self {
+            Self::Replay { lookups, .. } => *lookups,
+            Self::Compute | Self::Capture(_) => [0, 0],
+        }
     }
 
     /// Keeps a distance this beam scored, if it is capturing and may share it.
@@ -170,7 +168,7 @@ impl BeamDistances {
     pub(super) fn cancelled(&self) -> bool {
         match self {
             Self::Capture(capture) => capture.cancelled.load(Ordering::Relaxed),
-            Self::Compute | Self::Replay(_) => false,
+            Self::Compute | Self::Replay { .. } => false,
         }
     }
 }
@@ -574,31 +572,6 @@ impl RunState {
     }
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    /// Makes the planner wait for every job in scope, so each insert replays a
-    /// complete memo, however a run happens to interleave.
-    pub(crate) static AWAIT_WORKERS: ();
-    /// Fails every other attempt in scope before its workers start.
-    pub(crate) static PRESEARCH_START_FAILS: std::cell::Cell<bool>;
-    /// Counts the lookups replaying beams in scope served from a memo and
-    /// the ones it lacked, in that order.
-    pub(crate) static REPLAYED_LOOKUPS: std::cell::Cell<[u64; 2]>;
-}
-
-/// Whether the planner may score a job no worker has started.
-#[cfg(not(test))]
-const fn planner_may_overtake() -> bool {
-    true
-}
-
-/// Whether the planner may score a job no worker has started: outside an
-/// [`AWAIT_WORKERS`] scope.
-#[cfg(test)]
-fn planner_may_overtake() -> bool {
-    AWAIT_WORKERS.try_with(|()| ()).is_err()
-}
-
 /// Reports a job as failed if its worker unwinds, so the planner never waits
 /// on a job nobody is running.
 struct JobGuard<'run> {
@@ -626,6 +599,9 @@ impl Drop for JobGuard<'_> {
 /// into the session.
 pub(crate) struct PresearchRun<D: Distance> {
     run: Arc<RunState>,
+    /// The planning session's seam, which says whether the planner may
+    /// overtake a job no worker has started.
+    seam: VectorSeam,
     /// Each worker's overlay, which never arrives if the worker panicked.
     workers: Vec<tokio::sync::oneshot::Receiver<MutationOpCache<D>>>,
     changed: Arc<foldhash::HashSet<NodeId>>,
@@ -642,7 +618,7 @@ impl<D: Distance> PresearchRun<D> {
             let mut progress = self.run.progress.lock();
             progress.planned = job;
             self.run.planner_advanced.notify_all();
-            if planner_may_overtake() && matches!(progress.slots[job], JobSlot::Waiting) {
+            if self.seam.planner_may_overtake() && matches!(progress.slots[job], JobSlot::Waiting) {
                 progress.slots[job] = JobSlot::Planned;
                 return None;
             }
@@ -756,6 +732,7 @@ impl<D: Distance + 'static> VectorIndex<D> {
         let workers = spawn_workers(workers, move || Arc::clone(&context).run_worker());
         Ok(Some(PresearchRun {
             run,
+            seam: session.seam.clone(),
             workers,
             changed,
         }))

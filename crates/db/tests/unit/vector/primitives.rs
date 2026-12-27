@@ -316,10 +316,9 @@ fn active_primitive_contracts() {
     }
     assert!(DistanceScore::try_new(f32::NAN).is_err());
 
-    let selector = randomness::LayerSelector::random();
-    assert!(selector.select(f32::NAN) <= 63);
+    assert!(crate::search::vector::select_layer(f32::NAN, &mut rand::rng()) <= 63);
     let query = unaligned_vector::SimHash::from_bits(0x0123_4567_89AB_CDEF);
-    let mut actual = randomness::SearchRandomness::QueryDerived.start(&query, 42, 128);
+    let mut actual = randomness::SearchSession::for_query(&query, 42, 128);
     let seed = query.bits() ^ 42_u64.rotate_left(17) ^ 128_u64.rotate_left(7);
     let mut expected = randomness::SearchSession::seeded(seed);
     assert!(actual.should_sample(1.0));
