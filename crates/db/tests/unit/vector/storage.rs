@@ -207,7 +207,7 @@ async fn legacy_migration_read_contracts() {
         .put(
             keyspace.key(VectorKey::Vector(VectorItemKey::new(
                 keyspace.index_id(),
-                crate::search::vector::simhash::order_code_from_simhash_bits(17),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(17),
                 4,
             ))),
             encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0])),
@@ -294,6 +294,76 @@ async fn simhash_directory_contracts() {
     db.close().await.unwrap();
 }
 
+/// A window covers every directory row from its lowest order code with node
+/// id 0 through its highest order code with node id `u64::MAX`, and no row
+/// on either side.
+#[tokio::test]
+async fn simhash_directory_window_bounds_are_pinned() {
+    let name = "production-vector-storage-directory-window-bounds";
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let keyspace = VectorRowKeyspace::new(name.to_string(), DataScope::LegacyUnscoped);
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    for (order_code, node_id) in [
+        (0x00ff, u64::MAX),
+        (0x0100, 0),
+        (0x0100, u64::MAX),
+        (0x0101, 5),
+        (0x0001_0000_0000, 0),
+        (0x0001_0000_0000, u64::MAX),
+        (0x0001_0000_0001, 0),
+    ] {
+        transaction
+            .put(
+                keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
+                    keyspace.index_id(),
+                    order_code,
+                    node_id,
+                ))),
+                encode_simhash_directory_marker_v1(),
+            )
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+
+    let rows = VectorRows::new(&db, &keyspace);
+    for (min_order_code, max_order_code, expected) in [
+        (
+            0x0100,
+            0x0001_0000_0000,
+            [
+                (0x0100, 0),
+                (0x0100, u64::MAX),
+                (0x0101, 5),
+                (0x0001_0000_0000, 0),
+                (0x0001_0000_0000, u64::MAX),
+            ]
+            .as_slice(),
+        ),
+        (0x0100, 0x0100, [(0x0100, 0), (0x0100, u64::MAX)].as_slice()),
+        (0, 0x00ff, [(0x00ff, u64::MAX)].as_slice()),
+        (
+            0x0001_0000_0001,
+            u64::MAX,
+            [(0x0001_0000_0001, 0)].as_slice(),
+        ),
+        (0x0102, 0xffff_ffff, [].as_slice()),
+        (0x0001_0000_0000, 0x0100, [].as_slice()),
+    ] {
+        let window = rows
+            .simhash_directory_window(min_order_code, max_order_code, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.order_code(), entry.node_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            window, expected,
+            "window {min_order_code:#x}..={max_order_code:#x}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
 /// Exercises directory publication inputs, validation modes, backfill, and cleanup.
 #[tokio::test]
 async fn simhash_directory_migration_contracts() {
@@ -309,7 +379,7 @@ async fn simhash_directory_migration_contracts() {
         VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
     let simhash_bits = 17;
     let first_order_code =
-        crate::search::vector::simhash::order_code_from_simhash_bits(simhash_bits);
+        crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash_bits);
     let first_node_id = 1;
     let second_order_code = first_order_code.saturating_add(1);
     let second_node_id = 2;
@@ -764,7 +834,9 @@ async fn simhash_directory_migration_contracts() {
     let missing_entry_marker =
         keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
             keyspace.index_id(),
-            crate::search::vector::simhash::order_code_from_simhash_bits(missing_entry_bits),
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                missing_entry_bits,
+            ),
             99,
         )));
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1476,7 +1548,7 @@ async fn legacy_validation_entry_point_contracts() {
         }
         let item_key = keyspace.key(VectorKey::Vector(VectorItemKey::new(
             keyspace.index_id(),
-            crate::search::vector::simhash::order_code_from_simhash_bits(17),
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(17),
             1,
         )));
         if matches!(fixture, Fixture::MalformedPayload | Fixture::Valid) {

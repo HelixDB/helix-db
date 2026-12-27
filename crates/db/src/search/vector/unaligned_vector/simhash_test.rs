@@ -16,6 +16,19 @@ mod tests {
         bytes
     }
 
+    /// `SimHasher::new` hashes with the deployed seed: the bits it gives the
+    /// dimension-3 vector of the frozen table below are that row's bits.
+    #[test]
+    fn default_seed_hash_bits_are_frozen() {
+        let vector = (0..3)
+            .map(|index| ((index * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            SimHasher::new(3).hash_from_slice(&vector).unwrap().bits(),
+            0x1492_4e01_e54f_7a49
+        );
+    }
+
     /// SimHash bits are stored in SimHash rows and as the order code of every
     /// item key, so the seeded projections and the bits they give a vector
     /// are part of the stored format. Each row pins the SHA-256 of a
@@ -25,7 +38,7 @@ mod tests {
     fn seeded_projections_and_hash_bits_are_frozen() {
         use sha2::{Digest, Sha256};
 
-        use crate::search::vector::generation::CURRENT_SIMHASH_SEED;
+        use crate::encoding::v2::values::indexes::vector::simhash::CURRENT_SIMHASH_SEED;
 
         let frozen = [3, 128, 768, 1536].map(|dimension| {
             let hasher = SimHasher::new_with_seed(dimension, CURRENT_SIMHASH_SEED);

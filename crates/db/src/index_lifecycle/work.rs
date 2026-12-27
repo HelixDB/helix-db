@@ -2,12 +2,13 @@
 
 use std::num::NonZeroU32;
 
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use crate::encoding::v2::keys::{
     BlobHash, CanonicalSecondaryValue, PartitionFingerprint, SecondaryEntryLane,
 };
+use crate::encoding::v2::values::partition_canonical_parts;
 
 use super::{
     IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, TextLogicalVersion,
@@ -83,23 +84,11 @@ impl TextPartition {
         Ok(Self::TenantValue(value))
     }
 
-    /// Encodes the exact bytes hashed into the partition fingerprint.
-    pub(crate) fn canonical_bytes(&self) -> Bytes {
-        match self {
-            Self::Unpartitioned => Bytes::from_static(&[0x01]),
-            Self::TenantValue(value) => {
-                let mut bytes = Vec::with_capacity(1 + 4 + value.len());
-                bytes.put_u8(0x02);
-                bytes.put_u32(u32::try_from(value.len()).expect("bounded tenant value fits u32"));
-                bytes.put_slice(value);
-                Bytes::from(bytes)
-            }
-        }
-    }
-
     /// Returns the full SHA-256 of the canonical partition encoding.
     pub(crate) fn fingerprint(&self) -> PartitionFingerprint {
-        PartitionFingerprint::new(Sha256::digest(self.canonical_bytes()).into())
+        let mut digest = Sha256::new();
+        partition_canonical_parts(self, |part| digest.update(part));
+        PartitionFingerprint::new(digest.finalize().into())
     }
 }
 
@@ -760,7 +749,10 @@ mod tests {
                 "471528df1d0afd18a73b1a51f91ed66638720b31aa3307cf5126a7ebcef79299",
             ),
         ] {
-            assert_eq!(partition.canonical_bytes().as_ref(), canonical);
+            assert_eq!(
+                crate::encoding::v2::values::partition_canonical_bytes(&partition),
+                canonical
+            );
             let hex = partition
                 .fingerprint()
                 .as_bytes()

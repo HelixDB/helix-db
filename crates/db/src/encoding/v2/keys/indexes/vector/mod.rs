@@ -56,6 +56,7 @@ mod entry_candidates;
 mod items;
 mod layer0;
 pub(crate) mod metadata;
+pub(crate) mod names;
 mod reverse_edges;
 mod simhash;
 mod storage_prefixes;

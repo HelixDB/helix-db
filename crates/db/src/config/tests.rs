@@ -12,11 +12,12 @@ use super::{
     TextAnalyzerKind, TextElementType, TextIndexDefinition, VectorElementType,
     VectorIndexDefinition, VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
 };
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::index_lifecycle::{
     IndexElementKind, IndexIdentityFamily, ValidatedDynamicIndexDefinition,
     ValidatedSecondaryIndexDefinition,
 };
-use crate::search::vector::{VectorDistanceMetric, SIMHASH_BITS};
+use crate::search::vector::VectorDistanceMetric;
 use helix_planner::{catalog, ir};
 
 fn v2_secondary(definition: SecondaryIndexDefinition) -> ValidatedDynamicIndexDefinition {

@@ -26,6 +26,7 @@ use crate::config::{
 };
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::{encode_properties, Property};
+use crate::encoding::v2::keys::indexes::vector::names::vector_index_name;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{DataKey, DataKeyKind, EdgePropertyByIdKey, NodePropertyKey};
@@ -40,9 +41,9 @@ use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedSecondaryIndexDefinition,
     ValidatedVectorIndexDefinition, VectorPhysicalLayout,
 };
+use crate::search::text_index_name;
 use crate::search::vector::distance::Cosine;
 use crate::search::vector::{ValidatedVectorGenerationHandle, VectorDistanceMetric, VectorIndex};
-use crate::search::{text_index_name, vector_index_name};
 use crate::{DbConfig, HelixDB, HelixDbSource};
 
 use super::{

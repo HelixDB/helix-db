@@ -1941,7 +1941,7 @@ pub(crate) async fn legacy_vector_adoption_source(
         let runtime = expected.to_runtime();
         source = Some(LegacyVectorAdoptionSource {
             storage_key: row.storage_key,
-            physical_name: crate::search::vector_index_name(
+            physical_name: crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                 runtime.element_type(),
                 runtime.label(),
                 runtime.property(),
@@ -2083,18 +2083,21 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
         };
         let runtime = definition.to_runtime();
         let physical_names = match runtime.tenant_property() {
-            None => vec![crate::search::vector_index_name(
-                runtime.element_type(),
-                runtime.label(),
-                runtime.property(),
-            )],
-            Some(tenant_property) => {
-                let prefix = crate::search::vector_tenant_index_name_prefix(
+            None => vec![
+                crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                     runtime.element_type(),
                     runtime.label(),
                     runtime.property(),
-                    tenant_property,
-                );
+                ),
+            ],
+            Some(tenant_property) => {
+                let prefix =
+                    crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name_prefix(
+                        runtime.element_type(),
+                        runtime.label(),
+                        runtime.property(),
+                        tenant_property,
+                    );
                 legacy_metadata_names
                     .keys()
                     .filter(|name| name.starts_with(&prefix))
@@ -2103,7 +2106,9 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
             }
         };
         for physical_name in physical_names {
-            let physical_id = vector::index_id_from_name(&physical_name);
+            let physical_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                &physical_name,
+            );
             if physical_id != 0
                 && VectorPhysicalIndexId::new(physical_id)
                     .ok()
@@ -2121,7 +2126,11 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
                 .get(&physical_name)
                 .copied()
                 .unwrap_or(physical_id);
-            if physical_id != vector::index_id_from_name(&physical_name) {
+            if physical_id
+                != crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                    &physical_name,
+                )
+            {
                 return Err(HelixDbError::IndexCatalogCorruption(
                     "legacy vector physical name hashes to another metadata namespace".to_string(),
                 ));
@@ -2474,12 +2483,16 @@ async fn enqueue_legacy_definition(
             if vector.tenant_property().is_none() =>
         {
             let runtime = vector.to_runtime();
-            let physical_name = crate::search::vector_index_name(
-                runtime.element_type(),
-                runtime.label(),
-                runtime.property(),
-            );
-            let raw_physical_id = crate::search::vector::index_id_from_name(&physical_name);
+            let physical_name =
+                crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+                    runtime.element_type(),
+                    runtime.label(),
+                    runtime.property(),
+                );
+            let raw_physical_id =
+                crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                    &physical_name,
+                );
             let watermark =
                 crate::index_lifecycle::repository::load_vector_physical_watermark(writer.db())
                     .await?;

@@ -10,13 +10,13 @@ use helix_planner::{catalog, ir};
 use serde::{Deserialize, Serialize};
 
 use super::utils::{ConfigError, ConfigResult};
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::index_lifecycle::{
     SubstringSource, ValidatedDynamicIndexDefinition, ValidatedSubstringIndexDefinition,
 };
 use crate::search::vector::{
     CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
     LayerMultiplier, UnitInterval, VectorDistanceMetric, DEFAULT_SIMHASH_COLLISION_THRESHOLD,
-    SIMHASH_BITS,
 };
 
 const SECONDARY_INDEX_SCOPE_SEPARATOR: char = '\x1f';

@@ -324,12 +324,13 @@ async fn seed_legacy_rows(
             continue;
         }
         let runtime = vector.to_runtime();
-        let physical_name = crate::search::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
-        let physical_id = crate::search::vector::index_id_from_name(&physical_name);
+        let physical_id =
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let metadata = crate::search::vector::VectorIndexMetadata::new(
             crate::search::vector::VectorIndexConfig::from_v2_definition(vector, &physical_name),
         );
@@ -474,7 +475,7 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     vector: &[f32],
 ) {
     let runtime = definition.to_runtime();
-    let physical_name = crate::search::vector_index_name(
+    let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
@@ -489,7 +490,8 @@ async fn populate_named_legacy_vector<D: crate::search::vector::Distance>(
     entity_id: u64,
     vector: &[f32],
 ) {
-    let physical_id = crate::search::vector::index_id_from_name(&physical_name);
+    let physical_id =
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
     let metadata_key = Key::Data {
         scope: DataScope::LegacyUnscoped,
         kind: crate::encoding::v1::keys::DataKeyKind::Vector(VectorKey::IndexMetadata(
@@ -988,12 +990,13 @@ pub(crate) async fn run_vector_adoption_contract() {
         .await
         .expect("property collision row commits");
     let runtime = vector_definition.to_runtime();
-    let legacy_name = crate::search::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    let physical_id = crate::search::vector::index_id_from_name(&legacy_name);
+    let physical_id =
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name);
     let guard_transaction = legacy_db
         .begin(IsolationLevel::SerializableSnapshot)
         .expect("legacy transaction guard transaction opens");
@@ -1331,12 +1334,13 @@ async fn recover_interrupted_vector_adoptions(
         )
         .await;
         let runtime = vector_definition.to_runtime();
-        let legacy_name = crate::search::vector_index_name(
+        let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
-        let physical_id = crate::search::vector::index_id_from_name(&legacy_name);
+        let physical_id =
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name);
         let source_digest = non_metadata_vector_digest(&source, physical_id).await;
         source
             .close()
@@ -1548,12 +1552,13 @@ pub(crate) async fn run_vector_corruption_contracts() {
         )
         .await;
         let runtime = vector_definition.to_runtime();
-        let physical_name = crate::search::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
-        let physical_id = crate::search::vector::index_id_from_name(&physical_name);
+        let physical_id =
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let corrupt_key = match lane {
             CorruptionLane::Core => Key::Data {
                 scope: DataScope::LegacyUnscoped,
@@ -1590,7 +1595,7 @@ pub(crate) async fn run_vector_corruption_contracts() {
                     kind: crate::encoding::v1::keys::DataKeyKind::Vector(VectorKey::Vector(
                         crate::encoding::v1::keys::vectors::VectorItemKey::new(
                             physical_id,
-                            crate::search::vector::simhash::order_code_from_simhash_bits(simhash),
+                            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash),
                             77,
                         ),
                     )),
@@ -1677,12 +1682,13 @@ pub(crate) async fn run_vector_ineligible_contracts() {
     )
     .await;
     let runtime = vector_definition.to_runtime();
-    let legacy_name = crate::search::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    let legacy_physical_id = crate::search::vector::index_id_from_name(&legacy_name);
+    let legacy_physical_id =
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name);
     let consumed_next = VectorPhysicalIndexId::new(
         legacy_physical_id
             .checked_add(1)
@@ -1801,15 +1807,16 @@ pub(crate) async fn run_vector_ineligible_contracts() {
     )
     .await;
     let tenant_runtime = tenant_vector_definition.to_runtime();
-    let tenant_physical_name = crate::search::vector_tenant_index_name(
-        tenant_runtime.element_type(),
-        tenant_runtime.label(),
-        tenant_runtime.property(),
-        tenant_runtime
-            .tenant_property()
-            .expect("fixture is tenant partitioned"),
-        &source_tenant.value,
-    );
+    let tenant_physical_name =
+        crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name(
+            tenant_runtime.element_type(),
+            tenant_runtime.label(),
+            tenant_runtime.property(),
+            tenant_runtime
+                .tenant_property()
+                .expect("fixture is tenant partitioned"),
+            &source_tenant.value,
+        );
     populate_named_legacy_vector::<crate::search::vector::distance::Cosine>(
         &tenant_source,
         tenant_vector_definition,
@@ -1921,12 +1928,13 @@ pub(crate) async fn run_vector_ownership_conflict_contracts() {
         .await;
         let source_db = raw(&database, Arc::clone(&store)).await;
         let runtime = vector_definition.to_runtime();
-        let physical_name = crate::search::vector_index_name(
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
             runtime.element_type(),
             runtime.label(),
             runtime.property(),
         );
-        let raw_physical_id = crate::search::vector::index_id_from_name(&physical_name);
+        let raw_physical_id =
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let physical_id = VectorPhysicalIndexId::new(raw_physical_id)
             .expect("legacy fixture physical ID is nonzero");
         if !matches!(conflict, Conflict::PhysicalName) {
@@ -2259,11 +2267,13 @@ pub(crate) async fn run_migration_contracts() {
         };
         let runtime = vector.to_runtime();
         let legacy_physical_id =
-            crate::search::vector::index_id_from_name(&crate::search::vector_index_name(
-                runtime.element_type(),
-                runtime.label(),
-                runtime.property(),
-            ));
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+                    runtime.element_type(),
+                    runtime.label(),
+                    runtime.property(),
+                ),
+            );
         let record = crate::index_lifecycle::repository::load_index_record(
             migrated.inner_db().as_ref(),
             DataScope::LegacyUnscoped,
@@ -3048,12 +3058,13 @@ async fn prepare_vector_recovery(recovery_stage: VectorRecoveryStage) -> Prepare
             )
             .await;
             let runtime = vector_definition.to_runtime();
-            let legacy_name = crate::search::vector_index_name(
+            let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                 runtime.element_type(),
                 runtime.label(),
                 runtime.property(),
             );
-            let retired_physical_id = crate::search::vector::index_id_from_name(&legacy_name);
+            let retired_physical_id =
+                crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name);
             assert_ne!(retired_physical_id, current_physical_id);
             let retired_physical_id_typed = VectorPhysicalIndexId::new(retired_physical_id)
                 .expect("legacy physical id is positive");
@@ -3243,12 +3254,13 @@ pub(crate) async fn run_vector_zero_cosine_recovery_contract() {
     seed_legacy_node_without_vector(&source, preceding_entity_id, "Document").await;
     seed_legacy_node_without_vector(&source, zero_entity_id, "Document").await;
     let runtime = vector_definition.to_runtime();
-    let physical_name = crate::search::vector_index_name(
+    let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    let physical_id = crate::search::vector::index_id_from_name(&physical_name);
+    let physical_id =
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
     let simhash_bits = 0_u64;
     let mut metadata = crate::search::vector::VectorIndexMetadata::new(
         crate::search::vector::VectorIndexConfig::from_v2_definition(
@@ -3296,7 +3308,9 @@ pub(crate) async fn run_vector_zero_cosine_recovery_contract() {
         kind: crate::encoding::v1::keys::DataKeyKind::Vector(VectorKey::Vector(
             VectorItemKey::new(
                 physical_id,
-                crate::search::vector::simhash::order_code_from_simhash_bits(simhash_bits),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                    simhash_bits,
+                ),
                 zero_entity_id,
             ),
         )),

@@ -32,7 +32,7 @@ use crate::index_lifecycle::{
     LegacyVectorPhysicalReservation, ValidatedDynamicIndexDefinition,
     ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
 };
-use crate::search::vector::{self, VectorIndexConfig};
+use crate::search::vector::VectorIndexConfig;
 use crate::transaction::Mutation;
 
 use super::{
@@ -149,21 +149,25 @@ impl LegacyVectorRetirementCatalog {
             let runtime = definition.to_runtime();
             let (exact_name, tenant_prefix) = match runtime.tenant_property() {
                 None => (
-                    Some(crate::search::vector_index_name(
-                        runtime.element_type(),
-                        runtime.label(),
-                        runtime.property(),
-                    )),
+                    Some(
+                        crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+                            runtime.element_type(),
+                            runtime.label(),
+                            runtime.property(),
+                        ),
+                    ),
                     None,
                 ),
                 Some(tenant_property) => (
                     None,
-                    Some(crate::search::vector_tenant_index_name_prefix(
-                        runtime.element_type(),
-                        runtime.label(),
-                        runtime.property(),
-                        tenant_property,
-                    )),
+                    Some(
+                        crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name_prefix(
+                            runtime.element_type(),
+                            runtime.label(),
+                            runtime.property(),
+                            tenant_property,
+                        ),
+                    ),
                 ),
             };
             sources.push(LegacyVectorRetirementSource {
@@ -306,7 +310,10 @@ pub(super) async fn fence_sources_batch(
                     })?;
                 let metadata = decode_legacy_metadata(&metadata_value)?;
                 metadata.validated_state()?;
-                if vector::index_id_from_name(&metadata.config.index_name) != physical_id.get() {
+                if crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                    &metadata.config.index_name,
+                ) != physical_id.get()
+                {
                     return Err(HelixDbError::IndexCatalogCorruption(
                         "legacy vector source name hashes to another reservation".to_string(),
                     ));

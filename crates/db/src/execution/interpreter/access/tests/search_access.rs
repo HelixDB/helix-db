@@ -12,8 +12,11 @@ async fn node_vector_search_works_without_runtime_dependencies() {
             search::vector::VectorDistanceMetric::Cosine,
         );
     let db = test_support::open_db_with_config(config).await;
-    let index_name =
-        search::vector_index_name(config::VectorElementType::Node, "User", "embedding");
+    let index_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+        config::VectorElementType::Node,
+        "User",
+        "embedding",
+    );
     let definition = config::VectorIndexDefinition::new_node(
         "User",
         "embedding",
@@ -47,8 +50,11 @@ async fn manhattan_vector_search_works_without_runtime_dependencies() {
             search::vector::VectorDistanceMetric::Manhattan,
         );
     let db = test_support::open_db_with_config(config).await;
-    let index_name =
-        search::vector_index_name(config::VectorElementType::Node, "Place", "location");
+    let index_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+        config::VectorElementType::Node,
+        "Place",
+        "location",
+    );
     let definition = config::VectorIndexDefinition::new_node(
         "Place",
         "location",
@@ -81,8 +87,11 @@ async fn edge_vector_search_works_without_runtime_dependencies() {
             search::vector::VectorDistanceMetric::Euclidean,
         );
     let db = test_support::open_db_with_config(config).await;
-    let index_name =
-        search::vector_index_name(config::VectorElementType::Edge, "SIMILAR", "embedding");
+    let index_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+        config::VectorElementType::Edge,
+        "SIMILAR",
+        "embedding",
+    );
     let definition = config::VectorIndexDefinition::new_edge(
         "SIMILAR",
         "embedding",
@@ -162,8 +171,11 @@ async fn ready_vector_dispatch_covers_all_metrics_and_typed_element_results() {
         db.refresh_runtime_catalog(crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped)
             .await
             .unwrap();
-        let index_name =
-            search::vector_index_name(config::VectorElementType::Node, label, "embedding");
+        let index_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+            config::VectorElementType::Node,
+            label,
+            "embedding",
+        );
         let result = run_node_access(
             &db,
             exec::ExecNodeAccessPlan::VectorSearch {
@@ -212,8 +224,11 @@ async fn ready_vector_dispatch_covers_all_metrics_and_typed_element_results() {
         .refresh_runtime_catalog(crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped)
         .await
         .unwrap();
-    let edge_index_name =
-        search::vector_index_name(config::VectorElementType::Edge, "SIMILAR", "embedding");
+    let edge_index_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+        config::VectorElementType::Edge,
+        "SIMILAR",
+        "embedding",
+    );
     let result = run_edge_access(
         &edge_db,
         exec::ExecEdgeAccessPlan::VectorSearch {
@@ -239,7 +254,11 @@ async fn vector_dispatch_missing_definition_fails_before_input_evaluation() {
     let db = HelixDB::open_with_process_local_token_for_tests(token)
         .await
         .unwrap();
-    let index_name = search::vector_index_name(config::VectorElementType::Node, label, "embedding");
+    let index_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+        config::VectorElementType::Node,
+        label,
+        "embedding",
+    );
     let plan = exec::ExecNodeAccessPlan::VectorSearch {
         key: catalog::NodeSearchIndexKey::try_new(label, "embedding").unwrap(),
         index: search_index(&index_name),

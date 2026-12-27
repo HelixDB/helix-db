@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, DbTransaction, IsolationLevel};
 
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::DataKey;
@@ -24,11 +25,10 @@ use crate::index_lifecycle::IndexElementKind;
 
 use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::{
-    benchmark_telemetry_snapshot, index_id_from_name, record_benchmark_cache_stats,
-    reset_benchmark_telemetry, Item, MeasuredVectorTransaction, SearchParams, SearchResult,
-    ValidatedVectorGenerationHandle, VectorBuildSession, VectorDimension, VectorDistanceMetric,
-    VectorGenerationIdentity, VectorIndex, VectorIndexConfig, VectorMutationBenchmarkTelemetry,
-    VectorWriteRecorder,
+    benchmark_telemetry_snapshot, record_benchmark_cache_stats, reset_benchmark_telemetry, Item,
+    MeasuredVectorTransaction, SearchParams, SearchResult, ValidatedVectorGenerationHandle,
+    VectorBuildSession, VectorDimension, VectorDistanceMetric, VectorGenerationIdentity,
+    VectorIndex, VectorIndexConfig, VectorMutationBenchmarkTelemetry, VectorWriteRecorder,
 };
 
 const PHYSICAL_NAME: &str = "vector-batch-insert-benchmark";

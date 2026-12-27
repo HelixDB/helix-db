@@ -27,6 +27,7 @@ use crate::error::HelixDbError;
 
 use super::index::VectorIndex;
 use super::model::Candidate;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::search::vector::configuration::VectorIndexState;
 use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
@@ -34,7 +35,7 @@ use crate::search::vector::storage::{CanonicalVectorRowKey, SimHashDirectoryEntr
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
     decode_item_borrowed, ResultCount, SearchParams, SearchResult, ValidatedMetricVector,
-    VectorDimension, VectorParameterError, SIMHASH_BITS,
+    VectorDimension, VectorParameterError,
 };
 
 const MAX_RESTRICTED_CANDIDATES: u64 = 1_000_000;
@@ -1168,8 +1169,9 @@ impl<D: Distance> VectorIndex<D> {
             .simhasher()
             .hash_from_slice(query.vector)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let query_order =
-            crate::search::vector::simhash::order_code_from_simhash_bits(query_hash.bits());
+        let query_order = crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+            query_hash.bits(),
+        );
         let rows = VectorRows::new(read, self.row_keyspace());
         let mut directory_seeds = Vec::<(u32, NodeId, SimHashDirectoryEntry)>::new();
 

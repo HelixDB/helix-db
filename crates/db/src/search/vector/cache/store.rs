@@ -1,10 +1,8 @@
 //! Resident snapshot of HNSW upper-layer and SimHash rows.
 //!
 //! This cache is scoped to a single vector index (`index_id`) and stores only
-//! upper-layer traversal data:
-//! - upper neighbors (`kind=0x11`)
-//! - simhash (`kind=0x12`)
-//! - upper vectors (`kind=0x13`)
+//! upper-layer traversal data: upper neighbors, SimHash rows and upper
+//! vectors. `crate::encoding::v2::keys::indexes::vector` defines their keys.
 //!
 //! Layer-0 neighbor rows intentionally remain on the normal DB/foyer path.
 //! Upper rows are grouped node-first so deleting one entity never scans
@@ -1430,7 +1428,9 @@ mod tests {
     #[tokio::test]
     async fn descriptor_bound_load_hydrates_supported_rows() {
         let db = test_db("memory_store_hydrates_rows").await;
-        let index_id = crate::search::vector::index_id_from_name("memory_store_hydrates_rows_idx");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "memory_store_hydrates_rows_idx",
+        );
         let other_index_id = index_id.wrapping_add(1);
 
         let upper_neighbors_key =
@@ -1504,8 +1504,9 @@ mod tests {
     #[tokio::test]
     async fn descriptor_bound_load_rejects_malformed_rows() {
         let db = test_db("memory_store_skips_invalid_rows").await;
-        let index_id =
-            crate::search::vector::index_id_from_name("memory_store_skips_invalid_rows_idx");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "memory_store_skips_invalid_rows_idx",
+        );
 
         let valid_upper_neighbors_key =
             VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(index_id, 2, 55)).to_bytes();
@@ -1567,8 +1568,9 @@ mod tests {
     #[tokio::test]
     async fn descriptor_bound_load_exits_before_scan_when_shutdown_is_signaled() {
         let db = test_db("memory_store_shutdown_short_circuit").await;
-        let index_id =
-            crate::search::vector::index_id_from_name("memory_store_shutdown_short_circuit_idx");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "memory_store_shutdown_short_circuit_idx",
+        );
 
         let simhash_key = VectorKey::SimHash(VectorSimHashKey::new(index_id, 77)).to_bytes();
         let raw = db
@@ -1606,8 +1608,9 @@ mod tests {
     #[tokio::test]
     async fn bounded_load_stops_before_the_first_row_that_exceeds_admission() {
         let db = test_db("memory_store_incremental_admission").await;
-        let index_id =
-            crate::search::vector::index_id_from_name("memory_store_incremental_admission_idx");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "memory_store_incremental_admission_idx",
+        );
         let first_key =
             VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(index_id, 1, 7)).to_bytes();
         let second_key =
@@ -1980,7 +1983,9 @@ mod tests {
     #[tokio::test]
     async fn load_charges_exact_slab_and_index_bytes() {
         let db = test_db("memory_store_exact_charge").await;
-        let index_id = crate::search::vector::index_id_from_name("memory_store_exact_charge_idx");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "memory_store_exact_charge_idx",
+        );
         let rows = [
             (
                 VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(index_id, 1, 5)).to_bytes(),
@@ -2066,7 +2071,9 @@ mod tests {
     #[tokio::test]
     async fn bounded_loads_admit_the_longest_prefix_whose_charge_fits() {
         let db = test_db("memory_store_prefix_charges").await;
-        let index_id = crate::search::vector::index_id_from_name("memory_store_prefix_charges_idx");
+        let index_id = crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+            "memory_store_prefix_charges_idx",
+        );
         let chunk = VECTOR_MEMORY_SLAB_CHUNK_BYTES;
         // Lengths cross chunk boundaries, fill a chunk exactly, exceed the
         // chunk size, and include empty rows.
