@@ -6,18 +6,12 @@
 
 use std::{borrow::Borrow, fmt, mem::transmute};
 
-pub use simhash::{SimHash, SimHashError, SimHasher};
-
 use bytemuck::pod_collect_to_vec;
 
 mod f32;
-pub mod simhash;
 
 #[cfg(test)]
 mod codec_test;
-
-#[cfg(test)]
-mod simhash_test;
 
 /// A wrapper struct that is used to read unaligned `f32` vectors directly from memory.
 #[repr(transparent)]

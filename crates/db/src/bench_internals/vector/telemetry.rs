@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::search::vector::hnsw::mutation::VectorBuildSessionStats;
+use crate::search::vector::VectorBuildSessionStats;
 
 #[derive(Default)]
 struct Counters {

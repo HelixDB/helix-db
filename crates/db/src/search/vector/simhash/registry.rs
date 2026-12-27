@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::search::vector::unaligned_vector::simhash::SimHasherConstructionError;
-use crate::search::vector::unaligned_vector::SimHasher;
+use super::hasher::SimHasherConstructionError;
+use super::SimHasher;
 
 /// Complete deterministic identity of one SimHash projection algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

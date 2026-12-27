@@ -189,14 +189,10 @@ fn oracle_and_kernels_cover_numeric_boundaries() {
         let euclidean_right = vec![-euclidean_limit; dimension];
         let euclidean_left_view = UnalignedVector::from_slice(&euclidean_left);
         let euclidean_right_view = UnalignedVector::from_slice(&euclidean_right);
-        let scalar = spaces::simple::euclidean_distance_non_optimized(
-            &euclidean_left_view,
-            &euclidean_right_view,
-        );
-        let dispatched =
-            spaces::simple::euclidean_distance(&euclidean_left_view, &euclidean_right_view);
-        let reverse =
-            spaces::simple::euclidean_distance(&euclidean_right_view, &euclidean_left_view);
+        let scalar =
+            kernel::euclidean_distance_non_optimized(&euclidean_left_view, &euclidean_right_view);
+        let dispatched = kernel::euclidean_distance(&euclidean_left_view, &euclidean_right_view);
+        let reverse = kernel::euclidean_distance(&euclidean_right_view, &euclidean_left_view);
         let oracle = magnitude_oracle::squared_euclidean(&euclidean_left, &euclidean_right);
         let relative_tolerance = (dimension as f64 * f64::from(f32::EPSILON)).max(1.0e-5);
         assert!(scalar.is_finite() && scalar >= 0.0);
@@ -217,9 +213,8 @@ fn oracle_and_kernels_cover_numeric_boundaries() {
         let manhattan_right = vec![-manhattan_limit; dimension];
         let manhattan_left_view = UnalignedVector::from_slice(&manhattan_left);
         let manhattan_right_view = UnalignedVector::from_slice(&manhattan_right);
-        let score = spaces::simple::manhattan_distance(&manhattan_left_view, &manhattan_right_view);
-        let reverse =
-            spaces::simple::manhattan_distance(&manhattan_right_view, &manhattan_left_view);
+        let score = kernel::manhattan_distance(&manhattan_left_view, &manhattan_right_view);
+        let reverse = kernel::manhattan_distance(&manhattan_right_view, &manhattan_left_view);
         let oracle = magnitude_oracle::manhattan(&manhattan_left, &manhattan_right);
         assert!(score.is_finite() && score >= 0.0);
         assert_eq!(score, reverse);
@@ -231,15 +226,13 @@ fn oracle_and_kernels_cover_numeric_boundaries() {
 
     let euclidean_huge = UnalignedVector::from_slice(&[1.0e20_f32]);
     let euclidean_opposite = UnalignedVector::from_slice(&[-1.0e20_f32]);
-    assert!(!spaces::simple::euclidean_distance_non_optimized(
-        &euclidean_huge,
-        &euclidean_opposite
-    )
-    .is_finite());
-    assert!(!spaces::simple::euclidean_distance(&euclidean_huge, &euclidean_opposite).is_finite());
+    assert!(
+        !kernel::euclidean_distance_non_optimized(&euclidean_huge, &euclidean_opposite).is_finite()
+    );
+    assert!(!kernel::euclidean_distance(&euclidean_huge, &euclidean_opposite).is_finite());
     let manhattan_huge = UnalignedVector::from_slice(&[f32::MAX]);
     let manhattan_opposite = UnalignedVector::from_slice(&[-f32::MAX]);
-    assert!(!spaces::simple::manhattan_distance(&manhattan_huge, &manhattan_opposite).is_finite());
+    assert!(!kernel::manhattan_distance(&manhattan_huge, &manhattan_opposite).is_finite());
 
     let special = [
         0.0,
@@ -307,13 +300,13 @@ fn oracle_and_kernels_cover_numeric_boundaries() {
         let right_view = UnalignedVector::from_slice(&right);
         let (score, reverse, oracle) = match metric {
             VectorDistanceMetric::Euclidean => (
-                spaces::simple::euclidean_distance(&left_view, &right_view),
-                spaces::simple::euclidean_distance(&right_view, &left_view),
+                kernel::euclidean_distance(&left_view, &right_view),
+                kernel::euclidean_distance(&right_view, &left_view),
                 magnitude_oracle::squared_euclidean(&left, &right),
             ),
             VectorDistanceMetric::Manhattan => (
-                spaces::simple::manhattan_distance(&left_view, &right_view),
-                spaces::simple::manhattan_distance(&right_view, &left_view),
+                kernel::manhattan_distance(&left_view, &right_view),
+                kernel::manhattan_distance(&right_view, &left_view),
                 magnitude_oracle::manhattan(&left, &right),
             ),
             VectorDistanceMetric::Cosine => unreachable!("generated domains exclude cosine"),

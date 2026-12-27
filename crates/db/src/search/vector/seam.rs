@@ -207,9 +207,9 @@ impl crate::transaction::recording::Hooks for VectorSeam {
             crate::transaction::recording::StagedWrite::Put {
                 key_bytes,
                 value_bytes,
-            } => crate::search::vector::record_benchmark_put(key_bytes, value_bytes),
+            } => crate::bench_internals::vector::telemetry::record_put(key_bytes, value_bytes),
             crate::transaction::recording::StagedWrite::Delete { key_bytes } => {
-                crate::search::vector::record_benchmark_delete(key_bytes);
+                crate::bench_internals::vector::telemetry::record_delete(key_bytes);
             }
         }
         #[cfg(not(feature = "bench-internals"))]
@@ -240,12 +240,14 @@ impl crate::transaction::recording::Hooks for VectorSeam {
         #[cfg(feature = "bench-internals")]
         match kind {
             crate::transaction::ReadKind::Point => {
-                crate::search::vector::record_benchmark_point_get();
+                crate::bench_internals::vector::telemetry::record_point_get();
             }
             crate::transaction::ReadKind::MultiGet { keys } => {
-                crate::search::vector::record_benchmark_multi_get(keys);
+                crate::bench_internals::vector::telemetry::record_multi_get(keys);
             }
-            crate::transaction::ReadKind::Scan => crate::search::vector::record_benchmark_scan(),
+            crate::transaction::ReadKind::Scan => {
+                crate::bench_internals::vector::telemetry::record_scan()
+            }
         }
         Ok(())
     }

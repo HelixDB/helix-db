@@ -25,12 +25,12 @@ use crate::index_lifecycle::IndexElementKind;
 
 use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::{
-    benchmark_telemetry_snapshot, record_benchmark_cache_stats, reset_benchmark_telemetry, Item,
-    MeasuredVectorTransaction, SearchParams, SearchResult, ValidatedVectorGenerationHandle,
+    Item, MeasuredVectorTransaction, SearchParams, SearchResult, ValidatedVectorGenerationHandle,
     VectorBuildSession, VectorDimension, VectorDistanceMetric, VectorGenerationIdentity,
-    VectorIndex, VectorIndexConfig, VectorMetadataOpen, VectorMutationBenchmarkTelemetry,
-    VectorWriteRecorder,
+    VectorIndex, VectorIndexConfig, VectorMetadataOpen, VectorWriteRecorder,
 };
+
+use super::telemetry::{self, VectorMutationBenchmarkTelemetry};
 
 const PHYSICAL_NAME: &str = "vector-batch-insert-benchmark";
 const PROPERTY_NAME: &str = "embedding";
@@ -298,7 +298,7 @@ impl VectorBatchBenchmarkFixture {
 
     /// Runs exactly one one-transaction sample.
     pub async fn run_sample(&self) -> Result<VectorBatchBenchmarkSample> {
-        reset_benchmark_telemetry();
+        telemetry::reset();
         let total_started = Instant::now();
         let transaction = self
             .db
@@ -314,7 +314,7 @@ impl VectorBatchBenchmarkFixture {
         transaction.commit().await.map_err(HelixDbError::from)?;
         let commit = commit_started.elapsed();
         let total = total_started.elapsed();
-        let telemetry = benchmark_telemetry_snapshot();
+        let telemetry = telemetry::snapshot();
 
         let (unique_final_rows, unique_final_bytes, graph_digest) = self.graph_digest().await?;
         let recall = self.recall().await?;
@@ -364,7 +364,7 @@ impl VectorBatchBenchmarkFixture {
                 .await?;
             staging.flush(&write)?.enforce_limits(&write)?.admit();
         }
-        record_benchmark_cache_stats(session.stats());
+        telemetry::record_cache_stats(session.stats());
         Ok(())
     }
 

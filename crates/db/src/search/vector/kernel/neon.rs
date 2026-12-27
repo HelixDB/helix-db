@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn test_spaces_neon() {
         use super::*;
-        use crate::search::vector::spaces::simple::{
+        use crate::search::vector::kernel::{
             dot_product_non_optimized, euclidean_distance_non_optimized,
         };
         use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -175,10 +175,10 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     fn neon_kernels_agree_with_scalar_on_rounding_sensitive_input() {
         use super::*;
-        use crate::search::vector::spaces::kernel_agreement::{
+        use crate::search::vector::kernel::agreement::{
             assert_agrees, dot_scale, TestRng, AGREEMENT_DIMENSIONS,
         };
-        use crate::search::vector::spaces::simple::{
+        use crate::search::vector::kernel::{
             dot_product_non_optimized, euclidean_distance_non_optimized,
         };
         use crate::search::vector::unaligned_vector::UnalignedVector;
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     fn neon_squared_norm_agrees_with_scalar_reference() {
-        use crate::search::vector::spaces::kernel_agreement::assert_squared_norm_kernel;
+        use crate::search::vector::kernel::agreement::assert_squared_norm_kernel;
 
         if std::arch::is_aarch64_feature_detected!("neon") {
             assert_squared_norm_kernel(

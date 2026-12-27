@@ -7,9 +7,12 @@
 //! capacity failures before a projection table becomes visible.
 use std::sync::Arc;
 
+use bytemuck::try_cast_slice;
+
 use crate::encoding::v2::values::indexes::vector::simhash::{
     extend_with_hyperplanes, seeded_hyperplane_components, CURRENT_SIMHASH_SEED,
 };
+use crate::search::vector::unaligned_vector::UnalignedVector;
 
 /// 64-bit SimHash code for locality-sensitive hashing
 ///
@@ -231,6 +234,25 @@ impl SimHasher {
     }
 }
 
+impl UnalignedVector {
+    /// Computes the SimHash of this vector using the provided hasher.
+    ///
+    /// Aligned bytes are hashed as an `f32` slice. Unaligned bytes are hashed
+    /// through a repeatable iterator in the same accumulation order, so both
+    /// paths give the same bits without copying the vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimHashError::DimensionMismatch`] when the vector length
+    /// differs from the dimension bound to `hasher`.
+    pub fn compute_simhash(&self, hasher: &SimHasher) -> Result<SimHash, SimHashError> {
+        let Ok(values) = try_cast_slice::<u8, f32>(self.as_bytes()) else {
+            return hasher.hash_from_repeated_iter(|| self.iter());
+        };
+        hasher.hash_from_slice(values)
+    }
+}
+
 /// Failure to size or allocate deterministic SimHash projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SimHasherConstructionError {
@@ -249,6 +271,10 @@ pub enum SimHashError {
     #[error("Vector dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch { expected: usize, actual: usize },
 }
+
+#[cfg(test)]
+#[path = "hasher_test.rs"]
+mod hasher_test;
 
 #[cfg(test)]
 mod tests {
