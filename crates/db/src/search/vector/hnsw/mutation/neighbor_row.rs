@@ -285,10 +285,9 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// Cache absence means only “not loaded.” A storage miss is installed as
     /// `KnownAbsent` and returns no neighbors, while a present row is validated
-    /// against its layer degree before use. Admission then enforces the
-    /// operation cache bound, which never evicts the row just installed: it is
-    /// the most recently used row, and the bound stops evicting before the
-    /// last row. Callers that change the cache copy the neighbors first.
+    /// against its layer degree before use. A session evicts only between
+    /// entities, so a row one mutation loads stays loaded until it ends.
+    /// Callers that change the cache copy the neighbors first.
     pub(in crate::search::vector) async fn load_neighbors_for_mutation<'cache>(
         &self,
         txn: &MeasuredVectorTransaction<'_>,

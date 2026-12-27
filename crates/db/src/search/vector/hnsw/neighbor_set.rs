@@ -287,15 +287,21 @@ pub(crate) enum NeighborSetError {
 ///
 /// `candidates` must be sorted by distance to `ref_item` (closest first), each
 /// with its Item for inter-candidate distance checks, or none when it has no
-/// item. Falls back to the closest remaining candidates with an item if
-/// diversity filtering yields fewer than `m` results. Missing item rows are
+/// item. A candidate is diverse unless a selected one is closer to it than
+/// `ref_item` is. Falls back to the closest remaining candidates with an item
+/// if diversity filtering yields fewer than `m` results. Missing item rows are
 /// never persisted as new graph neighbors.
+///
+/// Copies of `ref_item` are all as close to each other as to it, so none rules
+/// another out. They count as diverse for the first half of the row only: a
+/// group of copies larger than a row would otherwise fill the rows of all its
+/// members and leave the group without a link to the rest of the graph.
 pub(crate) fn select_diverse<'a, D: Distance>(
     ref_item: &Item<'_, D>,
     candidates: impl Iterator<Item = (Candidate, Option<&'a Item<'static, D>>)> + Clone,
     m: usize,
 ) -> Result<Vec<NodeId>, HelixDbError> {
-    let _ = ref_item; // ref_item context is captured in candidate distances
+    let copy_distance = D::distance(ref_item, ref_item);
     let mut selected: Vec<NodeId> = Vec::with_capacity(m);
     let mut selected_items: Vec<&'a Item<'static, D>> = Vec::with_capacity(m);
 
@@ -306,6 +312,9 @@ pub(crate) fn select_diverse<'a, D: Distance>(
         let Some(c_item) = c_item else {
             continue;
         };
+        if selected.len() >= m / 2 && c.score() <= copy_distance {
+            continue;
+        }
 
         let mut is_diverse = true;
         for selected_item in &selected_items {
@@ -606,5 +615,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(selected, vec![1, 2]);
+    }
+
+    /// Selects four neighbors for an owner at 0 with nodes 1, 2, ... at
+    /// `positions`, closest first.
+    fn selected_on_a_line(positions: &[f32]) -> Vec<NodeId> {
+        let items = positions.iter().copied().map(euclidean_item);
+        let items = items.collect::<Vec<_>>();
+        let candidates = (1..)
+            .zip(positions)
+            .zip(&items)
+            .map(|((node_id, position), item)| {
+                let distance = position * position;
+                (Candidate::try_new(node_id, distance).unwrap(), Some(item))
+            });
+        select_diverse(&euclidean_item(0.0), candidates, 4).unwrap()
+    }
+
+    /// Copies of the owner take half of the row, and the rest of it only when
+    /// no other node wants it.
+    #[test]
+    fn copies_of_the_owner_leave_half_the_row_to_other_nodes() {
+        for (label, positions, selected) in [
+            (
+                "two others fill it",
+                &[0.0, 0.0, 0.0, 0.0, -3.0, 4.0][..],
+                [1, 2, 5, 6],
+            ),
+            (
+                "one other leaves a slot to the closest copy",
+                &[0.0, 0.0, 0.0, 0.0, -3.0],
+                [1, 2, 5, 3],
+            ),
+            (
+                "a node beside a selected one does not",
+                &[0.0, 0.0, 0.0, 0.0, -3.0, -3.1],
+                [1, 2, 5, 3],
+            ),
+            ("copies alone fill the row", &[0.0; 6], [1, 2, 3, 4]),
+        ] {
+            assert_eq!(selected_on_a_line(positions), selected, "{label}");
+        }
     }
 }
