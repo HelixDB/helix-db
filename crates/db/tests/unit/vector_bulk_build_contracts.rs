@@ -722,8 +722,7 @@ async fn building_index(
     operation_id: IndexOperationId,
 ) -> VectorIndex<Euclidean> {
     let record = read_index(db, SCOPE, definition).await;
-    let IndexStateVectorPhysical { layout } =
-        IndexStateVectorPhysical::from_record(&record).expect("building record is vector");
+    let layout = vector_layout(&record).expect("building record is vector");
     let VectorPhysicalLayout::Unpartitioned { physical_index_id } = layout else {
         panic!("fixture build is unpartitioned");
     };
@@ -5805,10 +5804,9 @@ async fn an_admitted_abort_or_drop_leaves_every_bulk_row_to_its_entry() {
         let (build_id, index_id, generation) =
             create_build(&db, SCOPE, &definition, SOURCE - 1).await;
         let building = building_index(&db, &definition, build_id).await;
-        let IndexStateVectorPhysical {
-            layout: VectorPhysicalLayout::Unpartitioned { physical_index_id },
-        } = IndexStateVectorPhysical::from_record(&read_index(&db, SCOPE, &definition).await)
-            .expect("building record is vector")
+        let VectorPhysicalLayout::Unpartitioned { physical_index_id } =
+            vector_layout(&read_index(&db, SCOPE, &definition).await)
+                .expect("building record is vector")
         else {
             panic!("fixture build is unpartitioned");
         };

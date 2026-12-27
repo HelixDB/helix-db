@@ -486,6 +486,7 @@ async fn uncommitted_step_drops_its_session_and_the_retry_matches_golden() {
             &transaction,
             build.scope,
             &operation,
+            DriverPreparation::Nothing,
             limits_with_output_operations(2_048),
         )
         .await

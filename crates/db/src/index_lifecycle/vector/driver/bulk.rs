@@ -4026,7 +4026,7 @@ impl<D: Distance> WriteBatch<'_, D> {
                 step.operation,
                 kind,
                 entity_id,
-                Some(document.partition().clone()),
+                document.partition().clone(),
             )?;
             self.accounting
                 .admit(row.input_bytes, cumulative, bytes, lifecycle.0, lifecycle.1)?;

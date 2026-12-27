@@ -427,7 +427,7 @@ impl MutationIndexCatalog {
                     );
                 }
                 ValidatedDynamicIndexDefinition::Vector(definition) => {
-                    let ordinal = vector.include_catalog_entry(entry)?;
+                    let ordinal = vector.include_catalog_entry(entry, definition)?;
                     routes.register(
                         definition.element_kind(),
                         definition.label().as_str(),

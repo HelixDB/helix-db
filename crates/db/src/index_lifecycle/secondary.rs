@@ -55,9 +55,9 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result, SecondaryIndexValueError};
 use crate::index_lifecycle::outbox::{
-    CleanupEnd, CommittedOperationStep, CommittedStepState, IndexOperationDriver,
-    IndexOperationStepExecution, IndexOperationStepPermit, IndexOperationStepResult,
-    PreparedIndexOperationStep,
+    CleanupEnd, CommittedOperationStep, CommittedStepState, DriverPreparation,
+    IndexOperationDriver, IndexOperationStepExecution, IndexOperationStepPermit,
+    IndexOperationStepResult, PreparedIndexOperationStep,
 };
 use crate::index_lifecycle::repository::ReaderStorageCompatibility;
 use crate::index_lifecycle::work::{
@@ -1567,6 +1567,7 @@ impl IndexOperationDriver for SecondaryIndexDriver {
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        _preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
         let record = load_operation_index(transaction, scope, operation).await?;
@@ -10402,6 +10403,7 @@ mod tests {
                 &transaction,
                 DataScope::LegacyUnscoped,
                 &operation,
+                DriverPreparation::Nothing,
                 limits,
             )
             .await
@@ -10693,6 +10695,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
+                    DriverPreparation::Nothing,
                     SearchIndexBackfillLimits::default().batch(),
                 )
                 .await
@@ -11847,6 +11850,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
+                    DriverPreparation::Nothing,
                     SearchIndexBackfillLimits::default().batch(),
                 )
                 .await
@@ -13627,7 +13631,14 @@ mod tests {
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("driver-owned catch-up transaction begins");
         driver
-            .step(&db, &transaction, scope, &operation, one_entity_limits())
+            .step(
+                &db,
+                &transaction,
+                scope,
+                &operation,
+                DriverPreparation::Nothing,
+                one_entity_limits(),
+            )
             .await
             .expect("driver-owned catch-up executes");
         transaction
@@ -13701,7 +13712,14 @@ mod tests {
         )
         .expect("one-update limits are internally consistent");
         let execution = driver
-            .step(&db, &transaction, scope, &operation, one_update_limits)
+            .step(
+                &db,
+                &transaction,
+                scope,
+                &operation,
+                DriverPreparation::Nothing,
+                one_update_limits,
+            )
             .await
             .expect("bounded driver-owned catch-up executes");
         assert!(
@@ -14504,6 +14522,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
+                    DriverPreparation::Nothing,
                     SearchIndexBackfillLimits::default().batch(),
                 )
                 .await

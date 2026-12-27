@@ -1259,6 +1259,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             unreachable!("a lost claim never steps")
@@ -1626,6 +1627,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             let entities = IndexOperationStatus::from_record(operation)
@@ -1785,10 +1787,11 @@ mod tests {
             transaction: &DbTransaction,
             scope: DataScope,
             operation: &IndexOperationRecord,
+            preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             self.counting
-                .step(db, transaction, scope, operation, limits)
+                .step(db, transaction, scope, operation, preparation, limits)
                 .await
         }
 
@@ -2116,6 +2119,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             let operation_id = operation.operation_id();

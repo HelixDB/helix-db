@@ -274,8 +274,8 @@ async fn empty_tenant_reclamation_fails_closed() {
 ///
 /// Staging queued effects or targeting planning at a text generation fails
 /// closed, as do a routed ordinal outside the classified catalog, a
-/// classifier entry whose record or handle is another family's, and a text
-/// build route whose record is not building.
+/// classifier entry whose handle is another family's, and a text build route
+/// whose record is not building.
 #[tokio::test]
 async fn other_family_targets_fail_closed() {
     let db = Db::builder("vector-publication-other-family", Arc::new(InMemory::new()))
@@ -335,15 +335,17 @@ async fn other_family_targets_fail_closed() {
         routed.queued_target(0),
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("outside its catalog")
     ));
+    let ValidatedDynamicIndexDefinition::Vector(vector_definition) = definition(None) else {
+        unreachable!("fixture definition is vector");
+    };
     assert!(matches!(
-        routed.include_catalog_entry(MutationCatalogEntry::Building(&text_record)),
-        Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("another family")
-    ));
-    assert!(matches!(
-        routed.include_catalog_entry(MutationCatalogEntry::Active {
-            record: &text_record,
-            handle: &text_handle,
-        }),
+        routed.include_catalog_entry(
+            MutationCatalogEntry::Active {
+                record: &text_record,
+                handle: &text_handle,
+            },
+            &vector_definition,
+        ),
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("another family handle")
     ));
     // A text build route whose record is not building has no owning build.
