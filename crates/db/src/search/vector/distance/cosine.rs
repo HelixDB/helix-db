@@ -10,6 +10,7 @@ use crate::search::vector::{
     item::Item,
     spaces::simple,
     unaligned_vector::UnalignedVector,
+    VectorDistanceMetric,
 };
 
 /// Relative half-width per component of the interval [`fast_norm`] proves
@@ -143,15 +144,11 @@ impl Distance for Cosine {
     type Header = NodeHeaderCosine;
 
     const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
-        metric: vector_values::ActiveMetricKind::Cosine,
+        metric: VectorDistanceMetric::Cosine,
         codec: vector_values::ActiveVectorCodec::F32V1,
         score: vector_values::ActiveScoreSemantic::CosineHalfF32V1,
         cosine_norm: Some(vector_values::CosineNormPolicyId::RejectZeroScaledL2V1),
     };
-
-    fn name() -> &'static str {
-        "cosine"
-    }
 
     fn new_header(vector: &UnalignedVector) -> Self::Header {
         NodeHeaderCosine {

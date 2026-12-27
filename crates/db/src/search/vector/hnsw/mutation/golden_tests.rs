@@ -300,7 +300,7 @@ struct Namespace<D: Distance> {
 /// shared by every namespace.
 async fn run<D: Distance>(dimension: usize, seeds: &[u64], planner: Planner) -> Digests {
     // Planners of one seed share a namespace, so their digests compare.
-    let name = |seed: u64| format!("golden-{}-{seed}", D::name());
+    let name = |seed: u64| format!("golden-{}-{seed}", D::SEMANTICS.metric().as_str());
     let db = slatedb::Db::open(name(seeds[0]), Arc::new(InMemory::new()))
         .await
         .unwrap();

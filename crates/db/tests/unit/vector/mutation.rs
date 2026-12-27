@@ -1302,7 +1302,7 @@ async fn run_build_session_limit_contract<D: Distance>() {
 
     let db = session_test_db(&format!(
         "production-vector-build-session-limits-{}",
-        D::name()
+        D::SEMANTICS.metric().as_str()
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1369,7 +1369,7 @@ async fn run_build_session_flush_recovery_contract<D: Distance>() {
 
     let db = session_test_db(&format!(
         "production-vector-build-session-flush-failure-{}",
-        D::name()
+        D::SEMANTICS.metric().as_str()
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1402,7 +1402,7 @@ async fn run_build_session_flush_edge_contract<D: Distance>() {
     let identity = session_identity(DataScope::LegacyUnscoped, 52);
     let db = session_test_db(&format!(
         "production-vector-build-session-flush-edges-{}",
-        D::name()
+        D::SEMANTICS.metric().as_str()
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();

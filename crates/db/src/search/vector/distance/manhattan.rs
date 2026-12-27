@@ -8,6 +8,7 @@ use crate::search::vector::{
     item::Item,
     spaces::simple::{dot_product, manhattan_distance},
     unaligned_vector::UnalignedVector,
+    VectorDistanceMetric,
 };
 
 /// A taxicab geometry or a Manhattan geometry is a geometry whose usual distance function
@@ -35,15 +36,11 @@ impl Distance for Manhattan {
     type Header = NodeHeaderManhattan;
 
     const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
-        metric: vector_values::ActiveMetricKind::Manhattan,
+        metric: VectorDistanceMetric::Manhattan,
         codec: vector_values::ActiveVectorCodec::F32V1,
         score: vector_values::ActiveScoreSemantic::ManhattanF32V1,
         cosine_norm: None,
     };
-
-    fn name() -> &'static str {
-        "manhattan"
-    }
 
     fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderManhattan { bias: 0.0 }

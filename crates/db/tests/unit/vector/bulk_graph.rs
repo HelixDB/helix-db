@@ -379,9 +379,13 @@ async fn assert_one_thread_build_stores_the_serial_build_rows<D: Distance>() {
             serial.keys().collect::<Vec<_>>(),
             bulk.keys().collect::<Vec<_>>(),
             "{} seed {seed}: same row keys",
-            D::name()
+            D::SEMANTICS.metric().as_str()
         );
-        assert!(serial == bulk, "{} seed {seed}: same row values", D::name());
+        assert!(
+            serial == bulk,
+            "{} seed {seed}: same row values",
+            D::SEMANTICS.metric().as_str()
+        );
     }
 }
 

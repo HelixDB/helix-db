@@ -52,9 +52,9 @@ fn adaptive_bypass_policy(mode: SimHashMode) -> AdaptiveBypassPolicy {
 #[test]
 fn compatibility_contracts() {
     for metric in [
-        ActiveMetricKind::Cosine,
-        ActiveMetricKind::Euclidean,
-        ActiveMetricKind::Manhattan,
+        VectorDistanceMetric::Cosine,
+        VectorDistanceMetric::Euclidean,
+        VectorDistanceMetric::Manhattan,
     ] {
         for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
             for adaptive_enabled in [false, true] {
@@ -69,7 +69,7 @@ fn compatibility_contracts() {
                 )
                 .decide(context());
                 let filtering_expected =
-                    metric == ActiveMetricKind::Cosine && !matches!(mode, SimHashMode::Off);
+                    metric == VectorDistanceMetric::Cosine && !matches!(mode, SimHashMode::Off);
                 assert_eq!(decision.fetch_missing, filtering_expected);
                 assert_eq!(decision.filter_cached, filtering_expected);
                 assert_eq!(decision.threshold.is_some(), filtering_expected);
@@ -84,7 +84,7 @@ fn compatibility_contracts() {
 fn fixed_and_bypass_contracts() {
     assert!(SearchBeamWidth::try_new(0, ResultCount::try_new(1).unwrap()).is_err());
     let fixed = Layer0Policy::from_deployed(
-        ActiveMetricKind::Cosine,
+        VectorDistanceMetric::Cosine,
         SimHashMode::Always,
         threshold(37),
         ratio(0.4),
@@ -99,7 +99,7 @@ fn fixed_and_bypass_contracts() {
     assert_eq!(active.base_sampling_probability, 0.4);
 
     let bypassed = Layer0Policy::from_deployed(
-        ActiveMetricKind::Cosine,
+        VectorDistanceMetric::Cosine,
         SimHashMode::Adaptive,
         threshold(37),
         ratio(0.4),
@@ -127,7 +127,7 @@ fn fixed_and_bypass_contracts() {
     assert_eq!(small.sampling, SamplingDecision::Exhaustive);
 
     let defer_all = Layer0Policy::from_deployed(
-        ActiveMetricKind::Cosine,
+        VectorDistanceMetric::Cosine,
         SimHashMode::Always,
         threshold(43),
         ratio(0.0),
@@ -148,7 +148,7 @@ fn fixed_and_bypass_contracts() {
 #[test]
 fn adaptive_contracts() {
     let policy = Layer0Policy::from_deployed(
-        ActiveMetricKind::Cosine,
+        VectorDistanceMetric::Cosine,
         SimHashMode::Adaptive,
         threshold(43),
         ratio(0.3),
@@ -192,7 +192,7 @@ fn adaptive_contracts() {
     );
 
     let zero_threshold = Layer0Policy::from_deployed(
-        ActiveMetricKind::Cosine,
+        VectorDistanceMetric::Cosine,
         SimHashMode::Adaptive,
         threshold(0),
         ratio(0.5),
@@ -353,7 +353,7 @@ fn cosine_decisions_are_pinned() {
         (SimHashMode::Adaptive, true, adaptive),
     ] {
         let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             mode,
             threshold(43),
             ratio(0.4),
@@ -370,7 +370,7 @@ fn cosine_decisions_are_pinned() {
     }
 
     let overridden = Layer0Policy::from_deployed(
-        ActiveMetricKind::Cosine,
+        VectorDistanceMetric::Cosine,
         SimHashMode::Always,
         threshold(43),
         ratio(0.4),
@@ -394,7 +394,10 @@ fn cosine_decisions_are_pinned() {
 /// contract for them, and sampling exists only to pair with filtering.
 #[test]
 fn non_cosine_metrics_never_sample_in_any_mode() {
-    for metric in [ActiveMetricKind::Euclidean, ActiveMetricKind::Manhattan] {
+    for metric in [
+        VectorDistanceMetric::Euclidean,
+        VectorDistanceMetric::Manhattan,
+    ] {
         for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
             for adaptive_enabled in [false, true] {
                 for sampling_ratio in [0.0, 0.4, 0.8, 1.0] {
@@ -422,7 +425,10 @@ fn non_cosine_metrics_never_sample_in_any_mode() {
 /// Verifies the explicit pre-sampling dial still applies without SimHash.
 #[test]
 fn non_cosine_explicit_pre_sampling_dial_still_applies() {
-    for metric in [ActiveMetricKind::Euclidean, ActiveMetricKind::Manhattan] {
+    for metric in [
+        VectorDistanceMetric::Euclidean,
+        VectorDistanceMetric::Manhattan,
+    ] {
         for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
             let decision = Layer0Policy::from_deployed(
                 metric,
@@ -454,9 +460,9 @@ fn non_cosine_explicit_pre_sampling_dial_still_applies() {
 fn query_fingerprint_is_bound_only_when_filtering_or_sampling() {
     let fingerprint = SimHash::from_bits(0x5a5a_5a5a_5a5a_5a5a);
     for metric in [
-        ActiveMetricKind::Cosine,
-        ActiveMetricKind::Euclidean,
-        ActiveMetricKind::Manhattan,
+        VectorDistanceMetric::Cosine,
+        VectorDistanceMetric::Euclidean,
+        VectorDistanceMetric::Manhattan,
     ] {
         for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
             for adaptive_enabled in [false, true] {
@@ -474,7 +480,8 @@ fn query_fingerprint_is_bound_only_when_filtering_or_sampling() {
                         failure(0.1),
                     )
                     .with_adaptive_bypass(adaptive_bypass_policy(mode));
-                    let observed = (metric == ActiveMetricKind::Cosine && mode != SimHashMode::Off)
+                    let observed = (metric == VectorDistanceMetric::Cosine
+                        && mode != SimHashMode::Off)
                         || pre_sampling_override.is_some_and(|dial| dial < 1.0);
 
                     let mut calls = 0usize;

@@ -1042,7 +1042,7 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
 ) -> Result<Vec<SearchResult>, HelixDbError> {
     let query_vector = ValidatedMetricVector::try_new(
         UnalignedVector::from_slice(query),
-        D::SEMANTICS.distance_metric(),
+        D::SEMANTICS.metric(),
         dimension,
     )
     .map_err(HelixDbError::from)?;
@@ -1055,7 +1055,7 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
         .map(|(node_id, vector)| {
             let candidate = ValidatedMetricVector::try_new(
                 UnalignedVector::from_slice(vector),
-                D::SEMANTICS.distance_metric(),
+                D::SEMANTICS.metric(),
                 dimension,
             )
             .map_err(HelixDbError::from)?;
@@ -1121,7 +1121,7 @@ where
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
         let query_vector = ValidatedMetricVector::try_new(
             UnalignedVector::from_slice(query),
-            D::SEMANTICS.distance_metric(),
+            D::SEMANTICS.metric(),
             expected_dimension,
         )
         .map_err(HelixDbError::from)?;

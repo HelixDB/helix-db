@@ -627,7 +627,7 @@ impl<D: Distance> Direct<D> {
 /// both after every commit. Returns the rows sessions evicted.
 async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>) -> u64 {
     let mut rng = Rng(seed);
-    let name = format!("direct-graph-{}-{seed}", D::name());
+    let name = format!("direct-graph-{}-{seed}", D::SEMANTICS.metric().as_str());
     let db = slatedb::Db::open(name.as_str(), Arc::new(InMemory::new()))
         .await
         .unwrap();

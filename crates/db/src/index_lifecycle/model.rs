@@ -10,6 +10,8 @@ use crate::config::{
     RangeIndexDirection, SecondaryIndexDefinition, TextAnalyzerKind, TextElementType,
     TextIndexDefinition, VectorElementType, VectorIndexDefinition,
 };
+use crate::encoding::v2::values::indexes::vector as vector_values;
+use crate::search::vector::distance::{self, Distance};
 use crate::search::vector::{VectorDistanceMetric, SIMHASH_BITS};
 
 /// Maximum UTF-8 byte length of an index label, property, or tenant property.
@@ -575,6 +577,18 @@ pub enum VectorScoreSemanticV2 {
     ManhattanF32V1 = 0x03,
 }
 
+impl From<vector_values::ActiveScoreSemantic> for VectorScoreSemanticV2 {
+    fn from(score: vector_values::ActiveScoreSemantic) -> Self {
+        match score {
+            vector_values::ActiveScoreSemantic::CosineHalfF32V1 => Self::CosineHalfF32V1,
+            vector_values::ActiveScoreSemantic::SquaredEuclideanF32V1 => {
+                Self::SquaredEuclideanF32V1
+            }
+            vector_values::ActiveScoreSemantic::ManhattanF32V1 => Self::ManhattanF32V1,
+        }
+    }
+}
+
 /// Metric-specific zero-norm handling contract.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -583,6 +597,17 @@ pub enum CosineNormPolicyV2 {
     NotApplicable = 0x00,
     /// Reject a zero scaled-L2 norm at the public boundary.
     RejectZeroScaledL2V1 = 0x01,
+}
+
+impl From<Option<vector_values::CosineNormPolicyId>> for CosineNormPolicyV2 {
+    fn from(policy: Option<vector_values::CosineNormPolicyId>) -> Self {
+        match policy {
+            Some(vector_values::CosineNormPolicyId::RejectZeroScaledL2V1) => {
+                Self::RejectZeroScaledL2V1
+            }
+            None => Self::NotApplicable,
+        }
+    }
 }
 
 /// Predicate-agnostic routing rows available to one vector generation.
@@ -1205,27 +1230,17 @@ pub struct VectorGenerationDescriptor {
 
 impl VectorGenerationDescriptor {
     /// Derives the only legal active descriptor for a validated definition.
+    ///
+    /// The score semantic and cosine norm policy are those of the metric's
+    /// distance kernel.
     pub fn for_definition(definition: &ValidatedVectorIndexDefinition) -> Self {
-        let (score_semantic, cosine_norm_policy) = match definition.metric() {
-            VectorDistanceMetric::Cosine => (
-                VectorScoreSemanticV2::CosineHalfF32V1,
-                CosineNormPolicyV2::RejectZeroScaledL2V1,
-            ),
-            VectorDistanceMetric::Euclidean => (
-                VectorScoreSemanticV2::SquaredEuclideanF32V1,
-                CosineNormPolicyV2::NotApplicable,
-            ),
-            VectorDistanceMetric::Manhattan => (
-                VectorScoreSemanticV2::ManhattanF32V1,
-                CosineNormPolicyV2::NotApplicable,
-            ),
-        };
+        let semantics = distance::with_distance!(definition.metric(), D => D::SEMANTICS);
         Self {
             dimension: definition.dimension,
             metric: definition.metric(),
             codec: definition.codec(),
-            score_semantic,
-            cosine_norm_policy,
+            score_semantic: semantics.score().into(),
+            cosine_norm_policy: semantics.cosine_norm().into(),
             routing_layout: VectorRoutingLayoutV2::SimHashDirectoryV1,
         }
     }
@@ -1270,23 +1285,10 @@ impl VectorGenerationDescriptor {
                 field: "descriptor dimension",
                 reason: "must be non-zero",
             })?;
-        let legal = matches!(
-            (metric, score_semantic, cosine_norm_policy),
-            (
-                VectorDistanceMetric::Cosine,
-                VectorScoreSemanticV2::CosineHalfF32V1,
-                CosineNormPolicyV2::RejectZeroScaledL2V1
-            ) | (
-                VectorDistanceMetric::Euclidean,
-                VectorScoreSemanticV2::SquaredEuclideanF32V1,
-                CosineNormPolicyV2::NotApplicable
-            ) | (
-                VectorDistanceMetric::Manhattan,
-                VectorScoreSemanticV2::ManhattanF32V1,
-                CosineNormPolicyV2::NotApplicable
-            )
-        );
-        if !legal {
+        let semantics = distance::with_distance!(metric, D => D::SEMANTICS);
+        if score_semantic != VectorScoreSemanticV2::from(semantics.score())
+            || cosine_norm_policy != CosineNormPolicyV2::from(semantics.cosine_norm())
+        {
             return Err(IndexV2ModelError::VectorDescriptorMismatch);
         }
         Ok(Self {
@@ -1950,6 +1952,82 @@ mod tests {
         assert_eq!(legacy.routing_layout(), VectorRoutingLayoutV2::LegacyHnsw);
         assert!(current.matches_definition(&definition));
         assert!(legacy.matches_definition(&definition));
+    }
+
+    /// Pins the stored score semantic and cosine norm policy of each metric,
+    /// and that a decoded descriptor carrying any other pairing is rejected.
+    #[test]
+    fn vector_descriptor_score_and_norm_are_frozen_for_every_metric() {
+        let frozen = [
+            (
+                VectorDistanceMetric::Cosine,
+                VectorScoreSemanticV2::CosineHalfF32V1,
+                CosineNormPolicyV2::RejectZeroScaledL2V1,
+            ),
+            (
+                VectorDistanceMetric::Euclidean,
+                VectorScoreSemanticV2::SquaredEuclideanF32V1,
+                CosineNormPolicyV2::NotApplicable,
+            ),
+            (
+                VectorDistanceMetric::Manhattan,
+                VectorScoreSemanticV2::ManhattanF32V1,
+                CosineNormPolicyV2::NotApplicable,
+            ),
+        ];
+        for (metric, score, norm) in frozen {
+            let definition = ValidatedVectorIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "Doc",
+                "embedding",
+                None::<String>,
+                3,
+                metric,
+                16,
+                32,
+                64,
+                0.5,
+                4,
+                0.75,
+                false,
+                0.25,
+            )
+            .unwrap();
+            let descriptor = VectorGenerationDescriptor::for_definition(&definition);
+            assert_eq!(
+                (
+                    descriptor.metric(),
+                    descriptor.score_semantic(),
+                    descriptor.cosine_norm_policy()
+                ),
+                (metric, score, norm)
+            );
+        }
+        for (metric, _, _) in frozen {
+            for (_, score, _) in frozen {
+                for norm in [
+                    CosineNormPolicyV2::NotApplicable,
+                    CosineNormPolicyV2::RejectZeroScaledL2V1,
+                ] {
+                    let decoded = VectorGenerationDescriptor::try_new(
+                        3,
+                        metric,
+                        ActiveVectorCodecV2::F32V1,
+                        score,
+                        norm,
+                    );
+                    if frozen.contains(&(metric, score, norm)) {
+                        assert!(decoded.is_ok(), "{metric:?} {score:?} {norm:?}");
+                    } else {
+                        assert_eq!(
+                            decoded,
+                            Err(IndexV2ModelError::VectorDescriptorMismatch),
+                            "{metric:?} {score:?} {norm:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

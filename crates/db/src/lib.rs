@@ -82,8 +82,8 @@ pub mod bench_internals {
     };
     pub use crate::search::vector::{
         VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-        VectorBatchBenchmarkMetric, VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
-        VectorMemoryBenchmarkFixture, VectorMemoryBenchmarkShape, VectorMemoryBenchmarkStore,
+        VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload, VectorMemoryBenchmarkFixture,
+        VectorMemoryBenchmarkShape, VectorMemoryBenchmarkStore,
     };
 }
 

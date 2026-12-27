@@ -84,17 +84,6 @@ pub(crate) enum VectorEntityKind {
     Edge = 2,
 }
 
-/// Metric proven available for active descriptor-bound reads and writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ActiveMetricKind {
-    /// Current cosine metric.
-    Cosine,
-    /// Current squared-Euclidean ranking metric.
-    Euclidean,
-    /// Current Manhattan metric.
-    Manhattan,
-}
-
 /// Codec proven safe for active descriptor-bound reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ActiveVectorCodec {

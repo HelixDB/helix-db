@@ -5,7 +5,7 @@ mod telemetry;
 
 pub use batch::{
     VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-    VectorBatchBenchmarkMetric, VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
+    VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
 };
 pub(crate) use telemetry::{
     observe_retained_payload, record_cache_stats, record_delete, record_multi_get,

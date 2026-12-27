@@ -9,10 +9,9 @@
 
 use std::num::NonZeroUsize;
 
-use crate::encoding::v2::values::indexes::vector::ActiveMetricKind;
 use crate::search::vector::{
     CollisionThreshold, DistanceScore, FailureProbability, SearchBeamWidth, SimHash, SimHashMode,
-    UnitInterval,
+    UnitInterval, VectorDistanceMetric,
 };
 
 /// Closed layer-zero pruning strategy for one query.
@@ -60,7 +59,7 @@ impl Layer0Policy {
     /// mode for Euclidean and Manhattan, is exhaustive. An explicit
     /// pre-sampling override still applies in every case.
     pub(crate) fn from_deployed(
-        metric: ActiveMetricKind,
+        metric: VectorDistanceMetric,
         mode: SimHashMode,
         configured_threshold: CollisionThreshold,
         sampling_ratio: UnitInterval,
@@ -71,20 +70,24 @@ impl Layer0Policy {
         let pruning = match (metric, mode, adaptive_enabled) {
             (_, SimHashMode::Off, _)
             | (
-                ActiveMetricKind::Euclidean | ActiveMetricKind::Manhattan,
+                VectorDistanceMetric::Euclidean | VectorDistanceMetric::Manhattan,
                 SimHashMode::Always | SimHashMode::Adaptive,
                 _,
             ) => Layer0Pruning::Exhaustive,
-            (ActiveMetricKind::Cosine, SimHashMode::Always, _)
-            | (ActiveMetricKind::Cosine, SimHashMode::Adaptive, false) => Layer0Pruning::Fixed {
-                threshold: configured_threshold,
-                ratio: sampling_ratio,
-            },
-            (ActiveMetricKind::Cosine, SimHashMode::Adaptive, true) => Layer0Pruning::Adaptive {
-                configured: configured_threshold,
-                failure,
-                base: sampling_ratio,
-            },
+            (VectorDistanceMetric::Cosine, SimHashMode::Always, _)
+            | (VectorDistanceMetric::Cosine, SimHashMode::Adaptive, false) => {
+                Layer0Pruning::Fixed {
+                    threshold: configured_threshold,
+                    ratio: sampling_ratio,
+                }
+            }
+            (VectorDistanceMetric::Cosine, SimHashMode::Adaptive, true) => {
+                Layer0Pruning::Adaptive {
+                    configured: configured_threshold,
+                    failure,
+                    base: sampling_ratio,
+                }
+            }
         };
         Self {
             pruning,
@@ -700,9 +703,9 @@ mod tests {
     #[test]
     fn compatibility_table_samples_only_where_simhash_filters() {
         for metric in [
-            ActiveMetricKind::Cosine,
-            ActiveMetricKind::Euclidean,
-            ActiveMetricKind::Manhattan,
+            VectorDistanceMetric::Cosine,
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Manhattan,
         ] {
             for mode in [SimHashMode::Off, SimHashMode::Always, SimHashMode::Adaptive] {
                 for adaptive_enabled in [false, true] {
@@ -717,7 +720,7 @@ mod tests {
                     )
                     .decide(context());
                     let filtering_expected =
-                        metric == ActiveMetricKind::Cosine && !matches!(mode, SimHashMode::Off);
+                        metric == VectorDistanceMetric::Cosine && !matches!(mode, SimHashMode::Off);
                     assert_eq!(decision.fetch_missing, filtering_expected);
                     assert_eq!(decision.filter_cached, filtering_expected);
                     assert_eq!(decision.threshold.is_some(), filtering_expected);
@@ -734,7 +737,7 @@ mod tests {
     #[test]
     fn fixed_mode_uses_configured_threshold_exactly() {
         let decision = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Always,
             threshold(37),
             ratio(0.5),
@@ -750,7 +753,7 @@ mod tests {
     #[test]
     fn bypass_disables_cached_and_missing_filtering_together() {
         let decision = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Adaptive,
             threshold(43),
             ratio(0.5),
@@ -782,7 +785,7 @@ mod tests {
     #[test]
     fn adaptive_bypass_policy_owns_triggers_windows_and_cooldown() {
         let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Adaptive,
             threshold(43),
             ratio(0.5),
@@ -894,7 +897,7 @@ mod tests {
         assert_eq!(too_small.bypass_trigger, AdaptiveBypassTrigger::None);
 
         let one_epoch = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Adaptive,
             threshold(43),
             ratio(0.5),
@@ -929,7 +932,7 @@ mod tests {
     #[test]
     fn adaptive_policy_is_total_at_cold_start_and_quality_boundaries() {
         let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Adaptive,
             threshold(43),
             ratio(0.3),
@@ -953,7 +956,7 @@ mod tests {
     #[test]
     fn adaptive_threshold_and_sampling_are_monotonic_with_quality() {
         let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Adaptive,
             threshold(43),
             ratio(0.3),
@@ -982,7 +985,7 @@ mod tests {
     fn adaptive_failure_probability_controls_threshold_strictness() {
         let decision = |failure_probability| {
             Layer0Policy::from_deployed(
-                ActiveMetricKind::Cosine,
+                VectorDistanceMetric::Cosine,
                 SimHashMode::Adaptive,
                 threshold(43),
                 ratio(0.5),
@@ -1002,7 +1005,7 @@ mod tests {
     fn adaptive_policy_consumes_zero_and_low_configured_thresholds() {
         let decide = |configured| {
             Layer0Policy::from_deployed(
-                ActiveMetricKind::Cosine,
+                VectorDistanceMetric::Cosine,
                 SimHashMode::Adaptive,
                 threshold(configured),
                 ratio(0.5),
@@ -1023,7 +1026,7 @@ mod tests {
         cold.topk_ready = false;
         assert_eq!(
             Layer0Policy::from_deployed(
-                ActiveMetricKind::Cosine,
+                VectorDistanceMetric::Cosine,
                 SimHashMode::Adaptive,
                 threshold(43),
                 ratio(0.5),
@@ -1040,7 +1043,7 @@ mod tests {
     #[test]
     fn decision_owns_pre_and_post_sampling_activation() {
         let policy = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Always,
             threshold(43),
             ratio(0.4),
@@ -1059,7 +1062,7 @@ mod tests {
         assert_eq!(small.sampling, SamplingDecision::Exhaustive);
 
         let defer_all = Layer0Policy::from_deployed(
-            ActiveMetricKind::Cosine,
+            VectorDistanceMetric::Cosine,
             SimHashMode::Always,
             threshold(43),
             ratio(0.0),

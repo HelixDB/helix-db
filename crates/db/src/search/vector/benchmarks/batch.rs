@@ -39,25 +39,6 @@ const DEFAULT_MAX_ITEMS: usize = 4_096;
 const DEFAULT_MAX_NEIGHBORS: usize = 2_048;
 const DEFAULT_MAX_SIMHASHES: usize = 4_096;
 
-/// Reviewed distance kernels selectable by the benchmark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorBatchBenchmarkMetric {
-    Cosine,
-    Euclidean,
-    Manhattan,
-}
-
-impl From<VectorBatchBenchmarkMetric> for VectorDistanceMetric {
-    fn from(metric: VectorBatchBenchmarkMetric) -> Self {
-        match metric {
-            VectorBatchBenchmarkMetric::Cosine => Self::Cosine,
-            VectorBatchBenchmarkMetric::Euclidean => Self::Euclidean,
-            VectorBatchBenchmarkMetric::Manhattan => Self::Manhattan,
-        }
-    }
-}
-
 /// Mutation shape staged by one benchmark transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,8 +53,18 @@ pub struct VectorBatchBenchmarkCase {
     pub batch_size: usize,
     pub initial_count: usize,
     pub dimension: usize,
-    pub metric: VectorBatchBenchmarkMetric,
+    /// Printed as `VectorDistanceMetric::as_str`, the label benchmark output
+    /// has always carried, instead of the enum's own serde variant name.
+    #[serde(serialize_with = "serialize_metric_name")]
+    pub metric: VectorDistanceMetric,
     pub workload: VectorBatchBenchmarkWorkload,
+}
+
+fn serialize_metric_name<S: serde::Serializer>(
+    metric: &VectorDistanceMetric,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(metric.as_str())
 }
 
 /// Feature-gated cache limits used to measure insertion-session counterfactuals.
@@ -121,7 +112,7 @@ impl VectorBatchBenchmarkCase {
     pub fn try_new(
         batch_size: usize,
         dimension: usize,
-        metric: VectorBatchBenchmarkMetric,
+        metric: VectorDistanceMetric,
         workload: VectorBatchBenchmarkWorkload,
     ) -> Result<Self> {
         Self::try_new_with_initial_count(batch_size, 0, dimension, metric, workload)
@@ -131,7 +122,7 @@ impl VectorBatchBenchmarkCase {
         batch_size: usize,
         initial_count: usize,
         dimension: usize,
-        metric: VectorBatchBenchmarkMetric,
+        metric: VectorDistanceMetric,
         workload: VectorBatchBenchmarkWorkload,
     ) -> Result<Self> {
         if batch_size == 0 {
@@ -231,9 +222,8 @@ impl VectorBatchBenchmarkFixture {
                 .map_err(|error| HelixDbError::Config(error.to_string()))?,
         )
         .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
-        let metric = VectorDistanceMetric::from(case.metric);
         let generation = with_distance!(
-            metric,
+            case.metric,
             D => ValidatedVectorGenerationHandle::create_current::<D>(generation_identity)
         )
         .map_err(|error| HelixDbError::IndexCatalogCorruption(error.to_string()))?;
@@ -250,7 +240,7 @@ impl VectorBatchBenchmarkFixture {
             .with_m0(32)
             .with_ef_construction(200);
         with_distance!(
-            metric,
+            case.metric,
             D => VectorIndex::<D>::from_generation(&generation)
                 .stage_create(&MeasuredVectorTransaction::new(&create), config)
                 .await?
@@ -262,7 +252,7 @@ impl VectorBatchBenchmarkFixture {
                 .begin(IsolationLevel::SerializableSnapshot)
                 .map_err(HelixDbError::from)?;
             with_distance!(
-                metric,
+                case.metric,
                 D => seed::<D>(&generation, &transaction, 0..case.batch_size, case.dimension)
                     .await?
             );
@@ -315,7 +305,7 @@ impl VectorBatchBenchmarkFixture {
             .map_err(HelixDbError::from)?;
         let staging_started = Instant::now();
         with_distance!(
-            VectorDistanceMetric::from(self.case.metric),
+            self.case.metric,
             D => self.stage::<D>(&transaction).await?
         );
         let staging = staging_started.elapsed();
@@ -445,7 +435,7 @@ impl VectorBatchBenchmarkFixture {
             .and_then(|parameters| parameters.with_ef(final_count.max(k)))
             .map_err(|error| HelixDbError::Config(error.to_string()))?;
         let (approximate, exact) = with_distance!(
-            VectorDistanceMetric::from(self.case.metric),
+            self.case.metric,
             D => (
                 VectorIndex::<D>::from_generation(&self.generation)
                     .search(&transaction, query, &parameters)

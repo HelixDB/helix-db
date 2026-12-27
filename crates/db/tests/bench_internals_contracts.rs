@@ -7,8 +7,9 @@
 use db::bench_internals::{
     FtsPrefilterBenchmarkCase, FtsPrefilterBenchmarkFixture, FtsPrefilterBenchmarkLayout,
     FtsPrefilterBenchmarkStrategy, VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase,
-    VectorBatchBenchmarkFixture, VectorBatchBenchmarkMetric, VectorBatchBenchmarkWorkload,
+    VectorBatchBenchmarkFixture, VectorBatchBenchmarkWorkload,
 };
+use db::search::vector::VectorDistanceMetric;
 
 /// Exercises the vector batch harness across every metric and both fresh and
 /// replacement transaction shapes.
@@ -25,7 +26,7 @@ async fn vector_batch_benchmark_exercises_all_metrics_and_workloads() {
                 batch_size,
                 initial_count,
                 dimension,
-                VectorBatchBenchmarkMetric::Cosine,
+                VectorDistanceMetric::Cosine,
                 VectorBatchBenchmarkWorkload::Fresh,
             )
             .is_err(),
@@ -35,9 +36,9 @@ async fn vector_batch_benchmark_exercises_all_metrics_and_workloads() {
     assert!(VectorBatchBenchmarkCacheLimits::try_new(0, 1, 1, 1).is_err());
 
     for metric in [
-        VectorBatchBenchmarkMetric::Cosine,
-        VectorBatchBenchmarkMetric::Euclidean,
-        VectorBatchBenchmarkMetric::Manhattan,
+        VectorDistanceMetric::Cosine,
+        VectorDistanceMetric::Euclidean,
+        VectorDistanceMetric::Manhattan,
     ] {
         for workload in [
             VectorBatchBenchmarkWorkload::Fresh,
@@ -46,7 +47,7 @@ async fn vector_batch_benchmark_exercises_all_metrics_and_workloads() {
             // The benchmark's scripted selector assigns ordinal 11 to layer 1.
             // Keep one case large enough to make upper-neighbor staging deterministic.
             let batch_size = match (metric, workload) {
-                (VectorBatchBenchmarkMetric::Cosine, VectorBatchBenchmarkWorkload::Fresh) => 12,
+                (VectorDistanceMetric::Cosine, VectorBatchBenchmarkWorkload::Fresh) => 12,
                 _ => 2,
             };
             let initial_count =
@@ -86,6 +87,36 @@ async fn vector_batch_benchmark_exercises_all_metrics_and_workloads() {
                 .await
                 .expect("small vector benchmark fixture closes");
         }
+    }
+}
+
+/// Pins the labels the vector batch benchmark prints for a case, which the
+/// tools that read its JSON lines match on.
+#[test]
+fn vector_batch_benchmark_case_labels_are_frozen() {
+    for (metric, workload, label) in [
+        (
+            VectorDistanceMetric::Cosine,
+            VectorBatchBenchmarkWorkload::Fresh,
+            r#""metric":"cosine","workload":"fresh""#,
+        ),
+        (
+            VectorDistanceMetric::Euclidean,
+            VectorBatchBenchmarkWorkload::Replacement,
+            r#""metric":"euclidean","workload":"replacement""#,
+        ),
+        (
+            VectorDistanceMetric::Manhattan,
+            VectorBatchBenchmarkWorkload::Fresh,
+            r#""metric":"manhattan","workload":"fresh""#,
+        ),
+    ] {
+        let case = VectorBatchBenchmarkCase::try_new_with_initial_count(8, 2, 4, metric, workload)
+            .expect("small vector benchmark case validates");
+        assert_eq!(
+            serde_json::to_string(&case).expect("benchmark case serializes"),
+            format!(r#"{{"batch_size":8,"initial_count":2,"dimension":4,{label}}}"#)
+        );
     }
 }
 

@@ -294,7 +294,10 @@ async fn stray_run<D: Distance>(seed: u64, planner: Planner) {
     const NODES: NodeId = 160;
     const OPS: usize = 60;
     let mut rng = StdRng::seed_from_u64(seed);
-    let name = format!("stray-locators-{}-{planner:?}-{seed}", D::name());
+    let name = format!(
+        "stray-locators-{}-{planner:?}-{seed}",
+        D::SEMANTICS.metric().as_str()
+    );
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, NODES).await;
     check(&db, &index, &points, &mut rng, &format!("{name}: built")).await;
@@ -486,7 +489,7 @@ async fn re_embed<D: Distance>(
 /// most one-way incoming links, and re-embeds and deletes it.
 async fn released_unlocated_run<D: Distance>() {
     let mut rng = StdRng::seed_from_u64(0);
-    let name = format!("released-unlocated-{}", D::name());
+    let name = format!("released-unlocated-{}", D::SEMANTICS.metric().as_str());
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, 160).await;
     // This build leaves no one-way link; the relinks of deletes do.
@@ -647,7 +650,7 @@ async fn links_released_versions_left_without_locators_outlive_their_target() {
 /// that searches through it, a re-embedding of it, and its delete.
 async fn self_linked_node_run<D: Distance>() {
     let mut rng = StdRng::seed_from_u64(1);
-    let name = format!("self-linked-node-{}", D::name());
+    let name = format!("self-linked-node-{}", D::SEMANTICS.metric().as_str());
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, 60).await;
     let built = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
@@ -735,7 +738,10 @@ async fn damaged_run<D: Distance>(seed: u64, planner: Planner) {
     const NODES: NodeId = 100;
     const OPS: usize = 40;
     let mut rng = StdRng::seed_from_u64(seed);
-    let name = format!("self-link-damage-{}-{planner:?}-{seed}", D::name());
+    let name = format!(
+        "self-link-damage-{}-{planner:?}-{seed}",
+        D::SEMANTICS.metric().as_str()
+    );
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, NODES).await;
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
@@ -846,7 +852,7 @@ async fn damaged_graphs_never_gain_a_self_link() {
 /// as a stale entry can, then inserts [`GHOST`] at layer 0.
 async fn stale_entry_point_run<D: Distance>() {
     let mut rng = StdRng::seed_from_u64(2);
-    let name = format!("stale-entry-point-{}", D::name());
+    let name = format!("stale-entry-point-{}", D::SEMANTICS.metric().as_str());
     let (db, index) = create::<D>(&name).await;
     let mut points = build(&db, &index, &mut rng, 60).await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -892,7 +898,7 @@ async fn an_entry_point_naming_the_inserting_node_never_roots_its_insert() {
 /// another inserting node, which reaches `target`, and once for `target`.
 async fn inserting_node_run<D: Distance>() {
     let mut rng = StdRng::seed_from_u64(3);
-    let name = format!("inserting-node-{}", D::name());
+    let name = format!("inserting-node-{}", D::SEMANTICS.metric().as_str());
     let (db, index) = create::<D>(&name).await;
     build(&db, &index, &mut rng, 60).await;
     let graph = Graph::read(&index, db.snapshot().unwrap().as_ref()).await;
