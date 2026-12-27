@@ -13,7 +13,8 @@ use crate::search::vector::distance::Euclidean;
 use crate::search::vector::hnsw::neighbor_set::NeighborSet;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::VectorDimension;
-use crate::search::vector::{Connections, Layer0Connections, VectorGenerationIdentity};
+use crate::search::vector::{Connections, VectorGenerationIdentity};
+use crate::vector_model::parameters::Layer0Connections;
 
 type Graph = SharedGraph<Euclidean>;
 type Overlay = MutationOpCache<Euclidean>;

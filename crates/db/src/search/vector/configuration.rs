@@ -6,11 +6,16 @@
 //! enter the vector core. The resulting algebraic types prevent contradictory
 //! runtime states without changing serialized bytes.
 
+#[cfg(any(test, feature = "bench-internals"))]
+use super::simhash;
 use super::{
-    CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, Layer0Connections,
-    LayerMultiplier, UnitInterval, VectorDimension, VectorIndexConfig, VectorIndexMetadata,
+    CollisionThreshold, Connections, ConstructionBeamWidth, FailureProbability, LayerMultiplier,
+    UnitInterval, VectorDimension, VectorIndexConfig, VectorIndexMetadata,
 };
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BIT_WIDTH;
+#[cfg(any(test, feature = "bench-internals"))]
+use crate::vector_model::parameters;
+use crate::vector_model::parameters::Layer0Connections;
 pub use crate::vector_model::VectorConfigError;
 
 impl VectorIndexConfig {
@@ -204,9 +209,109 @@ impl VectorIndexMetadata {
     }
 }
 
+pub(super) const DEFAULT_HNSW_M: usize = 16;
+
+#[cfg(any(test, feature = "bench-internals"))]
+impl VectorIndexConfig {
+    /// Create a new vector index configuration
+    ///
+    /// The distance type is determined by the generic parameter D when creating the index.
+    pub(crate) fn new(
+        index_name: impl Into<String>,
+        property_name: impl Into<String>,
+        dimension: usize,
+    ) -> Self {
+        let simhash_threshold = simhash::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
+
+        let m = DEFAULT_HNSW_M;
+        Self {
+            index_name: index_name.into(),
+            property_name: property_name.into(),
+            dimension,
+            m,
+            m0: m * 2,
+            ef_construction: 200,
+            ml: parameters::default_ml_for_m(m),
+            simhash_threshold,
+            // Paper uses ρ=0.8 for NVMe. Lower default (0.3) reduces S3 GETs;
+            // adaptive_sampling_ratio() dynamically boosts when frontier is promising.
+            sampling_ratio: 0.8,
+            adaptive_enabled: true,
+            adaptive_failure_prob: 0.1,
+        }
+    }
+
+    /// Set HNSW M parameter
+    pub(crate) fn with_m(mut self, m: usize) -> Self {
+        self.m = m;
+        self.ml = parameters::default_ml_for_m(m);
+        self
+    }
+
+    /// Set HNSW level multiplier `ml`.
+    ///
+    /// The deployed DTO stores the exact supplied value. The crate-private
+    /// validation boundary rejects non-finite and non-positive values before
+    /// physical work can use it.
+    #[cfg(test)]
+    pub(crate) fn with_ml(mut self, ml: f32) -> Self {
+        self.ml = ml;
+        self
+    }
+
+    /// Set HNSW M0 parameter (layer 0 max connections)
+    pub(crate) fn with_m0(mut self, m0: usize) -> Self {
+        self.m0 = m0;
+        self
+    }
+
+    /// Set HNSW ef_construction parameter
+    pub(crate) fn with_ef_construction(mut self, ef_construction: usize) -> Self {
+        self.ef_construction = ef_construction;
+        self
+    }
+
+    /// Set SimHash threshold (number of matching bits required)
+    #[cfg(test)]
+    pub(crate) fn with_simhash_threshold(mut self, threshold: usize) -> Self {
+        self.simhash_threshold = threshold;
+        self
+    }
+
+    /// Set sampling ratio for layer 0 neighbors
+    #[cfg(test)]
+    pub(crate) fn with_sampling_ratio(mut self, ratio: f32) -> Self {
+        self.sampling_ratio = ratio;
+        self
+    }
+
+    /// Set failure probability for Hoeffding-style adaptive thresholding.
+    ///
+    /// The deployed DTO stores the exact supplied value. The crate-private
+    /// validation boundary rejects non-finite values and values outside
+    /// `(0, 1)` before physical work can use it.
+    #[cfg(test)]
+    pub(crate) fn with_adaptive_failure_prob(mut self, failure_prob: f32) -> Self {
+        self.adaptive_failure_prob = failure_prob;
+        self
+    }
+}
+
+impl VectorIndexMetadata {
+    /// Create new metadata from config
+    pub(crate) fn new(config: VectorIndexConfig) -> Self {
+        Self {
+            config,
+            entry_point: None,
+            max_layer: 0,
+            count: 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::{VectorDimensionError, VectorParameterError};
+    use super::super::{VectorDimensionError, VectorDistanceMetric, VectorParameterError};
     use super::*;
 
     fn valid_config() -> VectorIndexConfig {
@@ -409,5 +514,67 @@ mod tests {
         config.sampling_ratio = 0.5;
         config.adaptive_failure_prob = 1.0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_config_builder_with_m_rederives_ml() {
+        let config = VectorIndexConfig::new("test_idx", "embedding", 128).with_m(32);
+        assert!((config.ml - parameters::default_ml_for_m(32)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_metric_names_and_raw_config_does_not_repair_invalid_m0() {
+        assert_eq!(VectorDistanceMetric::Cosine.as_str(), "cosine");
+        assert_eq!(VectorDistanceMetric::Euclidean.as_str(), "euclidean");
+        assert_eq!(VectorDistanceMetric::Manhattan.as_str(), "manhattan");
+
+        let mut config = VectorIndexConfig::new("idx", "embedding", 8);
+        config.m0 = 0;
+        let invalid = config.with_m(12);
+        assert_eq!(invalid.m0, 0);
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn test_config_builder_with_ml_override() {
+        let config = VectorIndexConfig::new("idx", "embedding", 8)
+            .with_m(24)
+            .with_ml(0.25);
+        assert!((config.ml - 0.25).abs() < f32::EPSILON);
+
+        let invalid = VectorIndexConfig::new("idx", "embedding", 8)
+            .with_m(24)
+            .with_ml(f32::NAN);
+        assert!(invalid.ml.is_nan());
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn test_raw_config_preserves_invalid_probabilities_for_rejection() {
+        let invalid_low =
+            VectorIndexConfig::new("idx", "embedding", 8).with_adaptive_failure_prob(0.0);
+        let invalid_high =
+            VectorIndexConfig::new("idx", "embedding", 8).with_adaptive_failure_prob(1.0);
+        let non_finite =
+            VectorIndexConfig::new("idx", "embedding", 8).with_adaptive_failure_prob(f32::NAN);
+
+        assert_eq!(invalid_low.adaptive_failure_prob, 0.0);
+        assert_eq!(invalid_high.adaptive_failure_prob, 1.0);
+        assert!(non_finite.adaptive_failure_prob.is_nan());
+        assert!(invalid_low.validate().is_err());
+        assert!(invalid_high.validate().is_err());
+        assert!(non_finite.validate().is_err());
+    }
+
+    #[test]
+    fn test_raw_config_preserves_invalid_sampling_ratio_for_rejection() {
+        let out_of_range = VectorIndexConfig::new("idx", "embedding", 8).with_sampling_ratio(2.0);
+        let non_finite =
+            VectorIndexConfig::new("idx", "embedding", 8).with_sampling_ratio(f32::NAN);
+
+        assert_eq!(out_of_range.sampling_ratio, 2.0);
+        assert!(non_finite.sampling_ratio.is_nan());
+        assert!(out_of_range.validate().is_err());
+        assert!(non_finite.validate().is_err());
     }
 }

@@ -2,9 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::sync::Arc;
-
-use slatedb::object_store::memory::InMemory;
 
 use super::cache::MutationOpCache;
 use super::neighbor_row::NeighborRowValue;
@@ -29,14 +26,6 @@ pub(super) fn session_identity(
         crate::search::vector::VectorDimension::try_new(2).unwrap(),
     )
     .unwrap()
-}
-
-pub(super) async fn session_test_db(name: &str) -> Arc<slatedb::Db> {
-    Arc::new(
-        slatedb::Db::open(name, Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
-    )
 }
 
 /// Builds a canonical present-row value for concise transition fixtures.

@@ -91,12 +91,12 @@ proptest! {
                         *last_touch = touch;
                         map.modify(&key, |cached| {
                             cached.value =
-                                Some(crate::search::vector::SimHash::from_bits(key));
+                                Some(crate::search::vector::simhash::SimHash::from_bits(key));
                             cached.last_touch = touch;
                         });
                         prop_assert_eq!(
                             map.get(&key).unwrap().value,
-                            Some(crate::search::vector::SimHash::from_bits(key))
+                            Some(crate::search::vector::simhash::SimHash::from_bits(key))
                         );
                     }
                 }

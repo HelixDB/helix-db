@@ -37,7 +37,8 @@ use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 
 // Legacy item validation delegates metric semantics to the central decoder.
 use super::super::configuration::VectorMetadataContractError;
-use super::super::{decode_item_borrowed, Distance, VectorDimension};
+use super::super::item::decode_item_borrowed;
+use super::super::{Distance, VectorDimension};
 use super::{
     CanonicalVectorRowKey, VectorMetadataEncoding, VectorMetadataOpen, VectorRows, VectorWriteRows,
 };

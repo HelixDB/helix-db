@@ -5,7 +5,7 @@ use std::sync::Arc;
 use slatedb::IsolationLevel;
 
 use super::super::session::VectorBuildSession;
-use super::super::test_fixtures::{session_identity, session_test_db};
+use super::super::test_fixtures::session_identity;
 use super::super::FreshVectorBuildProof;
 use super::*;
 use crate::encoding::v2::keys::indexes::vector::{VectorEntryCandidateNodeKey, VectorKey};
@@ -19,8 +19,8 @@ use crate::search::vector::unaligned_vector::UnalignedVector;
 /// 0 alone below an upper layer, then beams over `0..=node_layer.min(top)`.
 #[test]
 fn insert_descent_follows_the_serial_schedule() {
-    for node_layer in 0..=crate::search::vector::MAX_SELECTED_LAYER {
-        for top in 0..=crate::search::vector::MAX_SELECTED_LAYER {
+    for node_layer in 0..=crate::search::vector::hnsw::randomness::MAX_SELECTED_LAYER {
+        for top in 0..=crate::search::vector::hnsw::randomness::MAX_SELECTED_LAYER {
             let wide = InsertDescent::new(node_layer, top);
             let narrow = InsertDescent::new(
                 u8::try_from(node_layer).unwrap(),
@@ -94,7 +94,7 @@ async fn replay_graph(
         )
         .unwrap();
     let index = VectorIndex::<Euclidean>::from_generation(&handle, Arc::default());
-    let db = session_test_db(name).await;
+    let db = test_support::test_inner_db(name).await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index

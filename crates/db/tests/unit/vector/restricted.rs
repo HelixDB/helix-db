@@ -1,23 +1,8 @@
 use std::collections::HashSet;
-#[cfg(test)]
-use std::fmt;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(test)]
-use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use futures::stream::BoxStream;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-#[cfg(test)]
-use slatedb::object_store::{path::Path, Result as ObjectStoreResult};
-#[cfg(test)]
-use slatedb::object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use slatedb::IsolationLevel;
 
 use super::*;
@@ -30,14 +15,29 @@ use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::markers::encode_simhash_directory_marker_v1;
 use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
+use crate::search::vector;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::simhash::SimHashCache;
-use crate::search::vector::test_support;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    self, encode_item, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
+    encode_item, test_support, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
     VectorIndexMetadata,
 };
+#[cfg(test)]
+use futures::stream::BoxStream;
+#[cfg(test)]
+use slatedb::object_store::{path::Path, Result as ObjectStoreResult};
+#[cfg(test)]
+use slatedb::object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+#[cfg(test)]
+use std::fmt;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 #[cfg(test)]
@@ -1325,10 +1325,13 @@ async fn directoryless_bridge_corrupt_simhash_fails_closed() {
 
 #[test]
 fn bridge_enqueue_prefers_known_ranks_and_queues_each_node_once() {
-    let query_hash = crate::search::vector::SimHash::from_bits(0);
+    let query_hash = crate::search::vector::simhash::SimHash::from_bits(0);
     let mut bridge_state = RestrictedBridgeState {
         simhash_cache: HashMap::from([
-            (1, Some(crate::search::vector::SimHash::from_bits(0b111))),
+            (
+                1,
+                Some(crate::search::vector::simhash::SimHash::from_bits(0b111)),
+            ),
             (2, None),
         ]),
         known_hamming: HashMap::from([(2, 5)]),
@@ -1363,11 +1366,11 @@ fn bridge_enqueue_prefers_known_ranks_and_queues_each_node_once() {
 fn estimated_bridges_keep_their_lowest_rediscovered_estimate() {
     // Node 1 has rank 4. Node 7 is first reached from a far row and node 8
     // from a row whose estimate ties node 1's rank.
-    let query_hash = crate::search::vector::SimHash::from_bits(0);
+    let query_hash = crate::search::vector::simhash::SimHash::from_bits(0);
     let mut bridge_state = RestrictedBridgeState {
         simhash_cache: HashMap::from([(
             1,
-            Some(crate::search::vector::SimHash::from_bits(0b1111)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(0b1111)),
         )]),
         known_hamming: HashMap::new(),
         queue: BridgeQueue::default(),
@@ -3035,4 +3038,51 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
         "directory mutation throughput regressed by {:.2}%",
         regression * 100.0
     );
+}
+
+#[test]
+fn without_removes_exactly_the_excluded_ids() {
+    let candidates = RestrictedVectorCandidates::from_ids([2, 4, 9]).unwrap();
+    let remaining = candidates.without(&RoaringTreemap::from_iter([4, 7]));
+    assert!(remaining.contains(2));
+    assert!(!remaining.contains(4));
+    assert!(remaining.contains(9));
+    assert!(candidates.contains(4), "the original set is unchanged");
+
+    assert!(matches!(
+        candidates.without(&RoaringTreemap::from_iter([2, 4, 9])),
+        RestrictedVectorCandidates::Empty
+    ));
+    assert!(matches!(
+        RestrictedVectorCandidates::Empty.without(&RoaringTreemap::new()),
+        RestrictedVectorCandidates::Empty
+    ));
+}
+
+#[test]
+fn result_count_is_validated_against_the_exact_candidate_set() {
+    let at_cap = RestrictedVectorCandidates::from_ids(0..800).unwrap();
+    at_cap.validate_result_count(800).unwrap();
+    at_cap
+        .validate_result_count(10_000)
+        .expect("the effective count is bounded by the candidates");
+
+    let over_cap = RestrictedVectorCandidates::from_ids(0..801).unwrap();
+    over_cap.validate_result_count(800).unwrap();
+    let error = over_cap
+        .validate_result_count(801)
+        .expect_err("801 effective results exceed the cap");
+    assert!(
+        error
+            .to_string()
+            .contains("restricted vector search result count must be at most 800, got 801"),
+        "{error}"
+    );
+    assert!(matches!(
+        over_cap.validate_result_count(0),
+        Err(HelixDbError::Query(_))
+    ));
+    RestrictedVectorCandidates::Empty
+        .validate_result_count(10_000)
+        .unwrap();
 }

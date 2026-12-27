@@ -14,16 +14,16 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use slatedb::object_store::memory::InMemory;
 use slatedb::{DbReadOps, IsolationLevel};
 
 use super::super::session::VectorBuildSession;
 use super::*;
 use crate::search::vector::distance::{Cosine, Euclidean};
 use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::hnsw::neighbor_set::select_diverse;
 use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::test_support;
-use crate::search::vector::{select_diverse, VectorIndexConfig};
+use crate::search::vector::VectorIndexConfig;
 
 /// First ID of nodes that appear in rows but have no vector.
 const GHOST: NodeId = 1_000;
@@ -235,12 +235,6 @@ async fn reference_relink_neighbor<D: Distance>(
     Ok(())
 }
 
-async fn open_db(name: &str) -> slatedb::Db {
-    slatedb::Db::open(name, Arc::new(InMemory::new()))
-        .await
-        .unwrap()
-}
-
 async fn all_rows(read: &(impl DbReadOps + Send + Sync)) -> Vec<(Bytes, Bytes)> {
     let mut rows = read.scan(..).await.unwrap();
     let mut collected = Vec::new();
@@ -277,7 +271,7 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
     let everyone = real.iter().chain(&ghosts).copied().collect::<Vec<_>>();
     let limit = |layer: u16| if layer == 0 { layer0_limit } else { m };
 
-    let db = open_db(&format!("relink-parity-{seed}")).await;
+    let db = test_support::memory_db(&format!("relink-parity-{seed}")).await;
     let index = test_support::index::<D>("relink-parity", dimension);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
@@ -423,7 +417,7 @@ async fn upper_layer_fixture(
     nodes: &[(NodeId, [f32; 2])],
     rows: &[(NodeId, &[NodeId])],
 ) -> (slatedb::Db, VectorIndex<Cosine>) {
-    let db = open_db(name).await;
+    let db = test_support::memory_db(name).await;
     let index = test_support::index::<Cosine>(name, 2);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index

@@ -169,7 +169,10 @@ fn retained_payload_accounting_tracks_replacement_flush_and_invalidation() {
 
     cache.put_item(0, 1, None, 11);
     cache.put_item(0, 1, None, 7);
-    cache.put_simhash(1, Some(crate::search::vector::SimHash::from_bits(9)));
+    cache.put_simhash(
+        1,
+        Some(crate::search::vector::simhash::SimHash::from_bits(9)),
+    );
     assert_eq!(
         cache.retained_payload_bytes().unwrap(),
         7 + core::mem::size_of::<u64>()

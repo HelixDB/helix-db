@@ -227,7 +227,7 @@ pub(super) struct CachedItem<D: Distance> {
 /// One SimHash or negative lookup retained with global session recency.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CachedSimHash {
-    pub(super) value: Option<crate::search::vector::SimHash>,
+    pub(super) value: Option<crate::search::vector::simhash::SimHash>,
     pub(super) last_touch: CacheSequence,
 }
 
@@ -800,7 +800,7 @@ impl<D: Distance> MutationOpCache<D> {
     pub(in crate::search::vector) fn simhash(
         &mut self,
         node_id: NodeId,
-    ) -> Option<Option<crate::search::vector::SimHash>> {
+    ) -> Option<Option<crate::search::vector::simhash::SimHash>> {
         if !self.simhashes.contains_key(&node_id) {
             self.stats.simhash_misses = self.stats.simhash_misses.saturating_add(1);
             return None;
@@ -816,7 +816,7 @@ impl<D: Distance> MutationOpCache<D> {
     pub(in crate::search::vector) fn put_simhash(
         &mut self,
         node_id: NodeId,
-        value: Option<crate::search::vector::SimHash>,
+        value: Option<crate::search::vector::simhash::SimHash>,
     ) {
         let previous_payload = self
             .simhashes
@@ -911,7 +911,7 @@ fn retained_neighbor_payload_bytes(
     Ok(payload_bytes)
 }
 
-const fn simhash_payload_bytes(value: Option<crate::search::vector::SimHash>) -> usize {
+const fn simhash_payload_bytes(value: Option<crate::search::vector::simhash::SimHash>) -> usize {
     if value.is_some() {
         core::mem::size_of::<u64>()
     } else {

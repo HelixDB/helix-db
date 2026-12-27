@@ -13,6 +13,7 @@ use slatedb::Db;
 
 use super::*;
 use crate::encoding::keys::scope::DataScope;
+use crate::search::vector::cache::registry::VectorCacheRole;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStoreBuilder};
 
@@ -156,4 +157,128 @@ async fn managed_reads_guard_generations() {
     .unwrap()
     ._cache_read_guard
     .is_some());
+}
+
+/// Builds one complete validated generation for factory boundary tests.
+fn handle() -> ValidatedVectorGenerationHandle {
+    ValidatedVectorGenerationHandle::create_current::<Cosine>(
+        VectorGenerationIdentity::try_new(
+            DataScope::LegacyUnscoped,
+            4,
+            "managed-read-factory".to_string(),
+            40,
+            NonZeroU64::MIN,
+            1,
+            crate::index_lifecycle::IndexElementKind::Node,
+            VectorDimension::try_new(3).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn managed_factory_exact_registry_requires_the_hydrated_sequence() {
+    let handle = handle();
+    let registry = VectorCacheRegistry::default();
+    let simhasher_registry = Arc::new(SimHasherRegistry::default());
+    assert!(
+        registry
+            .publish_hydrated(
+                &handle,
+                VectorMemoryStoreBuilder::new(
+                    DataScope::LegacyUnscoped,
+                    handle.physical_index_id(),
+                    9,
+                )
+                .build()
+            )
+            .await
+    );
+
+    let exact = ValidatedVectorReadIndex::<Cosine>::managed(
+        &handle,
+        &registry,
+        Arc::clone(&simhasher_registry),
+        VectorReadVisibility::Comparable(9),
+    )
+    .unwrap();
+    assert!(exact.has_cache_read_guard());
+
+    let newer = ValidatedVectorReadIndex::<Cosine>::managed(
+        &handle,
+        &registry,
+        Arc::clone(&simhasher_registry),
+        VectorReadVisibility::Comparable(10),
+    )
+    .unwrap();
+    assert!(
+        !newer.has_cache_read_guard(),
+        "an exact-sequence registry never serves a newer reader snapshot"
+    );
+    let unavailable = ValidatedVectorReadIndex::<Cosine>::managed(
+        &handle,
+        &registry,
+        Arc::clone(&simhasher_registry),
+        VectorReadVisibility::Unavailable,
+    )
+    .unwrap();
+    assert!(!unavailable.has_cache_read_guard());
+    assert!(matches!(
+        ValidatedVectorReadIndex::<Euclidean>::managed(
+            &handle,
+            &registry,
+            simhasher_registry,
+            VectorReadVisibility::Comparable(9),
+        ),
+        Err(VectorGenerationValidationError::MetricMismatch)
+    ));
+}
+
+#[tokio::test]
+async fn managed_factory_commit_fenced_registry_serves_newer_snapshots_between_commits() {
+    let handle = handle();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
+    let simhasher_registry = Arc::new(SimHasherRegistry::default());
+    assert!(
+        registry
+            .publish_hydrated(
+                &handle,
+                VectorMemoryStoreBuilder::new(
+                    DataScope::LegacyUnscoped,
+                    handle.physical_index_id(),
+                    9,
+                )
+                .build()
+            )
+            .await
+    );
+    let attached = |sequence| {
+        ValidatedVectorReadIndex::<Cosine>::managed(
+            &handle,
+            &registry,
+            Arc::clone(&simhasher_registry),
+            VectorReadVisibility::Comparable(sequence),
+        )
+        .unwrap()
+        .has_cache_read_guard()
+    };
+
+    assert!(!attached(8), "a store never serves an older snapshot");
+    assert!(attached(9));
+    assert!(attached(10), "non-vector commits keep the store attached");
+
+    let writes = crate::search::vector::VectorCacheWriteSet::default();
+    writes.dirty_rows_for(&handle).mark_node_dirty(7);
+    let pending = registry
+        .prepare_commit(&writes.entries().pop().unwrap())
+        .unwrap();
+    assert!(
+        !attached(10),
+        "an unresolved vector commit detaches the store"
+    );
+    pending
+        .resolve(crate::search::vector::cache::registry::VectorCacheCommitOutcome::MaybeApplied)
+        .await;
+    assert!(attached(11), "the evicted store is current again");
 }

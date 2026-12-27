@@ -1261,7 +1261,7 @@ impl<D: Distance> BulkGraph<D> {
 
 /// The serial path's diverse-neighbor selection over ordinals.
 ///
-/// Mirrors [`crate::search::vector::select_diverse`] with every candidate
+/// Mirrors [`crate::search::vector::hnsw::neighbor_set::select_diverse`] with every candidate
 /// resolvable: a candidate, taken closest first, is kept unless a kept one is
 /// closer to it than it is to the reference node, and the closest rejected
 /// candidates fill the remaining slots. `pair` scores two candidates.
