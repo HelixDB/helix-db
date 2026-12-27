@@ -629,7 +629,7 @@ mod tests {
             physical_index_id,
         )
         .unwrap();
-        let index = VectorIndex::<D>::from_generation(&generation);
+        let index = VectorIndex::<D>::from_generation(&generation, Arc::default());
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -902,7 +902,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, physical_index_id)
         .unwrap();
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -1208,7 +1211,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, physical_index_id)
         .unwrap();
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
             .stage_create(
@@ -1362,8 +1368,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, first_physical)
         .unwrap();
-        let first_index =
-            VectorIndex::<vector::distance::Euclidean>::from_generation(&first_generation);
+        let first_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &first_generation,
+            Arc::default(),
+        );
         assert!(first_index.get_item(&db, 19).await.unwrap().is_some());
         let retained_snapshot = db.snapshot().unwrap();
 
@@ -1429,8 +1437,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, second_physical)
         .unwrap();
-        let second_index =
-            VectorIndex::<vector::distance::Euclidean>::from_generation(&second_generation);
+        let second_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &second_generation,
+            Arc::default(),
+        );
         assert!(second_index.get_item(&db, 19).await.unwrap().is_some());
     }
 
@@ -1489,7 +1499,10 @@ mod tests {
         .unwrap();
         (
             physical,
-            VectorIndex::<vector::distance::Euclidean>::from_generation(&generation),
+            VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            ),
         )
     }
 
@@ -1622,8 +1635,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, first_physical)
         .unwrap();
-        let first_index =
-            VectorIndex::<vector::distance::Euclidean>::from_generation(&first_generation);
+        let first_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &first_generation,
+            Arc::default(),
+        );
 
         let delete_non_last = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         maintain_entities(
@@ -1734,8 +1749,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, second_physical)
         .unwrap();
-        let second_index =
-            VectorIndex::<vector::distance::Euclidean>::from_generation(&second_generation);
+        let second_index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &second_generation,
+            Arc::default(),
+        );
         assert!(second_index.get_item(&db, 43).await.unwrap().is_some());
         db.close().await.unwrap();
     }
@@ -1789,7 +1806,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, physical)
         .unwrap();
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         let residue_key = DataKey::Data {
             scope: DataScope::LegacyUnscoped,
             kind: DataKeyKind::Vector(VectorKey::SimHash(
@@ -1954,7 +1974,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active, fresh_physical)
         .unwrap();
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         assert!(index.get_item(&db, 62).await.unwrap().is_some());
         db.close().await.unwrap();
     }

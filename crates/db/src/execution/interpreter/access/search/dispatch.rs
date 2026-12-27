@@ -141,29 +141,45 @@ impl<'db> ExecutionContext<'db> {
             }
         };
 
-        let pending = self
-            .pending_selection(
-                &crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(
-                    &definition,
-                )?
-                .identity(),
-                crate::encoding::v2::values::indexes::operation_queue::QueueFamily::Vector,
-            )
-            .await?;
+        let requested =
+            crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(&definition)?;
+        // The pending selection and the searched generation both come from
+        // this one load of the Active record, so they agree on it.
+        let active = self.active_vector_handle(&requested.identity()).await?;
+        let pending = match &active {
+            Some(active) => {
+                self.pending_selection_of(
+                    active,
+                    crate::encoding::v2::values::indexes::operation_queue::QueueFamily::Vector,
+                )
+                .await?
+            }
+            None => None,
+        };
         let (raw_results, score_semantic) = with_distance!(
             definition.metric(),
-            D => (
-                self.overlaid_vector_results::<D>(
-                    &definition,
-                    tenant_value.as_ref(),
-                    &query,
-                    k,
-                    candidates,
-                    pending,
+            D => {
+                let generation = self
+                    .managed_vector_generation::<D>(
+                        &requested,
+                        tenant_value.as_ref(),
+                        active.as_ref(),
+                    )
+                    .await?;
+                (
+                    self.overlaid_vector_results::<D>(
+                        &definition,
+                        generation,
+                        tenant_value.as_ref(),
+                        &query,
+                        k,
+                        candidates,
+                        pending,
+                    )
+                    .await?,
+                    D::SEMANTICS.score(),
                 )
-                .await?,
-                D::SEMANTICS.score(),
-            )
+            }
         );
         let entity_kind = match element_type {
             VectorElementType::Node => VectorEntityKind::Node,
@@ -196,20 +212,20 @@ impl<'db> ExecutionContext<'db> {
     /// [`PendingSelection::yield_to_suppression_limit`]: super::pending::PendingSelection::yield_to_suppression_limit
     #[allow(
         clippy::too_many_arguments,
-        reason = "one overlay binds the definition, tenant, query, limit, restriction, and selection"
+        reason = "one overlay binds the definition, generation, tenant, query, limit, restriction, and selection"
     )]
     async fn overlaid_vector_results<D: crate::search::vector::Distance>(
         &self,
         definition: &crate::config::VectorIndexDefinition,
+        generation: super::generation::VectorSearchAuthority<
+            super::generation::ResolvedVectorGenerationHandle,
+        >,
         tenant_value: Option<&crate::encoding::property::property_value::PropertyValue>,
         query: &[f32],
         k: usize,
         candidates: Option<&RestrictedVectorCandidates>,
         pending: Option<super::pending::PendingSelection>,
     ) -> Result<Vec<crate::search::vector::SearchResult>> {
-        let generation = self
-            .managed_vector_generation::<D>(definition, tenant_value)
-            .await?;
         let Some(mut pending) = pending else {
             return match candidates {
                 Some(candidates) => {

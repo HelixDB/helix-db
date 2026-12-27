@@ -101,7 +101,7 @@ fn recency_order_contract() {
 
 /// Verifies a clean cached row, which has no baseline to diff, stages nothing.
 async fn run_clean_row_transition_contract(db: &Db) {
-    let index = VectorIndex::<Cosine>::new("production-vector-clean-row-transition");
+    let index = test_support::index::<Cosine>("production-vector-clean-row-transition", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
@@ -385,7 +385,7 @@ async fn run_entry_repair_contracts(db: &Db) {
 
 /// Verifies typed neighbor loading, staging, and flushing.
 async fn run_neighbor_write_contracts(db: &Db) {
-    let missing = VectorIndex::<Cosine>::new("production-vector-mutation-insert-missing");
+    let missing = test_support::index::<Cosine>("production-vector-mutation-insert-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
@@ -527,7 +527,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
         Err(HelixDbError::InvalidVectorConfig(_))
     ));
 
-    let identity = index.build_session_identity().unwrap().clone();
+    let identity = index.build_session_identity().clone();
     let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
     let mut cache = session.take_cache(&identity, 8, 4).unwrap();
     let stored = index
@@ -724,7 +724,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
 
 /// Verifies deterministic graph deletion and asymmetric-residue repair.
 async fn run_graph_delete_contracts(db: &Db) {
-    let missing = VectorIndex::<Cosine>::new("production-vector-mutation-delete-missing");
+    let missing = test_support::index::<Cosine>("production-vector-mutation-delete-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
@@ -957,7 +957,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         0
     );
 
-    let empty = VectorIndex::<Cosine>::new("production-vector-mutation-empty-beam");
+    let empty = test_support::index::<Cosine>("production-vector-mutation-empty-beam", 3);
     empty
         .stage_create(
             &MeasuredVectorTransaction::new(&txn),
@@ -1006,7 +1006,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         .set(&txn, 997, vector::SimHash::from_bits(997))
         .unwrap();
     rows.put_layer0_neighbors(997, &[2, 3]).unwrap();
-    let identity = index.build_session_identity().unwrap().clone();
+    let identity = index.build_session_identity().clone();
     let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
     let mut missing_destination = session.take_cache(&identity, 4, 2).unwrap();
     index
@@ -1457,7 +1457,7 @@ async fn build_session_reuse_contract() {
     let handle =
         crate::search::vector::ValidatedVectorGenerationHandle::create_current::<Cosine>(identity)
             .unwrap();
-    let index = VectorIndex::<Cosine>::from_generation(&handle);
+    let index = VectorIndex::<Cosine>::from_generation(&handle, Arc::default());
     let db = session_test_db("production-vector-build-session-traversal-reuse").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);

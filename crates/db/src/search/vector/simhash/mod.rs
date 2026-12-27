@@ -4,13 +4,16 @@
 //! (`VectorSimHashKey` in `crate::encoding::v2::keys::indexes::vector`).
 //! This keeps lookup and refresh paths independent from layer-0 edge rows.
 use slatedb::DbTransaction;
+#[cfg(test)]
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::Arc;
 
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
 use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
+use crate::encoding::v2::values::indexes::vector::simhash::{decode_simhash, encode_simhash};
+#[cfg(test)]
 use crate::encoding::v2::values::indexes::vector::simhash::{
-    decode_simhash, encode_simhash, CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
+    CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
 };
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
@@ -56,6 +59,7 @@ fn shared_simhasher(
 }
 
 /// Creates the deployed compatibility identity for legacy vector metadata.
+#[cfg(test)]
 fn current_simhash_identity(dimension: usize) -> Result<SimHashIdentity, SimHasherRegistryError> {
     let Some(dimension) = NonZeroUsize::new(dimension) else {
         return Err(SimHasherRegistryError::ZeroDimension);
@@ -71,6 +75,7 @@ fn current_simhash_identity(dimension: usize) -> Result<SimHashIdentity, SimHash
 
 impl SimHashCache {
     /// Constructs a cache through the registry owned by the calling runtime.
+    #[cfg(test)]
     pub(crate) fn try_new_scoped_in(
         index_id: u64,
         dimension: usize,

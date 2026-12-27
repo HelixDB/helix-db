@@ -1991,7 +1991,7 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
         IndexStateV2, IndexV2MetadataValue, LegacyVectorPhysicalReservation, PhysicalGeneration,
         ValidatedDynamicIndexDefinition, VectorPhysicalIndexId, VectorPhysicalLayout,
     };
-    use crate::search::vector::{self, VectorIndex};
+    use crate::search::vector;
 
     let scope = DataScope::LegacyUnscoped;
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
@@ -2116,12 +2116,26 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
             {
                 continue;
             }
-            vector::distance::with_distance!(
-                definition.metric(),
-                D => VectorIndex::<D>::for_legacy_migration(&physical_name, scope)
-                    .validate_legacy_metadata_contract(&transaction, &definition)
-                    .await?
-            );
+            match vector::VectorRows::new(
+                &transaction,
+                &vector::VectorRowKeyspace::from_legacy_name(physical_name.clone(), scope),
+            )
+            .open(&definition, vector::VectorMetadataEncoding::Legacy)
+            .await?
+            {
+                vector::VectorMetadataOpen::Proven(_) => {}
+                vector::VectorMetadataOpen::Missing => {
+                    return Err(HelixDbError::IndexCatalogCorruption(
+                        "persisted legacy vector definition has no physical metadata".to_string(),
+                    ));
+                }
+                vector::VectorMetadataOpen::AnotherContract { .. } => {
+                    return Err(HelixDbError::IndexCatalogCorruption(
+                        "legacy vector metadata conflicts with its persisted definition"
+                            .to_string(),
+                    ));
+                }
+            }
             let physical_id = legacy_metadata_names
                 .get(&physical_name)
                 .copied()

@@ -334,7 +334,7 @@ async fn assert_relink_parity<D: Distance>(seed: u64) {
     let reference_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let hydrated = MeasuredVectorTransaction::new(&hydrated_txn);
     let reference = MeasuredVectorTransaction::new(&reference_txn);
-    let identity = index.build_session_identity().unwrap().clone();
+    let identity = index.build_session_identity().clone();
     let mut hydrated_session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 34).unwrap());
     let mut reference_session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 34).unwrap());
     let mut hydrated_cache = hydrated_session
@@ -456,7 +456,7 @@ async fn relink_reads_no_candidate_when_no_source_has_an_item() {
     .await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    let identity = index.build_session_identity().unwrap().clone();
+    let identity = index.build_session_identity().clone();
     let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 34).unwrap());
     let mut cache = session.take_cache(&identity, 4, 2).unwrap();
 
@@ -496,7 +496,7 @@ async fn relink_skips_candidates_without_an_item() {
     .await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    let identity = index.build_session_identity().unwrap().clone();
+    let identity = index.build_session_identity().clone();
     let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 34).unwrap());
     let mut cache = session.take_cache(&identity, 4, 2).unwrap();
 

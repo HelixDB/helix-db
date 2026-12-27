@@ -153,8 +153,7 @@ async fn empty_tenant_reclamation_fails_closed() {
                     .expect("fixture guard stages");
             }
             let write = MeasuredVectorTransaction::new(&transaction);
-            super::super::publication::stage_empty_tenant_reclamation::<Euclidean>(&write, handle)
-                .await
+            super::super::publication::stage_empty_tenant_reclamation(&write, handle).await
         }
     };
 
@@ -183,6 +182,71 @@ async fn empty_tenant_reclamation_fails_closed() {
         reclaim(foreign, false, None).await,
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("conflicts")
     ));
+    // Every stored configuration field is part of the contract. The count
+    // and the graph state are read first: a partition that still counts an
+    // entity is kept whatever its configuration says, and a zero count that
+    // still names a graph is refused before its configuration is compared.
+    for (field, change) in vector::test_support::CONTRACT_FIELD_CHANGES {
+        let mut foreign = empty();
+        change(&mut foreign.config);
+        let result = reclaim(foreign, false, None).await;
+        assert!(
+            matches!(
+                &result,
+                Err(HelixDbError::IndexCatalogCorruption(reason))
+                    if reason == "empty tenant vector metadata conflicts with its active generation"
+            ),
+            "{field}: {result:?}"
+        );
+        let mut counted = metadata();
+        change(&mut counted.config);
+        assert!(
+            !reclaim(counted, false, None)
+                .await
+                .expect("a counted partition is kept before its contract is compared"),
+            "{field}"
+        );
+        let mut populated = metadata();
+        populated.count = 0;
+        change(&mut populated.config);
+        let result = reclaim(populated, false, None).await;
+        assert!(
+            matches!(
+                &result,
+                Err(HelixDbError::InvariantViolation(reason))
+                    if reason == "zero-count tenant vector partition retains populated metadata state"
+            ),
+            "{field}: {result:?}"
+        );
+    }
+    // A row that names another index is refused by the metadata read.
+    let mut renamed = metadata();
+    renamed.config.index_name = "another-physical-name".to_string();
+    assert!(matches!(
+        reclaim(renamed, false, None).await,
+        Err(HelixDbError::Config(reason)) if reason.starts_with("Vector index id collision")
+    ));
+    // A partition without metadata is corrupt.
+    let transaction = db
+        .begin(IsolationLevel::Snapshot)
+        .expect("reclamation transaction opens");
+    transaction
+        .delete(&metadata_key)
+        .expect("fixture metadata delete stages");
+    let missing = super::super::publication::stage_empty_tenant_reclamation(
+        &MeasuredVectorTransaction::new(&transaction),
+        &handle,
+    )
+    .await;
+    assert!(
+        matches!(
+            &missing,
+            Err(HelixDbError::IndexCatalogCorruption(reason))
+                if reason == "tenant vector partition lost metadata during deletion"
+        ),
+        "{missing:?}"
+    );
+    drop(transaction);
     assert!(matches!(
         reclaim(empty(), false, None).await,
         Err(HelixDbError::InvariantViolation(reason)) if reason.contains("retains a")

@@ -1609,10 +1609,9 @@ async fn step_cleanup<D: Distance>(
                     let handle = authority
                         .physical_generation::<D>(physical_index_id)
                         .map_err(|error| corruption(error.to_string()))?;
-                    let legacy = VectorIndex::<D>::from_generation(&handle);
                     let (cleanup, measured) = delete_simhash_directory(
                         transaction,
-                        &legacy,
+                        &handle.row_keyspace(),
                         definition.element_kind(),
                         progress.counters,
                         limits,
@@ -1701,7 +1700,7 @@ async fn step_cleanup<D: Distance>(
                 let handle = authority
                     .physical_generation::<D>(physical_index_id)
                     .map_err(|error| corruption(error.to_string()))?;
-                match delete_physical_namespace::<D>(
+                match delete_physical_namespace(
                     transaction,
                     &handle,
                     None,
@@ -1810,7 +1809,7 @@ async fn step_cleanup<D: Distance>(
                 let handle = authority
                     .physical_generation::<D>(mapping.value.physical_index_id)
                     .map_err(|error| corruption(error.to_string()))?;
-                match delete_physical_namespace::<D>(
+                match delete_physical_namespace(
                     transaction,
                     &handle,
                     match delete {
@@ -2116,15 +2115,15 @@ async fn physical_scan_start<D: Distance>(
     let handle = authority
         .physical_generation::<D>(physical_index_id)
         .map_err(|error| corruption(error.to_string()))?;
-    let index = VectorIndex::<D>::from_generation(&handle);
+    let keyspace = handle.row_keyspace();
     if matches!(
         &committed,
-        Some(VectorCleanupResume::Physical(row)) if index.owns_cleanup_row(row)
+        Some(VectorCleanupResume::Physical(row)) if row.belongs_to(&keyspace)
     ) {
         return Ok(committed);
     }
-    let row = index
-        .cleanup_scan(db, VectorCleanupFrom::Start)
+    let row = vector::VectorRows::new(db, &keyspace)
+        .cleanup_scan(VectorCleanupFrom::Start)
         .await?
         .next()
         .await?;
@@ -2205,14 +2204,16 @@ enum PhysicalRows {
     NeverFiltered,
 }
 
-async fn delete_simhash_directory<D: Distance>(
+async fn delete_simhash_directory(
     transaction: &DbTransaction,
-    index: &VectorIndex<D>,
+    keyspace: &vector::VectorRowKeyspace,
     entity_kind: IndexElementKind,
     counters: OperationCounters,
     limits: SearchIndexBatchLimits,
 ) -> Result<(PhysicalCleanupOutcome, VectorWriteMeasurement)> {
-    let mut scan = index.simhash_directory_cleanup_scan(transaction).await?;
+    let mut scan = vector::VectorRows::new(transaction, keyspace)
+        .simhash_directory_cleanup_scan()
+        .await?;
     let mut rows = Vec::<VectorCleanupRow>::new();
     let mut input_bytes = 0_u64;
     let mut predicted_output_bytes = 0_u64;
@@ -2256,7 +2257,7 @@ async fn delete_simhash_directory<D: Distance>(
     let recorder = VectorWriteRecorder::new();
     let write = recorder.bind(transaction);
     for row in &rows {
-        index.stage_cleanup_row(&write, row)?;
+        vector::VectorWriteRows::new(&write, keyspace).delete_cleanup_row(row)?;
     }
     let measured = write.measurement().map_err(measurement_error)?;
     if measured.operations() != rows.len() as u64
@@ -2312,7 +2313,7 @@ async fn delete_simhash_directory<D: Distance>(
     clippy::too_many_arguments,
     reason = "a cleanup batch binds its transaction, namespace, mapping, scan position, row selection, entity kind, counters, and budgets"
 )]
-async fn delete_physical_namespace<D: Distance>(
+async fn delete_physical_namespace(
     transaction: &DbTransaction,
     handle: &crate::search::vector::ValidatedVectorGenerationHandle,
     mapping: Option<&MappingCleanupRow>,
@@ -2333,18 +2334,18 @@ async fn delete_physical_namespace<D: Distance>(
             },
         ));
     }
-    let index = VectorIndex::<D>::from_generation(handle);
+    let keyspace = handle.row_keyspace();
     // Where the scan starts, if anything is left to scan, and whether
     // reaching the end from there covers the namespace from its start.
     let (from, from_start) = match resume {
-        Some(VectorCleanupResume::Physical(row)) if index.owns_cleanup_row(row) => {
+        Some(VectorCleanupResume::Physical(row)) if row.belongs_to(&keyspace) => {
             (Some(VectorCleanupFrom::After(row)), false)
         }
         Some(VectorCleanupResume::FirstPhysical {
             physical_index_id,
             row: Some(row),
         }) if physical_index_id.get() == handle.physical_index_id()
-            && index.owns_cleanup_row(row) =>
+            && row.belongs_to(&keyspace) =>
         {
             (Some(VectorCleanupFrom::At(row)), true)
         }
@@ -2362,7 +2363,9 @@ async fn delete_physical_namespace<D: Distance>(
     };
     let mut scan = match from {
         Some(from) => {
-            let scan = index.cleanup_scan(transaction, from).await?;
+            let scan = vector::VectorRows::new(transaction, &keyspace)
+                .cleanup_scan(from)
+                .await?;
             Some(match delete {
                 PhysicalRows::All => scan,
                 PhysicalRows::NeverFiltered => scan.never_filtered(),
@@ -2436,7 +2439,7 @@ async fn delete_physical_namespace<D: Distance>(
     let recorder = VectorWriteRecorder::new();
     let write = recorder.bind(transaction);
     for row in &rows {
-        index.stage_cleanup_row(&write, row)?;
+        vector::VectorWriteRows::new(&write, &keyspace).delete_cleanup_row(row)?;
     }
     let measured = write.measurement().map_err(measurement_error)?;
     if measured.operations() != rows.len() as u64
@@ -2973,19 +2976,18 @@ async fn step_build<D: Distance>(
                     physical_index_id,
                 )
                 .map_err(|error| corruption(error.to_string()))?;
-                let legacy = VectorIndex::<D>::for_legacy_migration(source.physical_name(), scope);
+                let legacy = vector::VectorRowKeyspace::from_legacy_name(
+                    source.physical_name().to_string(),
+                    scope,
+                );
                 #[cfg(test)]
                 crate::migrations::await_held_legacy_vector_preflight().await;
                 #[cfg(test)]
                 crate::migrations::trip_migration_failpoint(
                     crate::migrations::MigrationFailpoint::LegacyVectorMetadataPublicationBefore,
                 )?;
-                let measurement = legacy
-                    .transcode_legacy_metadata(
-                        transaction,
-                        definition,
-                        handle.generation().physical_name(),
-                    )
+                let measurement = vector::VectorRows::new(transaction, &legacy)
+                    .transcode_legacy_metadata(definition, handle.generation().physical_name())
                     .await?;
                 if measurement.operations() != 1 {
                     return Err(corruption(
@@ -3153,33 +3155,28 @@ async fn adopt_legacy<D: Distance>(
         ));
     }
     let started = std::time::Instant::now();
-    let legacy = VectorIndex::<D>::for_legacy_migration(legacy_name, scope);
+    let legacy = vector::VectorRowKeyspace::from_legacy_name(legacy_name, scope);
     #[cfg(test)]
     crate::migrations::trip_migration_failpoint(
         crate::migrations::MigrationFailpoint::LegacyVectorValidationCheckpointBefore,
     )?;
-    let outcome = legacy
-        .validate_legacy_physical(
-            transaction,
-            vector::LegacyVectorValidationPass::new(
-                progress.lane,
-                match descriptor.routing_layout() {
-                    VectorRoutingLayoutV2::LegacyHnsw => {
-                        vector::LegacyVectorValidationMode::ReadOnly
-                    }
-                    VectorRoutingLayoutV2::SimHashDirectoryV1 => {
-                        vector::LegacyVectorValidationMode::BackfillSimHashDirectory {
-                            max_output_operations: limits.max_output_operations(),
-                            max_output_bytes: limits.max_output_bytes(),
-                        }
-                    }
-                },
-            ),
+    let outcome = vector::VectorRows::new(transaction, &legacy)
+        .validate_legacy_physical::<D>(
+            progress.lane,
             progress
                 .cursor
                 .as_ref()
                 .map(|cursor| cursor.as_bytes().as_ref()),
             definition,
+            match descriptor.routing_layout() {
+                VectorRoutingLayoutV2::LegacyHnsw => vector::LegacyVectorValidationMode::ReadOnly,
+                VectorRoutingLayoutV2::SimHashDirectoryV1 => {
+                    vector::LegacyVectorValidationMode::BackfillSimHashDirectory {
+                        max_output_operations: limits.max_output_operations(),
+                        max_output_bytes: limits.max_output_bytes(),
+                    }
+                }
+            },
             limits.max_entities().get(),
             limits.max_input_bytes().get(),
         )
@@ -3225,7 +3222,8 @@ async fn adopt_legacy<D: Distance>(
     let recorder = VectorWriteRecorder::new();
     let measured_transaction = recorder.bind(transaction);
     for entry in &directory_entries {
-        legacy.stage_simhash_directory_entry(&measured_transaction, entry)?;
+        vector::VectorWriteRows::new(&measured_transaction, &legacy)
+            .put_simhash_directory_entry(entry)?;
     }
     let actual_directory_writes = measured_transaction
         .measurement()
@@ -3378,10 +3376,9 @@ async fn validate_adopted_directory<D: Distance>(
         ));
     }
     let started = std::time::Instant::now();
-    let legacy = VectorIndex::<D>::for_legacy_migration(legacy_name, scope);
-    let outcome = legacy
-        .validate_simhash_directory(
-            transaction,
+    let legacy = vector::VectorRowKeyspace::from_legacy_name(legacy_name, scope);
+    let outcome = vector::VectorRows::new(transaction, &legacy)
+        .validate_simhash_directory::<D>(
             progress
                 .cursor
                 .as_ref()
@@ -3836,9 +3833,9 @@ async fn try_start_presearch<D: Distance + 'static>(
         ));
     }
     let handle = target.physical::<D>(physical_index_id)?;
-    let index = VectorIndex::<D>::from_generation(&handle)
-        .with_simhasher_registry(Arc::clone(&resources.simhasher_registry))
-        .with_batch_reads(resources.batch_reads);
+    let index =
+        VectorIndex::<D>::from_generation(&handle, Arc::clone(&resources.simhasher_registry))
+            .with_batch_reads(resources.batch_reads);
     let jobs = effects
         .iter()
         .map(|effect| {
@@ -3959,7 +3956,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
                 let TextPartition::TenantValue(_) = partition else {
                     continue;
                 };
-                if super::publication::stage_empty_tenant_reclamation::<D>(&planning_write, handle)
+                if super::publication::stage_empty_tenant_reclamation(&planning_write, handle)
                     .await?
                 {
                     let tenant = VectorTenantPartition::try_from_partition((*partition).clone())
@@ -4100,17 +4097,17 @@ async fn apply_planned_change<D: Distance>(
     // before planning reads its degree limits or entry point, so corrupt
     // metadata fails closed instead of being planned under.
     for (_, handle) in removals {
-        let index = VectorIndex::<D>::from_generation(handle)
-            .with_simhasher_registry(Arc::clone(&simhasher_registry))
-            .with_batch_reads(batch_reads);
-        let Some(metadata) = index.get_metadata(write).await? else {
-            return Err(corruption("vector physical namespace has no metadata"));
-        };
-        validate_metadata_config(
-            &metadata.config,
-            &VectorIndexConfig::from_v2_definition(definition, handle.physical_name()),
-        )?;
-        index
+        match handle.open(write).await? {
+            vector::VectorMetadataOpen::Proven(_) => {}
+            vector::VectorMetadataOpen::Missing => {
+                return Err(corruption(NAMESPACE_WITHOUT_METADATA));
+            }
+            vector::VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
+            }
+        }
+        VectorIndex::<D>::from_generation(handle, Arc::clone(&simhasher_registry))
+            .with_batch_reads(batch_reads)
             .stage_delete_with_build_session(write, entity_id.get(), build_session)
             .await?;
     }
@@ -4118,31 +4115,25 @@ async fn apply_planned_change<D: Distance>(
     else {
         return Ok(());
     };
-    let index = VectorIndex::<D>::from_generation(handle)
-        .with_simhasher_registry(simhasher_registry)
-        .with_batch_reads(batch_reads);
+    let index =
+        VectorIndex::<D>::from_generation(handle, simhasher_registry).with_batch_reads(batch_reads);
     // A newly allocated namespace was proven absent before planning. Only a
     // build creates an existing namespace, its unpartitioned one, with its
     // first scanned entity: an Active generation's metadata was written before
     // activation, and a tenant mapping commits with its namespace's metadata.
     let create = resolution.mapping_is_new
-        || match (
-            index.get_metadata(write).await?,
-            target.owner,
-            target.layout,
-        ) {
-            (Some(metadata), ..) => {
-                validate_metadata_config(
-                    &metadata.config,
-                    &VectorIndexConfig::from_v2_definition(definition, handle.physical_name()),
-                )?;
-                false
+        || match (handle.open(write).await?, target.owner, target.layout) {
+            (vector::VectorMetadataOpen::Proven(_), ..) => false,
+            (vector::VectorMetadataOpen::AnotherContract { .. }, ..) => {
+                return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
             }
-            (None, VectorPlanOwner::Build { .. }, VectorPhysicalLayout::Unpartitioned { .. }) => {
-                true
-            }
-            (None, ..) => {
-                return Err(corruption("vector physical namespace has no metadata"));
+            (
+                vector::VectorMetadataOpen::Missing,
+                VectorPlanOwner::Build { .. },
+                VectorPhysicalLayout::Unpartitioned { .. },
+            ) => true,
+            (vector::VectorMetadataOpen::Missing, ..) => {
+                return Err(corruption(NAMESPACE_WITHOUT_METADATA));
             }
         };
     if create {
@@ -4450,16 +4441,8 @@ async fn validate_descriptor<D: Distance>(
                     break;
                 }
                 partition_checks += 1;
-                validate_partition_metadata::<D>(
-                    transaction,
-                    scope,
-                    operation,
-                    record,
-                    definition,
-                    &partition,
-                    Arc::clone(&simhasher_registry),
-                )
-                .await?;
+                validate_partition_metadata::<D>(transaction, scope, operation, record, &partition)
+                    .await?;
                 validated = Some(partition);
             }
             let output_bytes = row.key.len() as u64;
@@ -4557,17 +4540,24 @@ async fn validate_mappings_or_finish<D: Distance>(
             physical_index_id,
         )
         .map_err(|error| corruption(error.to_string()))?;
-        let index = VectorIndex::<D>::from_generation(handle.generation())
-            .with_simhasher_registry(simhasher_registry);
-        let expected =
-            VectorIndexConfig::from_v2_definition(definition, handle.generation().physical_name());
-        match index.get_metadata(transaction).await? {
-            Some(metadata) => validate_metadata_config(&metadata.config, &expected)?,
-            None => {
+        match handle.generation().open(transaction).await? {
+            vector::VectorMetadataOpen::Proven(_) => {}
+            vector::VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(corruption(METADATA_OF_ANOTHER_CONTRACT));
+            }
+            vector::VectorMetadataOpen::Missing => {
                 let planning = db.begin(IsolationLevel::Snapshot)?;
                 let planning_write = MeasuredVectorTransaction::new(&planning);
                 let checkpoint = planning_write.checkpoint();
-                index.stage_create(&planning_write, expected).await?;
+                VectorIndex::<D>::from_generation(handle.generation(), simhasher_registry)
+                    .stage_create(
+                        &planning_write,
+                        VectorIndexConfig::from_v2_definition(
+                            definition,
+                            handle.generation().physical_name(),
+                        ),
+                    )
+                    .await?;
                 let plan: PlannedVectorMutation = planning_write
                     .plan_since(checkpoint)
                     .map_err(measurement_error)?;
@@ -4646,9 +4636,7 @@ async fn validate_mappings_or_finish<D: Distance>(
             scope,
             operation,
             record,
-            definition,
             mapping.partition.as_partition(),
-            Arc::clone(&simhasher_registry),
         )
         .await?;
         accounting.admit(input_bytes, VectorWriteMeasurement::zero(), 0, 0, 0)?;
@@ -4672,18 +4660,12 @@ async fn validate_mappings_or_finish<D: Distance>(
     }))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "metadata validation binds every canonical ownership component"
-)]
 async fn validate_partition_metadata<D: Distance>(
     transaction: &DbTransaction,
     scope: DataScope,
     operation: &IndexOperationRecord,
     record: &IndexRecordV2,
-    definition: &ValidatedVectorIndexDefinition,
     partition: &TextPartition,
-    simhasher_registry: Arc<vector::SimHasherRegistry>,
 ) -> Result<()> {
     let resolution = resolve_build_physical(
         transaction,
@@ -4699,27 +4681,24 @@ async fn validate_partition_metadata<D: Distance>(
         resolution.physical_index_id,
     )
     .map_err(|error| corruption(error.to_string()))?;
-    let index = VectorIndex::<D>::from_generation(handle.generation())
-        .with_simhasher_registry(simhasher_registry);
-    let Some(metadata) = index.get_metadata(transaction).await? else {
-        return Err(corruption("vector partition has no physical metadata"));
-    };
-    let expected =
-        VectorIndexConfig::from_v2_definition(definition, handle.generation().physical_name());
-    validate_metadata_config(&metadata.config, &expected)
+    match handle.generation().open(transaction).await? {
+        vector::VectorMetadataOpen::Proven(_) => Ok(()),
+        vector::VectorMetadataOpen::Missing => {
+            Err(corruption("vector partition has no physical metadata"))
+        }
+        vector::VectorMetadataOpen::AnotherContract { .. } => {
+            Err(corruption(METADATA_OF_ANOTHER_CONTRACT))
+        }
+    }
 }
 
-fn validate_metadata_config(
-    actual: &VectorIndexConfig,
-    expected: &VectorIndexConfig,
-) -> Result<()> {
-    if !actual.has_same_physical_contract(expected) {
-        return Err(corruption(
-            "physical vector metadata disagrees with canonical descriptor",
-        ));
-    }
-    Ok(())
-}
+/// What planning answers for a namespace that should hold metadata and does not.
+const NAMESPACE_WITHOUT_METADATA: &str = "vector physical namespace has no metadata";
+
+/// What the driver answers for a namespace whose metadata row is valid but is
+/// not the row its definition gives it.
+const METADATA_OF_ANOTHER_CONTRACT: &str =
+    "physical vector metadata disagrees with canonical descriptor";
 
 /// Closed applied-state write selected by one authoritative entity transition.
 ///
@@ -5429,7 +5408,10 @@ mod tests {
                 vector::distance::Euclidean,
             >(&active_handle, *physical_index_id)
             .expect("active physical generation validates");
-            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            );
             for id in 0..3_000_u64 {
                 assert_eq!(
                     index.get_item(&db, id).await.unwrap().is_some(),
@@ -5535,7 +5517,10 @@ mod tests {
                 vector::distance::Euclidean,
             >(&active_handle, *physical_index_id)
             .expect("active physical generation validates");
-            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            );
             for id in 0..192_u64 {
                 assert_eq!(
                     index.get_item(&db, id).await.unwrap().is_some(),
@@ -5652,7 +5637,10 @@ mod tests {
                 vector::distance::Euclidean,
             >(&active_handle, *physical_index_id)
             .expect("active physical generation validates");
-            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+            let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+                &generation,
+                Arc::default(),
+            );
             for id in 0..80_u64 {
                 assert_eq!(
                     index.get_item(&db, id).await.unwrap().is_some(),
@@ -5708,7 +5696,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         assert!(index.get_item(&db, 0).await.unwrap().is_some());
         assert!(index.get_item(&db, 1).await.unwrap().is_some());
 
@@ -5728,7 +5719,7 @@ mod tests {
             namespace_empty,
             mapping_deleted,
             resume: Some(first_row),
-        } = delete_physical_namespace::<vector::distance::Euclidean>(
+        } = delete_physical_namespace(
             &limited_cleanup_transaction,
             &generation,
             None,
@@ -5748,7 +5739,7 @@ mod tests {
         assert!(!namespace_empty);
         assert!(!mapping_deleted);
         assert!(
-            index.owns_cleanup_row(&first_row),
+            first_row.belongs_to(&generation.row_keyspace()),
             "a batch that stops early hands on the row it deleted last"
         );
         drop(limited_cleanup_transaction);
@@ -5763,7 +5754,7 @@ mod tests {
             namespace_empty: false,
             mapping_deleted: false,
             resume: None,
-        } = delete_physical_namespace::<vector::distance::Euclidean>(
+        } = delete_physical_namespace(
             &resumed_cleanup_transaction,
             &generation,
             None,
@@ -5788,7 +5779,7 @@ mod tests {
             namespace_empty,
             mapping_deleted,
             resume,
-        } = delete_physical_namespace::<vector::distance::Euclidean>(
+        } = delete_physical_namespace(
             &cleanup_transaction,
             &generation,
             None,
@@ -5860,8 +5851,8 @@ mod tests {
             IndexStateV2::Dropped { .. }
         ));
         assert!(index.get_metadata(&db).await.unwrap().is_none());
-        assert!(index
-            .cleanup_scan(&db, VectorCleanupFrom::Start)
+        assert!(vector::VectorRows::new(&db, &generation.row_keyspace())
+            .cleanup_scan(VectorCleanupFrom::Start)
             .await
             .unwrap()
             .next()
@@ -5943,7 +5934,10 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        );
         for (entity_id, vector) in [(1, [1.0, 1.0, 2.0]), (6, [9.0, 9.0, 9.0])] {
             let item = index
                 .get_item(&db, entity_id)
@@ -6072,11 +6066,14 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let item = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation)
-            .get_item(&db, 0)
-            .await
-            .unwrap()
-            .expect("the repaired entity is indexed");
+        let item = VectorIndex::<vector::distance::Euclidean>::from_generation(
+            &generation,
+            Arc::default(),
+        )
+        .get_item(&db, 0)
+        .await
+        .unwrap()
+        .expect("the repaired entity is indexed");
         assert_eq!(item.vector.to_vec(), repaired);
         db.close().await.expect("vector test database closes");
     }
@@ -6164,7 +6161,8 @@ mod tests {
             vector::distance::Euclidean,
         >(&active_handle, *physical_index_id)
         .expect("active physical generation validates");
-        let index = VectorIndex::<vector::distance::Euclidean>::from_generation(&generation);
+        let index =
+            vector::test_support::TestVectorIndex::<vector::distance::Euclidean>::new(generation);
         let params = SearchParams::new(VECTORS.len())
             .unwrap()
             .with_ef(VECTORS.len())
@@ -6200,6 +6198,78 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+        db.close().await.expect("vector test database closes");
+    }
+
+    /// Pins what the legacy preflight answers for a catalogued definition
+    /// whose metadata row is missing or stores another configuration.
+    #[tokio::test]
+    async fn legacy_preflight_refuses_missing_and_foreign_metadata() {
+        let db = test_db("vector-driver-legacy-preflight-contract").await;
+        let scope = DataScope::LegacyUnscoped;
+        let definition = definition(None);
+        let ValidatedDynamicIndexDefinition::Vector(vector_definition) = &definition else {
+            unreachable!("vector definition is vector")
+        };
+        let runtime = vector_definition.to_runtime();
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+            runtime.element_type(),
+            runtime.label(),
+            runtime.property(),
+        );
+        let metadata_key = DataKey::Data {
+            scope,
+            kind: DataKeyKind::Vector(
+                crate::encoding::v2::keys::indexes::vector::VectorKey::IndexMetadata(
+                    crate::encoding::v2::keys::indexes::vector::VectorIndexMetadataKey::new(
+                        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+                            &physical_name,
+                        ),
+                    ),
+                ),
+            ),
+        }
+        .to_bytes();
+        let (legacy_key, legacy_value) =
+            crate::migrations::migration_parity_legacy_catalog_row(&definition, false)
+                .expect("legacy catalog row encodes");
+        db.put(legacy_key, legacy_value)
+            .await
+            .expect("legacy catalog row commits");
+
+        let missing = crate::migrations::preflight_legacy_vector_reservations(&db).await;
+        assert!(
+            matches!(
+                &missing,
+                Err(HelixDbError::IndexCatalogCorruption(message))
+                    if message == "persisted legacy vector definition has no physical metadata"
+            ),
+            "{missing:?}"
+        );
+        for (field, change) in vector::test_support::CONTRACT_FIELD_CHANGES {
+            let mut metadata = crate::search::vector::VectorIndexMetadata::new(
+                VectorIndexConfig::from_v2_definition(vector_definition, &physical_name),
+            );
+            change(&mut metadata.config);
+            db.put(
+                metadata_key.clone(),
+                crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
+                    &metadata,
+                )
+                .as_slice(),
+            )
+            .await
+            .expect("changed legacy metadata commits");
+            let changed = crate::migrations::preflight_legacy_vector_reservations(&db).await;
+            assert!(
+                matches!(
+                    &changed,
+                    Err(HelixDbError::IndexCatalogCorruption(message))
+                        if message == "legacy vector metadata conflicts with its persisted definition"
+                ),
+                "{field}: {changed:?}"
+            );
+        }
         db.close().await.expect("vector test database closes");
     }
 

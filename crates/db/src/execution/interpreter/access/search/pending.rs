@@ -764,18 +764,43 @@ impl<'db> ExecutionContext<'db> {
         identity: &IndexIdentity,
         family: QueueFamily,
     ) -> Result<Option<PendingSelection>> {
-        let (target, consistency, read) = if let Some(active) = self.active_write_tx() {
-            let Some(handle) = crate::index_lifecycle::repository::load_active_handle(
+        let handle = if let Some(active) = self.active_write_tx() {
+            crate::index_lifecycle::repository::load_active_handle(
                 &active.txn,
                 self.tenant_scope,
                 identity,
             )
             .await?
-            else {
-                return Ok(None);
-            };
-            let target =
-                QueueTarget::new(self.tenant_scope, handle.index_id(), handle.generation());
+        } else if let Some(view) = self.request_read_view() {
+            crate::index_lifecycle::repository::load_active_handle(
+                view,
+                self.tenant_scope,
+                identity,
+            )
+            .await?
+        } else {
+            return Ok(None);
+        };
+        let Some(handle) = handle else {
+            return Ok(None);
+        };
+        self.pending_selection_of(&handle, family).await
+    }
+
+    /// Selects pending entities of the generation `handle` names, as
+    /// [`Self::pending_selection`] does once it has loaded that handle.
+    ///
+    /// A caller that also resolves the searched generation passes the handle
+    /// it loaded through the request's view, so the selection and the search
+    /// read the same Active record. A request outside any view selects
+    /// nothing.
+    pub(super) async fn pending_selection_of(
+        &self,
+        handle: &crate::index_lifecycle::ActiveIndexHandle,
+        family: QueueFamily,
+    ) -> Result<Option<PendingSelection>> {
+        let target = QueueTarget::new(self.tenant_scope, handle.index_id(), handle.generation());
+        let (consistency, read) = if let Some(active) = self.active_write_tx() {
             let read = self
                 .committed_pending(
                     QueueSource::Transaction(&active.txn),
@@ -784,19 +809,8 @@ impl<'db> ExecutionContext<'db> {
                     SearchConsistency::Strong,
                 )
                 .await?;
-            (target, SearchConsistency::Strong, read)
+            (SearchConsistency::Strong, read)
         } else if let Some(view) = self.request_read_view() {
-            let Some(handle) = crate::index_lifecycle::repository::load_active_handle(
-                view,
-                self.tenant_scope,
-                identity,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            let target =
-                QueueTarget::new(self.tenant_scope, handle.index_id(), handle.generation());
             let read = self
                 .committed_pending(
                     QueueSource::View(view),
@@ -805,7 +819,7 @@ impl<'db> ExecutionContext<'db> {
                     self.search_consistency,
                 )
                 .await?;
-            (target, self.search_consistency, read)
+            (self.search_consistency, read)
         } else {
             return Ok(None);
         };

@@ -556,7 +556,17 @@ async fn text_blob_paths(object_store: &Arc<dyn ObjectStore>) -> BTreeSet<String
 
 async fn exercise_stable_restricted_metric<D: Distance>(db: &Db, name: &str) {
     // The directory makes the filtered walk probe it through the request view.
-    let index = crate::search::vector::test_support::index::<D>(name, 2).with_simhash_directory();
+    let index = crate::search::vector::test_support::TestVectorIndex::<D>::new(
+        crate::search::vector::test_support::configured::<D>(
+            crate::search::vector::test_support::handle::<D>(
+                name,
+                crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+                2,
+            ),
+            |definition| definition.with_m(2)?.with_m0(4)?.with_ef_construction(8),
+        ),
+    )
+    .map(crate::search::vector::VectorIndex::with_simhash_directory);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(

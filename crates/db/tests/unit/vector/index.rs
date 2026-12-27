@@ -7,7 +7,7 @@
 //! `encoding::v2` vector keys and values in isolated in-memory databases.
 
 use std::collections::HashMap;
-use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,78 +19,80 @@ use crate::config::VectorIndexDefinition;
 use crate::encoding::v2::keys::indexes::vector::{
     VectorIndexMetadataKey, VectorKey, VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey,
 };
-use crate::encoding::v2::values::indexes::vector::simhash::{
-    CURRENT_SIMHASH_ALGORITHM_VERSION, CURRENT_SIMHASH_SEED,
-};
 use crate::index_lifecycle::ValidatedVectorIndexDefinition;
 use crate::search::vector::distance::{self, Cosine};
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::test_support;
 use crate::search::vector::{
-    encode_item, Item, LegacyVectorValidationMode, SimHashIdentity, SimHashMode, SimHasherRegistry,
-    SimHasherRegistryLimits, VectorConfigError, VectorDimensionError, VectorDistanceMetric,
+    encode_item, CanonicalVectorDirectoryBackfillOutcome, Item, LegacyVectorValidationMode,
+    LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
+    SimHashDirectoryValidationOutcome, SimHashMode, SimHasherRegistry, SimHasherRegistryLimits,
+    VectorDistanceMetric, VectorMetadataEncoding, VectorMetadataOpen,
 };
 
-/// Verifies handle identity, managed projection binding, and dimension proof.
+/// Verifies handle identity, projection binding, and the fixed dimension.
 #[test]
 fn handle_contracts() {
-    let index = VectorIndex::<Cosine>::new("production-vector-index-handle");
+    let index = test_support::index::<Cosine>("production-vector-index-handle", 3);
     assert_eq!(index.name(), "production-vector-index-handle");
     assert_eq!(index.id(), index.row_keyspace().index_id());
     assert_eq!(index.row_keyspace().physical_name(), index.name());
+    assert_eq!(index.build_session_identity().physical_name(), index.name());
+
+    // A handle serves the dimension of its generation and no other.
+    assert_eq!(index.dimension().get(), 3);
+    assert!(index.require_dimension(3).is_ok());
     assert!(matches!(
-        index.build_session_identity(),
+        index.require_dimension(4),
         Err(HelixDbError::InvariantViolation(message))
-            if message.contains("requires a validated managed generation")
+            if message.contains("dimension changed within one handle: 3 -> 4")
     ));
 
-    assert!(matches!(
-        index.remember_dimension(0),
-        Err(HelixDbError::InvalidVectorConfig(
-            VectorConfigError::Dimension(VectorDimensionError::ZeroDimension)
-        ))
-    ));
-    assert_eq!(index.remember_dimension(3).unwrap().get(), 3);
-    assert_eq!(index.remember_dimension(3).unwrap().get(), 3);
-    assert!(matches!(
-        index.remember_dimension(4),
-        Err(HelixDbError::InvariantViolation(_))
-    ));
-
-    let legacy_cache = index.simhash_cache(3).unwrap();
-    assert!(legacy_cache
-        .simhasher()
-        .hash_from_slice(&[1.0, 0.0, 0.0])
-        .is_ok());
+    let cache = index.simhash_cache(3).unwrap();
+    assert!(cache.simhasher().hash_from_slice(&[1.0, 0.0, 0.0]).is_ok());
     let reused_cache = index.simhash_cache(3).unwrap();
-    assert!(std::ptr::eq(legacy_cache, reused_cache));
-    assert!(std::ptr::eq(
-        legacy_cache.simhasher(),
-        reused_cache.simhasher()
-    ));
-    assert!(index.simhash_cache(usize::MAX).is_err());
+    assert!(std::ptr::eq(cache, reused_cache));
+    assert!(std::ptr::eq(cache.simhasher(), reused_cache.simhasher()));
+    for other in [4, usize::MAX] {
+        assert!(matches!(
+            index.simhash_cache(other),
+            Err(HelixDbError::InvariantViolation(message))
+                if message == format!(
+                    "descriptor SimHash dimension 3 disagrees with metadata dimension {other}"
+                )
+        ));
+    }
 
-    let constrained = Arc::new(SimHasherRegistry::new(
-        SimHasherRegistryLimits::try_new(1, 1).unwrap(),
-    ));
-    let constrained = VectorIndex::<Cosine>::new("production-vector-index-constrained")
-        .with_simhasher_registry(constrained);
-    assert!(matches!(
-        constrained.simhash_cache(3),
-        Err(HelixDbError::Config(_))
-    ));
-
-    let identity = SimHashIdentity::new(
-        NonZeroUsize::new(3).unwrap(),
-        CURRENT_SIMHASH_SEED,
-        NonZeroU16::new(CURRENT_SIMHASH_ALGORITHM_VERSION).unwrap(),
+    // The handle hashes through the registry it was given: one that admits
+    // nothing refuses the projection, and nothing is memoized from a refusal.
+    let constrained = VectorIndex::<Cosine>::from_generation(
+        &test_support::handle::<Cosine>(
+            "production-vector-index-constrained",
+            DataScope::LegacyUnscoped,
+            3,
+        ),
+        Arc::new(SimHasherRegistry::new(
+            SimHasherRegistryLimits::try_new(1, 1).unwrap(),
+        )),
     );
-    let managed = VectorIndex::<Cosine>::new("production-vector-index-managed")
-        .with_simhash_identity(identity);
-    assert!(managed.simhash_cache(3).is_ok());
-    assert!(matches!(
-        managed.simhash_cache(4),
-        Err(HelixDbError::InvariantViolation(_))
+    for _ in 0..2 {
+        assert!(matches!(
+            constrained.simhash_cache(3),
+            Err(HelixDbError::Config(_))
+        ));
+    }
+
+    // Handles of one registry share a projection table per identity.
+    let shared = Arc::new(SimHasherRegistry::default());
+    let [first, second] = ["first", "second"].map(|name| {
+        VectorIndex::<Cosine>::from_generation(
+            &test_support::handle::<Cosine>(name, DataScope::LegacyUnscoped, 3),
+            Arc::clone(&shared),
+        )
+    });
+    assert!(std::ptr::eq(
+        first.simhash_cache(3).unwrap().simhasher(),
+        second.simhash_cache(3).unwrap().simhasher()
     ));
 
     let fetch = VectorFetchReadStats {
@@ -106,16 +108,25 @@ fn handle_contracts() {
 
 /// Verifies creation validation and exact current metadata accounting.
 async fn run_ddl_contracts(db: &Db) {
-    let missing = VectorIndex::<Cosine>::new("production-vector-index-missing");
+    let missing = test_support::index::<Cosine>("production-vector-index-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    assert!(matches!(
-        missing.expected_dimension(&txn).await,
-        Err(HelixDbError::IndexNotFound(_))
-    ));
+    assert!(missing.get_metadata(&txn).await.unwrap().is_none());
     assert!(missing.measure_metadata_input(&txn).await.unwrap() > 0);
+    // Metadata of another dimension than the handle's is never created.
+    assert!(matches!(
+        missing
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(missing.name(), "embedding", 4)
+            )
+            .await,
+        Err(HelixDbError::InvariantViolation(message))
+            if message.contains("dimension changed within one handle: 3 -> 4")
+    ));
+    assert!(missing.get_metadata(&txn).await.unwrap().is_none());
     txn.rollback();
 
-    let invalid = VectorIndex::<Cosine>::new("production-vector-index-invalid");
+    let invalid = test_support::index::<Cosine>("production-vector-index-invalid", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         invalid
@@ -128,7 +139,7 @@ async fn run_ddl_contracts(db: &Db) {
     ));
     txn.rollback();
 
-    let mismatch = VectorIndex::<Cosine>::new("production-vector-index-name");
+    let mismatch = test_support::index::<Cosine>("production-vector-index-name", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
         mismatch.stage_create(&MeasuredVectorTransaction::new(&txn), VectorIndexConfig::new("different-vector-index-name", "embedding", 3))
@@ -177,10 +188,11 @@ async fn run_ddl_contracts(db: &Db) {
         VectorIndexDefinition::new_node("Document", "embedding", 3, VectorDistanceMetric::Cosine)
             .unwrap();
     let definition = ValidatedVectorIndexDefinition::try_from_runtime(&runtime_definition).unwrap();
-    let legacy = VectorIndex::<Cosine>::for_legacy_migration(
-        "production-vector-index-legacy",
-        DataScope::LegacyUnscoped,
-    );
+    // The handle writes the fixture; the legacy checks read the same rows
+    // through the namespace the name hashes to.
+    let legacy = test_support::index::<Cosine>("production-vector-index-legacy", 3);
+    let legacy_keyspace =
+        VectorRowKeyspace::from_legacy_name(legacy.name().to_string(), DataScope::LegacyUnscoped);
     let legacy_metadata = VectorIndexMetadata {
         config: VectorIndexConfig::from_v2_definition(&definition, legacy.name()),
         entry_point: Some(1),
@@ -222,23 +234,26 @@ async fn run_ddl_contracts(db: &Db) {
         )
         .unwrap();
     txn.commit().await.unwrap();
-    let migrated = legacy
-        .legacy_vector_for_migration(db, 1, &definition)
+    let migrated = VectorRows::new(db, &legacy_keyspace)
+        .legacy_vector_for_migration::<Cosine>(1, &definition)
         .await
         .unwrap();
     assert!(migrated.input_bytes() > 0);
     assert_eq!(migrated.into_vector(), Some(vector.to_vec()));
 
-    let pass = LegacyVectorValidationPass::new(
-        VectorStorageLane::Layer0,
-        LegacyVectorValidationMode::BackfillSimHashDirectory {
-            max_output_operations: NonZeroU64::new(u64::MAX).unwrap(),
-            max_output_bytes: NonZeroU64::new(u64::MAX).unwrap(),
-        },
-    );
     assert!(matches!(
-        legacy
-            .validate_legacy_physical(db, pass, None, &definition, usize::MAX, u64::MAX)
+        VectorRows::new(db, &legacy_keyspace)
+            .validate_legacy_physical::<Cosine>(
+                VectorStorageLane::Layer0,
+                None,
+                &definition,
+                LegacyVectorValidationMode::BackfillSimHashDirectory {
+                    max_output_operations: NonZeroU64::new(u64::MAX).unwrap(),
+                    max_output_bytes: NonZeroU64::new(u64::MAX).unwrap(),
+                },
+                usize::MAX,
+                u64::MAX,
+            )
             .await
             .unwrap(),
         LegacyVectorValidationOutcome::Valid {
@@ -259,8 +274,15 @@ async fn run_ddl_contracts(db: &Db) {
         directory_entries,
         predicted_directory_writes,
         ..
-    } = legacy
-        .backfill_missing_simhash_directory(db, None, &definition, limits)
+    } = VectorRows::new(db, &legacy_keyspace)
+        .backfill_missing_simhash_directory::<Cosine>(
+            None,
+            &definition,
+            limits.max_entities().get(),
+            limits.max_input_bytes().get(),
+            limits.max_output_operations(),
+            limits.max_output_bytes(),
+        )
         .await
         .unwrap()
     else {
@@ -269,15 +291,14 @@ async fn run_ddl_contracts(db: &Db) {
     assert_eq!(directory_entries.len(), 1);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    legacy
-        .stage_simhash_directory_entry(&measured, &directory_entries[0])
+    VectorWriteRows::new(&measured, &legacy_keyspace)
+        .put_simhash_directory_entry(&directory_entries[0])
         .unwrap();
     assert_eq!(measured.measurement().unwrap(), predicted_directory_writes);
     txn.commit().await.unwrap();
     assert!(matches!(
-        legacy
-            .validate_simhash_directory(
-                db,
+        VectorRows::new(db, &legacy_keyspace)
+            .validate_simhash_directory::<Cosine>(
                 None,
                 &definition,
                 SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
@@ -292,16 +313,19 @@ async fn run_ddl_contracts(db: &Db) {
             ..
         }
     ));
-    let mut cleanup = legacy.simhash_directory_cleanup_scan(db).await.unwrap();
+    let mut cleanup = VectorRows::new(db, &legacy_keyspace)
+        .simhash_directory_cleanup_scan()
+        .await
+        .unwrap();
     assert!(cleanup.next().await.unwrap().is_some());
     assert!(cleanup.next().await.unwrap().is_none());
 
-    let absent = VectorIndex::<Cosine>::for_legacy_migration(
-        "production-vector-index-legacy-absent",
+    let absent_keyspace = VectorRowKeyspace::from_legacy_name(
+        "production-vector-index-legacy-absent".to_string(),
         DataScope::LegacyUnscoped,
     );
-    assert!(absent
-        .legacy_vector_for_migration(db, 1, &definition)
+    assert!(VectorRows::new(db, &absent_keyspace)
+        .legacy_vector_for_migration::<Cosine>(1, &definition)
         .await
         .unwrap()
         .into_vector()
@@ -312,35 +336,38 @@ async fn run_ddl_contracts(db: &Db) {
     let conflicting =
         ValidatedVectorIndexDefinition::try_from_runtime(&conflicting_runtime).unwrap();
     assert!(matches!(
-        legacy
-            .legacy_vector_for_migration(db, 1, &conflicting)
+        VectorRows::new(db, &legacy_keyspace)
+            .legacy_vector_for_migration::<Cosine>(1, &conflicting)
             .await,
         Err(HelixDbError::IndexCatalogCorruption(message))
             if message.contains("conflicts with its persisted definition")
     ));
-    legacy
-        .validate_legacy_metadata_contract(db, &definition)
-        .await
-        .unwrap();
     assert!(matches!(
-        absent
-            .validate_legacy_metadata_contract(db, &definition)
-            .await,
-        Err(HelixDbError::IndexCatalogCorruption(message))
-            if message.contains("no physical metadata")
+        VectorRows::new(db, &legacy_keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Proven(_)
     ));
     assert!(matches!(
-        legacy
-            .validate_legacy_metadata_contract(db, &conflicting)
-            .await,
-        Err(HelixDbError::IndexCatalogCorruption(message))
-            if message.contains("conflicts with its persisted definition")
+        VectorRows::new(db, &absent_keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Missing
+    ));
+    assert!(matches!(
+        VectorRows::new(db, &legacy_keyspace)
+            .open(&conflicting, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::AnotherContract { .. }
     ));
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
-        absent
-            .transcode_legacy_metadata(&txn, &definition, absent.name())
+        VectorRows::new(&txn, &absent_keyspace)
+            .transcode_legacy_metadata(&definition, absent_keyspace.physical_name())
             .await,
         Err(HelixDbError::InvariantViolation(message))
             if message.contains("disappeared before adoption activation")
@@ -348,8 +375,8 @@ async fn run_ddl_contracts(db: &Db) {
     txn.rollback();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(matches!(
-        legacy
-            .transcode_legacy_metadata(&txn, &conflicting, legacy.name())
+        VectorRows::new(&txn, &legacy_keyspace)
+            .transcode_legacy_metadata(&conflicting, legacy.name())
             .await,
         Err(HelixDbError::InvariantViolation(message))
             if message.contains("changed before adoption activation")
@@ -359,7 +386,14 @@ async fn run_ddl_contracts(db: &Db) {
 
 /// Verifies typed item reads, cache behavior, corruption rejection, and cleanup.
 async fn run_row_contracts(db: &Db) {
-    let index = test_support::index::<Cosine>("production-vector-index-rows", 3);
+    let index = test_support::TestVectorIndex::<Cosine>::new(test_support::configured::<Cosine>(
+        test_support::handle::<Cosine>(
+            "production-vector-index-rows",
+            DataScope::LegacyUnscoped,
+            3,
+        ),
+        |definition| definition.with_m(4)?.with_m0(8)?.with_ef_construction(16),
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -423,20 +457,19 @@ async fn run_row_contracts(db: &Db) {
     }
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let uncached_handle = VectorIndex::<Cosine>::new(index.name());
+    let uncached_handle = test_support::index::<Cosine>(index.name(), 3);
     assert_eq!(
         uncached_handle
-            .expected_dimension(&txn)
+            .get_metadata(&txn)
             .await
             .unwrap()
-            .get(),
-        3
+            .unwrap()
+            .config
+            .dimension,
+        uncached_handle.dimension().get()
     );
     let point = FaultingRead::new(&txn, ReadFault::Point);
-    assert!(VectorIndex::<Cosine>::new(index.name())
-        .expected_dimension(&point)
-        .await
-        .is_err());
+    assert!(uncached_handle.get_metadata(&point).await.is_err());
     assert!(index
         .search_with_stats(&point, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap(),)
         .await
@@ -448,7 +481,7 @@ async fn run_row_contracts(db: &Db) {
         1,
     ));
     assert!(matches!(
-        VectorIndex::<Cosine>::new(index.name()).with_managed_read_cache(
+        test_support::index::<Cosine>(index.name(), 3).with_managed_read_cache(
             Arc::new(VectorMemoryStore::new(
                 index.row_keyspace().scope(),
                 index.id().saturating_add(1),
@@ -466,7 +499,7 @@ async fn run_row_contracts(db: &Db) {
         .unwrap()
         .unwrap();
     managed_store.insert_simhash(1, simhash);
-    let managed_read = VectorIndex::<Cosine>::new(index.name())
+    let managed_read = test_support::index::<Cosine>(index.name(), 3)
         .with_managed_read_cache(
             managed_store,
             Arc::new(VectorMemoryPendingDirtyRows::default()),
@@ -771,7 +804,10 @@ async fn run_additional_metric_contract<D>(db: &Db, physical_name: &str)
 where
     D: Distance + 'static,
 {
-    let index = test_support::index::<D>(physical_name, 3);
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured::<D>(
+        test_support::handle::<D>(physical_name, DataScope::LegacyUnscoped, 3),
+        |definition| definition.with_m(2)?.with_m0(2)?.with_ef_construction(8),
+    ));
     let config = VectorIndexConfig::new(index.name(), "embedding", 3)
         .with_m(2)
         .with_m0(2)
@@ -782,7 +818,7 @@ where
     assert!(index.stage_create(&measured, config.clone()).await.is_err());
     txn.rollback();
 
-    let failed_index = VectorIndex::<D>::new(format!("{physical_name}-write-failure"));
+    let failed_index = test_support::index::<D>(format!("{physical_name}-write-failure"), 3);
     let failed_config = VectorIndexConfig::new(failed_index.name(), "embedding", 3)
         .with_m(2)
         .with_m0(4)
@@ -896,7 +932,7 @@ where
     rows.put_layer0_neighbors(2, &[3]).unwrap();
     rows.put_layer0_neighbors(1, &[3]).unwrap();
     rows.put_layer0_neighbors(3, &[1]).unwrap();
-    let identity = index.build_session_identity().unwrap().clone();
+    let identity = index.build_session_identity().clone();
     let mut session = VectorBuildSession::<D>::new(NonZeroU64::new(1 << 20).unwrap());
     let mut relink_cache = session.take_cache(&identity, 4, 2).unwrap();
     let candidates = index

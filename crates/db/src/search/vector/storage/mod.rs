@@ -15,7 +15,7 @@ use std::ops::Bound;
 
 use bytes::Bytes;
 use slatedb::config::ScanOptions;
-use slatedb::DbReadOps;
+use slatedb::{DbReadOps, DbTransaction};
 
 use crate::batch_reads::BatchReads;
 
@@ -49,9 +49,12 @@ use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
 // Legacy item validation delegates metric semantics to the central decoder.
+use super::configuration::{ProvenVectorMetadata, VectorIndexState, VectorMetadataContractError};
+#[cfg(test)]
+use super::VectorIndexConfig;
 use super::{
     decode_item_borrowed, Distance, MeasuredVectorTransaction, SimHash, VectorDimension,
-    VectorIndexConfig, VectorIndexMetadata, VectorWriteMeasurement,
+    VectorIndexMetadata, VectorWriteMeasurement,
 };
 
 /// Bytes one [`VectorRows::warm_object_store_parts`] pass charged: each
@@ -284,6 +287,32 @@ impl VectorRowKeyspace {
     }
 }
 
+/// Which stored encoding a namespace's metadata row uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VectorMetadataEncoding {
+    /// The encoding every generation writes.
+    Current,
+    /// The frozen encoding of namespaces written before generations existed.
+    Legacy,
+}
+
+/// What a namespace's metadata row is under the definition it was opened with.
+#[derive(Debug)]
+pub(crate) enum VectorMetadataOpen {
+    /// The row is the one the definition gives this namespace.
+    Proven(ProvenVectorMetadata),
+    /// The namespace has no metadata row.
+    Missing,
+    /// The row is valid and carries this namespace's name, but stores another
+    /// configuration.
+    AnotherContract {
+        /// The stored row.
+        metadata: VectorIndexMetadata,
+        /// The graph state the stored row describes.
+        state: VectorIndexState,
+    },
+}
+
 /// Typed read access to current-format rows in one bound vector namespace.
 ///
 /// The wrapper borrows an arbitrary `DbReadOps` snapshot or transaction so
@@ -423,30 +452,6 @@ pub(crate) enum LegacyVectorValidationMode {
     },
 }
 
-/// Complete policy for one bounded legacy-vector validation pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LegacyVectorValidationPass {
-    lane: VectorStorageLane,
-    mode: LegacyVectorValidationMode,
-}
-
-impl LegacyVectorValidationPass {
-    /// Binds a physical lane to its validation and output policy.
-    pub(crate) const fn new(lane: VectorStorageLane, mode: LegacyVectorValidationMode) -> Self {
-        Self { lane, mode }
-    }
-
-    /// Returns the only physical lane admitted by this pass.
-    pub(crate) const fn lane(self) -> VectorStorageLane {
-        self.lane
-    }
-
-    /// Returns the validation and output policy for the admitted lane.
-    pub(crate) const fn mode(self) -> LegacyVectorValidationMode {
-        self.mode
-    }
-}
-
 /// One bounded result from validating only compact SimHash-directory rows.
 pub(crate) enum SimHashDirectoryValidationOutcome {
     /// Every admitted marker decoded and remained inside the typed prefix.
@@ -521,7 +526,8 @@ pub(crate) enum CanonicalVectorDirectoryBackfillOutcome {
 fn validate_legacy_row<D: Distance>(
     key: &VectorKey,
     value: &[u8],
-    expected_config: &VectorIndexConfig,
+    definition: &ValidatedVectorIndexDefinition,
+    physical_name: &str,
     dimension: VectorDimension,
 ) -> Result<(), String> {
     match key {
@@ -529,13 +535,15 @@ fn validate_legacy_row<D: Distance>(
             let metadata = decode_legacy_metadata(value)
                 .map_err(|error| format!("legacy vector metadata is malformed: {error}"))?;
             metadata
-                .validated_state()
-                .map_err(|error| format!("legacy vector metadata state is invalid: {error}"))?;
-            if !metadata.config.has_same_physical_contract(expected_config) {
-                return Err(
-                    "legacy vector metadata differs from its persisted definition".to_string(),
-                );
-            }
+                .prove_contract(definition, physical_name)
+                .map_err(|error| match error {
+                    VectorMetadataContractError::InvalidState(error) => {
+                        format!("legacy vector metadata state is invalid: {error}")
+                    }
+                    VectorMetadataContractError::AnotherContract { .. } => {
+                        "legacy vector metadata differs from its persisted definition".to_string()
+                    }
+                })?;
         }
         VectorKey::TxnGuard(_) => decode_active_txn_guard(value)
             .map_err(|error| format!("legacy vector transaction guard is malformed: {error}"))?,
@@ -830,6 +838,59 @@ impl<'a, R: ?Sized> VectorRows<'a, R> {
     }
 }
 
+impl VectorRows<'_, DbTransaction> {
+    /// Rewrites this legacy namespace's metadata row in the current encoding
+    /// under `canonical_physical_name`, and measures the write.
+    ///
+    /// The row is opened under `definition` first, so only metadata proven to
+    /// be the definition's is carried over. Nothing but the encoding and the
+    /// name changes.
+    pub(crate) async fn transcode_legacy_metadata(
+        &self,
+        definition: &ValidatedVectorIndexDefinition,
+        canonical_physical_name: &str,
+    ) -> Result<VectorWriteMeasurement, HelixDbError> {
+        let mut metadata = match self
+            .open(definition, VectorMetadataEncoding::Legacy)
+            .await?
+        {
+            VectorMetadataOpen::Proven(metadata) => metadata.into_metadata(),
+            VectorMetadataOpen::Missing => {
+                return Err(HelixDbError::InvariantViolation(
+                    "legacy vector metadata disappeared before adoption activation".to_string(),
+                ));
+            }
+            VectorMetadataOpen::AnotherContract { .. } => {
+                return Err(HelixDbError::InvariantViolation(
+                    "legacy vector metadata changed before adoption activation".to_string(),
+                ));
+            }
+        };
+        metadata.config.index_name = canonical_physical_name.to_string();
+        // Only the name changed, so the renamed row is the canonical
+        // namespace's by construction; proving it keeps unproven metadata
+        // from ever being written.
+        let metadata = match metadata.prove_contract(definition, canonical_physical_name) {
+            Ok(metadata) => metadata,
+            Err(VectorMetadataContractError::InvalidState(error)) => return Err(error.into()),
+            Err(VectorMetadataContractError::AnotherContract { .. }) => {
+                return Err(HelixDbError::InvariantViolation(
+                    "transcoded vector metadata differs from the canonical descriptor".to_string(),
+                ));
+            }
+        };
+        let recorder = super::VectorWriteRecorder::new();
+        let write = recorder.bind(self.read);
+        VectorWriteRows::new(&write, self.keyspace).put_metadata(metadata.metadata())?;
+        match write.measurement() {
+            Ok(measurement) => Ok(measurement),
+            Err(error) => Err(HelixDbError::InvariantViolation(format!(
+                "vector metadata transcode measurement failed: {error}"
+            ))),
+        }
+    }
+}
+
 impl<R> VectorRows<'_, R>
 where
     R: DbReadOps + Send + Sync + ?Sized,
@@ -935,15 +996,20 @@ where
         let Some(metadata_value) = metadata_value else {
             return Ok(LegacyVectorMigrationRead::Absent { input_bytes });
         };
-        let metadata = decode_legacy_metadata(&metadata_value).map_err(HelixDbError::Encoding)?;
-        metadata.validated_state()?;
-        let expected =
-            VectorIndexConfig::from_v2_definition(definition, self.keyspace.physical_name());
-        if !metadata.config.has_same_physical_contract(&expected) {
-            return Err(HelixDbError::IndexCatalogCorruption(format!(
-                "legacy vector metadata for '{}' conflicts with its persisted definition",
-                self.keyspace.physical_name()
-            )));
+        // A row of another name is reported as a conflict here, not as an id
+        // collision: this read never compared names on their own.
+        match decode_legacy_metadata(&metadata_value)
+            .map_err(HelixDbError::Encoding)?
+            .prove_contract(definition, self.keyspace.physical_name())
+        {
+            Ok(_) => {}
+            Err(VectorMetadataContractError::InvalidState(error)) => return Err(error.into()),
+            Err(VectorMetadataContractError::AnotherContract { .. }) => {
+                return Err(HelixDbError::IndexCatalogCorruption(format!(
+                    "legacy vector metadata for '{}' conflicts with its persisted definition",
+                    self.keyspace.physical_name()
+                )));
+            }
         }
 
         let simhash_key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
@@ -1055,8 +1121,6 @@ where
                 Bound::Excluded(Bytes::copy_from_slice(suffix))
             }
         };
-        let expected_config =
-            VectorIndexConfig::from_v2_definition(definition, self.keyspace.physical_name());
         let dimension = match VectorDimension::try_new(definition.dimension() as usize) {
             Ok(dimension) => dimension,
             Err(error) => {
@@ -1129,9 +1193,13 @@ where
                     reason: "legacy vector scan escaped its reserved namespace".to_string(),
                 });
             }
-            if let Err(error) =
-                validate_legacy_row::<D>(&key, &row.value, &expected_config, dimension)
-            {
+            if let Err(error) = validate_legacy_row::<D>(
+                &key,
+                &row.value,
+                definition,
+                self.keyspace.physical_name(),
+                dimension,
+            ) {
                 return Ok(LegacyVectorValidationOutcome::Invalid { reason: error });
             }
             let directory_entry = match (mode, &key) {
@@ -1212,11 +1280,17 @@ where
             exhausted = false;
         }
         if exhausted {
-            let metadata = match self.legacy_metadata().await {
-                Ok(Some(metadata)) => metadata,
-                Ok(None) => {
+            let metadata = match self.open(definition, VectorMetadataEncoding::Legacy).await {
+                Ok(VectorMetadataOpen::Proven(metadata)) => metadata,
+                Ok(VectorMetadataOpen::Missing) => {
                     return Ok(LegacyVectorValidationOutcome::Invalid {
                         reason: "legacy vector metadata row is missing".to_string(),
+                    });
+                }
+                Ok(VectorMetadataOpen::AnotherContract { .. }) => {
+                    return Ok(LegacyVectorValidationOutcome::Invalid {
+                        reason: "legacy vector metadata differs from its persisted definition"
+                            .to_string(),
                     });
                 }
                 Err(error) => {
@@ -1225,14 +1299,8 @@ where
                     });
                 }
             };
-            if !metadata.config.has_same_physical_contract(&expected_config) {
-                return Ok(LegacyVectorValidationOutcome::Invalid {
-                    reason: "legacy vector metadata differs from its persisted definition"
-                        .to_string(),
-                });
-            }
             if lane == VectorStorageLane::Layer0
-                && let Some(entry_point) = metadata.entry_point
+                && let Some(entry_point) = metadata.metadata().entry_point
             {
                 let simhash_key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
                     self.keyspace.index_id(),
@@ -1307,8 +1375,6 @@ where
                 Bound::Excluded(Bytes::copy_from_slice(suffix))
             }
         };
-        let expected_config =
-            VectorIndexConfig::from_v2_definition(definition, self.keyspace.physical_name());
         let mut rows = self
             .read
             .scan_prefix(&prefix, (start, Bound::<Bytes>::Unbounded))
@@ -1500,24 +1566,27 @@ where
                     });
                 }
             };
-            if let Err(error) = metadata.validated_state() {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: format!("vector metadata state is invalid: {error}"),
-                });
-            }
-            if metadata.config.index_name != self.keyspace.physical_name() {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "vector metadata physical name differs from its namespace".to_string(),
-                });
-            }
-            if !metadata.config.has_same_physical_contract(&expected_config) {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "legacy vector metadata differs from its persisted definition"
+            let metadata = match metadata.prove_contract(definition, self.keyspace.physical_name())
+            {
+                Ok(metadata) => metadata,
+                Err(VectorMetadataContractError::InvalidState(error)) => {
+                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
+                        reason: format!("vector metadata state is invalid: {error}"),
+                    });
+                }
+                Err(VectorMetadataContractError::AnotherContract { metadata, .. }) => {
+                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
+                        reason: if metadata.config.index_name != self.keyspace.physical_name() {
+                            "vector metadata physical name differs from its namespace"
+                        } else {
+                            "legacy vector metadata differs from its persisted definition"
+                        }
                         .to_string(),
-                });
-            }
+                    });
+                }
+            };
             input_bytes = with_metadata_bytes;
-            if let Some(entry_point) = metadata.entry_point {
+            if let Some(entry_point) = metadata.metadata().entry_point {
                 let simhash_key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
                     self.keyspace.index_id(),
                     entry_point,
@@ -1878,6 +1947,38 @@ where
             keyspace: self.keyspace.clone(),
             rows: self.read.scan_prefix(prefix, ..).await?,
         })
+    }
+
+    /// Opens this namespace's metadata row under `definition`.
+    ///
+    /// This is the one place a stored metadata row is proven to be the row
+    /// `definition` gives this namespace. A row that does not decode, whose
+    /// state contradicts itself, or that stores another name is an error, in
+    /// that order, exactly as [`Self::metadata`] reports it. A row that
+    /// stores another configuration, and an absent row, are answers: each
+    /// caller words them for the operation it serves.
+    pub(crate) async fn open(
+        &self,
+        definition: &ValidatedVectorIndexDefinition,
+        encoding: VectorMetadataEncoding,
+    ) -> Result<VectorMetadataOpen, HelixDbError> {
+        let stored = match encoding {
+            VectorMetadataEncoding::Current => self.metadata().await?,
+            VectorMetadataEncoding::Legacy => self.legacy_metadata().await?,
+        };
+        let Some(metadata) = stored else {
+            return Ok(VectorMetadataOpen::Missing);
+        };
+        match metadata.prove_contract(definition, self.keyspace.physical_name()) {
+            Ok(proven) => Ok(VectorMetadataOpen::Proven(proven)),
+            Err(VectorMetadataContractError::InvalidState(error)) => Err(error.into()),
+            Err(VectorMetadataContractError::AnotherContract { metadata, state }) => {
+                Ok(VectorMetadataOpen::AnotherContract {
+                    metadata: *metadata,
+                    state,
+                })
+            }
+        }
     }
 
     /// Reads and validates the deployed metadata row without exposing bytes.
@@ -2936,12 +3037,25 @@ mod tests {
 
         for (key, value) in rows {
             assert!(
-                validate_legacy_row::<distance::Cosine>(&key, &value, &config, dimension).is_ok(),
+                validate_legacy_row::<distance::Cosine>(
+                    &key,
+                    &value,
+                    &definition,
+                    physical_name,
+                    dimension
+                )
+                .is_ok(),
                 "valid {key:?} value must decode"
             );
             assert!(
-                validate_legacy_row::<distance::Cosine>(&key, b"malformed", &config, dimension,)
-                    .is_err(),
+                validate_legacy_row::<distance::Cosine>(
+                    &key,
+                    b"malformed",
+                    &definition,
+                    physical_name,
+                    dimension,
+                )
+                .is_err(),
                 "malformed {key:?} value must fail closed"
             );
         }
@@ -2954,7 +3068,14 @@ mod tests {
             VectorKey::ReverseEdgePrefix(VectorReverseEdgePrefixKey::new(index_id, 1)),
         ] {
             assert!(
-                validate_legacy_row::<distance::Cosine>(&prefix, &[], &config, dimension,).is_err(),
+                validate_legacy_row::<distance::Cosine>(
+                    &prefix,
+                    &[],
+                    &definition,
+                    physical_name,
+                    dimension,
+                )
+                .is_err(),
                 "persisted prefix {prefix:?} must fail closed"
             );
         }
@@ -2965,7 +3086,6 @@ mod tests {
         let physical_name = "legacy-validation-zero-norm";
         let index_id = index_id_from_name(physical_name);
         let definition = legacy_definition();
-        let config = VectorIndexConfig::from_v2_definition(&definition, physical_name);
         let dimension = VectorDimension::try_new(3).unwrap();
         let key = VectorKey::Vector(VectorItemKey::new(index_id, 0, 1));
         let cosine =
@@ -2976,12 +3096,24 @@ mod tests {
             ]));
 
         assert_eq!(
-            validate_legacy_row::<distance::Cosine>(&key, &cosine, &config, dimension),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                &cosine,
+                &definition,
+                physical_name,
+                dimension
+            ),
             Err("legacy cosine vector payload has zero norm".to_string())
         );
         assert!(
-            validate_legacy_row::<distance::Euclidean>(&key, &euclidean, &config, dimension)
-                .is_ok(),
+            validate_legacy_row::<distance::Euclidean>(
+                &key,
+                &euclidean,
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_ok(),
             "zero is valid for non-cosine metrics"
         );
     }

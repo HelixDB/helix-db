@@ -13,11 +13,9 @@ use super::generation::{
 };
 use super::*;
 use crate::search;
-#[cfg(test)]
-use crate::search::vector::ValidatedVectorGenerationHandle;
 use crate::search::vector::{
-    Distance, RestrictedVectorCandidates, SearchParams, ValidatedVectorReadIndex,
-    VectorReadVisibility,
+    Distance, RestrictedVectorCandidates, SearchParams, ValidatedVectorGenerationHandle,
+    ValidatedVectorReadIndex, VectorReadVisibility,
 };
 #[cfg(test)]
 use crate::HelixStorage;
@@ -99,96 +97,37 @@ impl<'db> ExecutionContext<'db> {
             ))
         })?
         .with_batch_reads(self.db.batch_reads());
-        let metadata = if let Some(active) = self.active_write_tx() {
+        if let Some(active) = self.active_write_tx() {
             let view = crate::transaction::Mutation::mutation_view(&active.txn);
-            index.get_metadata(&view).await
-        } else if let Some(view) = self.request_read_view() {
-            index.get_metadata(view).await
-        } else {
-            outside_request_view!(
-                relaxed: {
-                    match self.db.storage() {
-                        HelixStorage::Reader(reader) => index.get_metadata(reader.as_ref()).await,
-                        HelixStorage::Writer(writer) => index.get_metadata(writer.db()).await,
-                    }
-                },
-                closed: Err(HelixDbError::InvariantViolation(
-                    "vector metadata read escaped its request read view".to_string(),
-                )),
-            )
-        }?;
-        let Some(metadata) = metadata else {
-            return Err(HelixDbError::InvariantViolation(
-                "managed vector ownership references missing physical metadata".to_string(),
-            ));
-        };
-        let expected = search::vector::VectorIndexConfig::from_v2_definition(
-            generation.definition(),
-            generation.physical_name(),
-        );
-        if !metadata.config.has_same_physical_contract(&expected) {
-            return Err(HelixDbError::InvariantViolation(
-                "managed vector descriptor and physical metadata contract mismatch".to_string(),
-            ));
+            return search_vector_in_view(&view, generation, &index, query, k, candidates).await;
         }
-        let params = SearchParams::new(k)
-            .map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
-        let results = if let Some(active) = self.active_write_tx() {
-            let view = crate::transaction::Mutation::mutation_view(&active.txn);
-            match candidates {
-                Some(candidates) => {
-                    index
-                        .search_restricted(&view, query, &params, candidates)
+        if let Some(view) = self.request_read_view() {
+            return search_vector_in_view(view, generation, &index, query, k, candidates).await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        search_vector_in_view(
+                            reader.as_ref(),
+                            generation,
+                            &index,
+                            query,
+                            k,
+                            candidates,
+                        )
                         .await
-                }
-                None => index.search(&view, query, &params).await,
-            }
-        } else if let Some(view) = self.request_read_view() {
-            match candidates {
-                Some(candidates) => {
-                    index
-                        .search_restricted(view, query, &params, candidates)
-                        .await
-                }
-                None => index.search(view, query, &params).await,
-            }
-        } else {
-            outside_request_view!(
-                relaxed: {
-                    match self.db.storage() {
-                        HelixStorage::Reader(reader) => match candidates {
-                            Some(candidates) => {
-                                index
-                                    .search_restricted(reader.as_ref(), query, &params, candidates)
-                                    .await
-                            }
-                            None => index.search(reader.as_ref(), query, &params).await,
-                        },
-                        HelixStorage::Writer(writer) => match candidates {
-                            Some(candidates) => {
-                                index
-                                    .search_restricted(writer.db(), query, &params, candidates)
-                                    .await
-                            }
-                            None => index.search(writer.db(), query, &params).await,
-                        },
                     }
-                },
-                closed: Err(HelixDbError::InvariantViolation(
-                    "vector traversal escaped its request read view".to_string(),
-                )),
-            )
-        };
-        let results = match results {
-            Ok(results) => results,
-            Err(HelixDbError::IndexNotFound(_)) => {
-                return Err(HelixDbError::InvariantViolation(
-                    "managed vector ownership references missing physical rows".to_string(),
-                ));
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(results)
+                    HelixStorage::Writer(writer) => {
+                        search_vector_in_view(writer.db(), generation, &index, query, k, candidates)
+                            .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "vector metadata read escaped its request read view".to_string(),
+            )),
+        )
     }
 
     /// Loads one text manifest root only after managed ownership is resolved.
@@ -323,6 +262,44 @@ impl<'db> ExecutionContext<'db> {
                 "text manifest search escaped its request read view".to_string(),
             )),
         )
+    }
+}
+
+/// Opens one managed vector generation through `read` and searches it there.
+///
+/// The metadata row is read once. It is proven against the generation's
+/// descriptor before the result count is checked or any vector row is read,
+/// and the search then runs against that same row.
+async fn search_vector_in_view<D: Distance>(
+    read: &(impl DbReadOps + Send + Sync),
+    generation: &ValidatedVectorGenerationHandle,
+    index: &ValidatedVectorReadIndex<D>,
+    query: &[f32],
+    k: usize,
+    candidates: Option<&RestrictedVectorCandidates>,
+) -> Result<Vec<search::vector::SearchResult>> {
+    let metadata = match generation.open(read).await? {
+        search::vector::VectorMetadataOpen::Proven(metadata) => metadata,
+        search::vector::VectorMetadataOpen::Missing => {
+            return Err(HelixDbError::InvariantViolation(
+                "managed vector ownership references missing physical metadata".to_string(),
+            ));
+        }
+        search::vector::VectorMetadataOpen::AnotherContract { .. } => {
+            return Err(HelixDbError::InvariantViolation(
+                "managed vector descriptor and physical metadata contract mismatch".to_string(),
+            ));
+        }
+    };
+    let params =
+        SearchParams::new(k).map_err(|error| HelixDbError::InvalidVectorConfig(error.into()))?;
+    match candidates {
+        Some(candidates) => {
+            index
+                .search_restricted(read, &metadata, query, &params, candidates)
+                .await
+        }
+        None => index.search(read, &metadata, query, &params).await,
     }
 }
 
@@ -523,7 +500,7 @@ mod tests {
         ValidatedDynamicIndexDefinition, ValidatedTextIndexDefinition,
     };
     use crate::search::text::TextDocumentInput;
-    use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorIndex};
+    use crate::search::vector::{VectorDimension, VectorGenerationIdentity};
 
     fn resolved_vector_generation(
         generation: ValidatedVectorGenerationHandle,
@@ -1085,7 +1062,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = VectorIndex::<crate::search::vector::distance::Cosine>::new("managed-vector");
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >("managed-vector", 2);
         let txn = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
@@ -1126,6 +1105,399 @@ mod tests {
             Err(HelixDbError::InvariantViolation(message))
                 if message.contains("metadata contract mismatch")
         ));
+    }
+
+    /// Commits a two-component Cosine namespace under `physical_name` that
+    /// holds entity 7, and returns its generation and metadata key.
+    async fn stored_vector_generation(
+        writer: &HelixDB,
+        physical_name: &str,
+        index_id: u64,
+    ) -> (ValidatedVectorGenerationHandle, Bytes) {
+        let identity = VectorGenerationIdentity::try_new(
+            DataScope::LegacyUnscoped,
+            index_id,
+            physical_name.to_string(),
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(physical_name),
+            NonZeroU64::MIN,
+            1,
+            crate::index_lifecycle::IndexElementKind::Node,
+            VectorDimension::try_new(2).unwrap(),
+        )
+        .unwrap();
+        let generation = ValidatedVectorGenerationHandle::create_current::<
+            crate::search::vector::distance::Cosine,
+        >(identity)
+        .unwrap();
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >(physical_name, 2);
+        let transaction = writer
+            .inner_db()
+            .begin(slatedb::IsolationLevel::Snapshot)
+            .unwrap();
+        let write = crate::search::vector::MeasuredVectorTransaction::new(&transaction);
+        index
+            .stage_create(
+                &write,
+                crate::search::vector::VectorIndexConfig::from_v2_definition(
+                    generation.definition(),
+                    physical_name,
+                ),
+            )
+            .await
+            .unwrap();
+        crate::search::vector::test_support::upsert(&index, &write, 7, &[1.0, 0.0], None)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let metadata_key = crate::encoding::v2::keys::DataKey::Data {
+            scope: DataScope::LegacyUnscoped,
+            kind: crate::encoding::v2::keys::DataKeyKind::Vector(
+                crate::encoding::v2::keys::indexes::vector::VectorKey::IndexMetadata(
+                    crate::encoding::v2::keys::indexes::vector::VectorIndexMetadataKey::new(
+                        generation.physical_index_id(),
+                    ),
+                ),
+            ),
+        }
+        .to_bytes();
+        (generation, metadata_key)
+    }
+
+    /// Runs the unrestricted search and the search restricted to `candidates`.
+    async fn search_both_ways(
+        writer: &HelixDB,
+        generation: &ValidatedVectorGenerationHandle,
+        query: &[f32],
+        k: usize,
+        candidates: &RestrictedVectorCandidates,
+    ) -> [Result<Vec<search::vector::SearchResult>>; 2] {
+        let context = ExecutionContext::new(writer, ParamBindings::default());
+        let resolved = resolved_vector_generation(generation.clone());
+        [
+            context
+                .search_vector_index::<crate::search::vector::distance::Cosine>(
+                    query,
+                    k,
+                    VectorSearchAuthority::Managed(&resolved),
+                )
+                .await,
+            context
+                .search_vector_index_restricted::<crate::search::vector::distance::Cosine>(
+                    query,
+                    k,
+                    VectorSearchAuthority::Managed(&resolved),
+                    candidates,
+                )
+                .await,
+        ]
+    }
+
+    const MISSING_METADATA: &str = "managed vector ownership references missing physical metadata";
+    const CONTRACT_MISMATCH: &str =
+        "managed vector descriptor and physical metadata contract mismatch";
+
+    #[tokio::test]
+    async fn managed_vector_search_rejects_each_changed_contract_field() {
+        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let writer = HelixDB::open_with_object_store_for_tests(
+            "search-storage-contract-fields",
+            object_store,
+        )
+        .await
+        .unwrap();
+        let physical_name = "contract-fields-physical";
+        let (generation, metadata_key) =
+            stored_vector_generation(&writer, physical_name, 0x61).await;
+        let stored = writer.inner_db().get(&metadata_key).await.unwrap().unwrap();
+        let metadata = || {
+            crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored)
+                .unwrap()
+        };
+        let candidates = RestrictedVectorCandidates::from_ids([7]).unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await {
+            assert_eq!(result.unwrap()[0].entity_id(), 7);
+        }
+
+        for (field, change) in crate::search::vector::test_support::CONTRACT_FIELD_CHANGES {
+            let mut changed = metadata();
+            change(&mut changed.config);
+            writer
+                .inner_db()
+                .put(
+                    &metadata_key,
+                    crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                        &changed,
+                    )
+                    .as_slice(),
+                )
+                .await
+                .unwrap();
+            for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await
+            {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::InvariantViolation(message))
+                            if message == CONTRACT_MISMATCH
+                    ),
+                    "{field}: {result:?}"
+                );
+            }
+        }
+
+        // A row that names another index is refused by the metadata read,
+        // before its contract is compared.
+        let mut renamed = metadata();
+        renamed.config.index_name = "another-physical-name".to_string();
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&renamed)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await {
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::Config(message))
+                        if message == "Vector index id collision: requested \
+                            'contract-fields-physical', stored 'another-physical-name'"
+                ),
+                "{result:?}"
+            );
+        }
+
+        // A row whose graph state contradicts itself is refused the same way.
+        let mut contradictory = metadata();
+        contradictory.entry_point = None;
+        contradictory.max_layer = 1;
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(
+                    &contradictory,
+                )
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &candidates).await {
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::InvalidVectorConfig(
+                        crate::search::vector::VectorConfigError::MissingEntryPointForPopulatedLayer {
+                            max_layer: 1
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_vector_search_checks_metadata_before_its_arguments() {
+        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let writer = HelixDB::open_with_object_store_for_tests(
+            "search-storage-metadata-precedence",
+            object_store,
+        )
+        .await
+        .unwrap();
+        let (generation, metadata_key) =
+            stored_vector_generation(&writer, "metadata-precedence-physical", 0x62).await;
+        let stored = writer.inner_db().get(&metadata_key).await.unwrap().unwrap();
+        let present = RestrictedVectorCandidates::from_ids([7]).unwrap();
+        let none = RestrictedVectorCandidates::from_ids([]).unwrap();
+
+        // With sound metadata each argument is refused for its own reason,
+        // and an empty candidate set finds nothing.
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 0, &present).await {
+            assert!(
+                matches!(&result, Err(HelixDbError::InvalidVectorConfig(_))),
+                "{result:?}"
+            );
+        }
+        for result in search_both_ways(&writer, &generation, &[1.0], 1, &present).await {
+            assert!(
+                matches!(
+                    &result,
+                    Err(HelixDbError::InvalidVector(
+                        crate::search::vector::VectorValidationError::DimensionMismatch(
+                            crate::search::vector::VectorDimensionMismatch {
+                                expected: 2,
+                                actual: 1
+                            }
+                        )
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0], 1, &none).await;
+        assert!(matches!(unrestricted, Err(HelixDbError::InvalidVector(_))));
+        assert!(restricted.unwrap().is_empty());
+
+        // Metadata of another contract wins over every argument error and
+        // over the empty candidate set.
+        let mut changed =
+            crate::encoding::v2::values::indexes::vector::metadata::decode_metadata(&stored)
+                .unwrap();
+        changed.config.m0 += 1;
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&changed)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        for (query, k, candidates) in [
+            (&[1.0, 0.0][..], 0, &present),
+            (&[1.0][..], 1, &present),
+            (&[1.0, 0.0][..], 1, &none),
+        ] {
+            for result in search_both_ways(&writer, &generation, query, k, candidates).await {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::InvariantViolation(message))
+                            if message == CONTRACT_MISMATCH
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+
+        // So does missing metadata.
+        writer.inner_db().delete(&metadata_key).await.unwrap();
+        for (query, k, candidates) in [
+            (&[1.0, 0.0][..], 1, &present),
+            (&[1.0, 0.0][..], 0, &present),
+            (&[1.0][..], 1, &present),
+            (&[1.0, 0.0][..], 1, &none),
+        ] {
+            for result in search_both_ways(&writer, &generation, query, k, candidates).await {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(HelixDbError::InvariantViolation(message))
+                            if message == MISSING_METADATA
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+
+        // An index that holds nothing answers every well-formed search with
+        // no result.
+        let empty = crate::search::vector::VectorIndexMetadata::new(
+            crate::search::vector::VectorIndexConfig::from_v2_definition(
+                generation.definition(),
+                generation.physical_name(),
+            ),
+        );
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&empty)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 1, &present).await {
+            assert!(result.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_vector_search_orders_its_argument_checks() {
+        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let writer = HelixDB::open_with_object_store_for_tests(
+            "search-storage-argument-order",
+            object_store,
+        )
+        .await
+        .unwrap();
+        let (generation, metadata_key) =
+            stored_vector_generation(&writer, "argument-order-physical", 0x63).await;
+        let oversized = 801;
+        let many = RestrictedVectorCandidates::from_ids(1..=oversized as u64).unwrap();
+        let too_many_results = "restricted vector search result count must be at most 800, got 801";
+        let wrong_dimension = |result: &Result<Vec<search::vector::SearchResult>>| {
+            matches!(
+                result,
+                Err(HelixDbError::InvalidVector(
+                    crate::search::vector::VectorValidationError::DimensionMismatch(
+                        crate::search::vector::VectorDimensionMismatch {
+                            expected: 2,
+                            actual: 1
+                        }
+                    )
+                ))
+            )
+        };
+
+        // A restricted search refuses an oversized result count before it
+        // looks at the query; an unrestricted one has no such limit.
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0], oversized, &many).await;
+        assert!(wrong_dimension(&unrestricted), "{unrestricted:?}");
+        assert!(
+            matches!(&restricted, Err(HelixDbError::Query(message)) if message == too_many_results),
+            "{restricted:?}"
+        );
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0, 0.0], oversized, &many).await;
+        assert_eq!(unrestricted.unwrap()[0].entity_id(), 7);
+        assert!(
+            matches!(&restricted, Err(HelixDbError::Query(message)) if message == too_many_results),
+            "{restricted:?}"
+        );
+
+        // An index that holds nothing still refuses each bad argument.
+        let empty = crate::search::vector::VectorIndexMetadata::new(
+            crate::search::vector::VectorIndexConfig::from_v2_definition(
+                generation.definition(),
+                generation.physical_name(),
+            ),
+        );
+        writer
+            .inner_db()
+            .put(
+                &metadata_key,
+                crate::encoding::v2::values::indexes::vector::metadata::encode_metadata(&empty)
+                    .as_slice(),
+            )
+            .await
+            .unwrap();
+        let present = RestrictedVectorCandidates::from_ids([7]).unwrap();
+        for result in search_both_ways(&writer, &generation, &[1.0], 1, &present).await {
+            assert!(wrong_dimension(&result), "{result:?}");
+        }
+        for result in search_both_ways(&writer, &generation, &[1.0, 0.0], 0, &present).await {
+            assert!(
+                matches!(&result, Err(HelixDbError::InvalidVectorConfig(_))),
+                "{result:?}"
+            );
+        }
+        let [unrestricted, restricted] =
+            search_both_ways(&writer, &generation, &[1.0, 0.0], oversized, &many).await;
+        assert!(unrestricted.unwrap().is_empty());
+        assert!(
+            matches!(&restricted, Err(HelixDbError::Query(message)) if message == too_many_results),
+            "{restricted:?}"
+        );
     }
 
     #[tokio::test]

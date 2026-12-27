@@ -390,7 +390,7 @@ async fn prepare_with(
                 done,
                 cancelled: Arc::clone(&cancelled),
                 attempt,
-                progress: Arc::default(),
+                progress: Default::default(),
             },
         ))),
     );
@@ -734,13 +734,13 @@ async fn building_index(
         physical_index_id,
     )
     .expect("building generation validates");
-    VectorIndex::from_generation(handle.generation())
+    VectorIndex::from_generation(handle.generation(), Default::default())
 }
 
 async fn active_index(
     db: &Db,
     definition: &ValidatedDynamicIndexDefinition,
-) -> VectorIndex<Euclidean> {
+) -> crate::search::vector::test_support::TestVectorIndex<Euclidean> {
     let active = read_index(db, SCOPE, definition).await;
     let IndexStateV2::Active {
         physical:
@@ -755,8 +755,8 @@ async fn active_index(
     };
     let handle = ActiveIndexHandle::try_from_record(SCOPE, &active)
         .expect("active vector record projects a handle");
-    VectorIndex::from_generation(
-        &ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(&handle, *physical_index_id)
+    crate::search::vector::test_support::TestVectorIndex::new(
+        ValidatedVectorGenerationHandle::try_from_active::<Euclidean>(&handle, *physical_index_id)
             .expect("active physical generation validates"),
     )
 }
@@ -786,7 +786,7 @@ async fn applied_rows(db: &Db, index_id: IndexId, generation: IndexGenerationId)
 /// row of an `absent` entity remains on any layer.
 async fn assert_index_holds(
     db: &Db,
-    index: &VectorIndex<Euclidean>,
+    index: &crate::search::vector::test_support::TestVectorIndex<Euclidean>,
     expected: &Expected,
     absent: &[u64],
 ) {
@@ -3152,7 +3152,7 @@ async fn forgetting_a_preparing_build_frees_its_turn_and_memory() {
                 done,
                 cancelled: Arc::clone(&cancelled),
                 attempt,
-                progress: Arc::default(),
+                progress: Default::default(),
             },
         ))),
     );
@@ -3220,7 +3220,7 @@ async fn releasing_the_builds_forgets_every_one() {
         .publish(build_id, Some(Activity::Preparing(progress)));
     // A second build that waits for the turn holds nothing but its slot.
     let waiting = IndexOperationId::from_bytes([0x77; 16]).unwrap();
-    builds.builds.lock().insert(waiting, Arc::default());
+    builds.builds.lock().insert(waiting, Default::default());
     builds.parking.park(waiting);
     assert!(builds.reports.phase(build_id).is_some());
 
@@ -7833,7 +7833,7 @@ async fn a_read_run_takes_no_more_ids_than_its_bound() {
             bytes: READ_RUN_BYTES,
             retry_delay: READ_RUN_RETRY_DELAY,
         },
-        faults: Arc::default(),
+        faults: Default::default(),
     };
     let mut rows = SourceRows::new(&source, source.members.clone(), usize::MAX, u64::MAX, 0);
     // The rows of the first run: the second is not read before they are

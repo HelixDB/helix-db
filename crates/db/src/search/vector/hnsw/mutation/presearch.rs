@@ -728,7 +728,7 @@ impl<D: Distance + 'static> VectorIndex<D> {
             return Ok(None);
         }
         let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
-        let identity = self.build_session_identity()?.clone();
+        let identity = self.build_session_identity().clone();
         let changed = Arc::new(changed);
         let (graph, overlay_budget) = session.begin_presearch(identity, &changed);
         let overlay_budget = overlay_budget / workers.get();
