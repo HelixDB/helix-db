@@ -3426,6 +3426,57 @@ async fn a_row_invalid_after_the_read_pass_blocks_at_its_entity() {
     db.close().await.expect("vector test database closes");
 }
 
+/// A build of the standard source stores the same physical rows through the
+/// bulk path on one construction thread and through the serial scan. The row
+/// count and the SHA-256 over every key and value, each behind its big-endian
+/// `u32` length, are pinned.
+#[tokio::test(flavor = "multi_thread")]
+async fn builds_of_the_standard_source_store_the_pinned_rows() {
+    use sha2::{Digest, Sha256};
+
+    let pinned = |rows: &BTreeMap<Bytes, Bytes>| {
+        let mut digest = Sha256::new();
+        for part in rows.iter().flat_map(|(key, value)| [key, value]) {
+            digest.update(u32::try_from(part.len()).unwrap().to_be_bytes());
+            digest.update(part);
+        }
+        let digest = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        (rows.len(), digest)
+    };
+
+    let bulk = uninterrupted_rows("vector-bulk-pinned-rows", &[]).await;
+
+    let db = test_db("vector-serial-pinned-rows").await;
+    let definition = definition(None);
+    seed_standard(&db).await;
+    let (build_id, _, _) = create_build(&db, SCOPE, &definition, SOURCE - 1).await;
+    assert_eq!(
+        drive(&db, &driver(), build_id, &mut 1, entity_limits(16))
+            .await
+            .0,
+        CommittedOperationStep::Completed
+    );
+    let serial = active_index(&db, &definition)
+        .await
+        .stored_rows(&db)
+        .await
+        .unwrap();
+    db.close().await.expect("vector test database closes");
+
+    assert!(bulk == serial, "one bulk thread stores the serial rows");
+    assert_eq!(
+        pinned(&bulk),
+        (
+            8840,
+            "9a8913a11f2543aaee7606eca75717d273dcfb181e94765670f86603f4b80900".to_string()
+        )
+    );
+}
+
 /// A step with enough nodes plans their rows on several threads and admits
 /// the plans in source order: the stored rows are the ones that steps too
 /// small for a second thread store.

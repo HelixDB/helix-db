@@ -1194,6 +1194,165 @@ mod tests {
         );
     }
 
+    /// Definition tag `0x02`, then `elem label property tenant? dimension
+    /// metric codec m m0 ef_construction ml simhash_threshold sampling_ratio
+    /// adaptive adaptive_failure_probability`, integers and float bits
+    /// big-endian.
+    #[test]
+    fn vector_definitions_have_frozen_bytes_and_round_trip() {
+        let definition = |element_kind, tenant_property: Option<&str>, metric, adaptive| {
+            ValidatedVectorIndexDefinition::try_new(
+                element_kind,
+                "L",
+                "p",
+                tenant_property,
+                3,
+                metric,
+                16,
+                32,
+                64,
+                0.5,
+                4,
+                0.75,
+                adaptive,
+                0.25,
+            )
+            .unwrap()
+        };
+        for (definition, frozen) in [
+            (
+                definition(
+                    IndexElementKind::Node,
+                    None,
+                    VectorDistanceMetric::Cosine,
+                    false,
+                ),
+                [
+                    0x02, 0x01, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x00, 0, 0, 0, 3, 0x01, 0x01,
+                    0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 64, 0x3F, 0x00, 0, 0, 0, 0, 0, 4, 0x3F,
+                    0x40, 0, 0, 0x00, 0x3E, 0x80, 0, 0,
+                ]
+                .as_slice(),
+            ),
+            (
+                definition(
+                    IndexElementKind::Edge,
+                    Some("t"),
+                    VectorDistanceMetric::Euclidean,
+                    true,
+                ),
+                [
+                    0x02, 0x02, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x01, 0, 0, 0, 1, b't', 0, 0,
+                    0, 3, 0x02, 0x01, 0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 64, 0x3F, 0x00, 0, 0, 0,
+                    0, 0, 4, 0x3F, 0x40, 0, 0, 0x01, 0x3E, 0x80, 0, 0,
+                ]
+                .as_slice(),
+            ),
+            (
+                definition(
+                    IndexElementKind::Node,
+                    None,
+                    VectorDistanceMetric::Manhattan,
+                    false,
+                ),
+                [
+                    0x02, 0x01, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x00, 0, 0, 0, 3, 0x03, 0x01,
+                    0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 64, 0x3F, 0x00, 0, 0, 0, 0, 0, 4, 0x3F,
+                    0x40, 0, 0, 0x00, 0x3E, 0x80, 0, 0,
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let definition = ValidatedDynamicIndexDefinition::Vector(definition);
+            let mut encoder = ValueEncoder::with_header(0x01);
+            put_definition(&mut encoder, &definition);
+            let encoded = encoder.finish();
+            assert_eq!(&encoded[U8_LEN + U8_LEN..], frozen);
+            let mut decoded = decoder(frozen);
+            assert_eq!(take_definition(&mut decoded).unwrap(), definition);
+            decoded.finish().unwrap();
+        }
+    }
+
+    /// Generation tag `0x02` (HNSW routing) or `0x04` (SimHash directory),
+    /// then `generation layout descriptor`, where `layout := 0x01
+    /// physical_index_id | 0x02` and `descriptor := dimension metric codec
+    /// score cosine_norm`.
+    #[test]
+    fn vector_physical_generations_have_frozen_bytes_and_round_trip() {
+        let generation = IndexGenerationId::new(5).unwrap();
+        let unpartitioned = VectorPhysicalLayout::Unpartitioned {
+            physical_index_id: VectorPhysicalIndexId::new(7).unwrap(),
+        };
+        let descriptor = |metric, score, norm, routing| {
+            VectorGenerationDescriptor::try_new_with_routing(
+                3,
+                metric,
+                ActiveVectorCodecV2::F32V1,
+                score,
+                norm,
+                routing,
+            )
+            .unwrap()
+        };
+        for (layout, descriptor, frozen) in [
+            (
+                unpartitioned,
+                descriptor(
+                    VectorDistanceMetric::Cosine,
+                    VectorScoreSemanticV2::CosineHalfF32V1,
+                    CosineNormPolicyV2::RejectZeroScaledL2V1,
+                    VectorRoutingLayoutV2::LegacyHnsw,
+                ),
+                [
+                    0x02, 0, 0, 0, 0, 0, 0, 0, 5, 0x01, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0x01,
+                    0x01, 0x01, 0x01,
+                ]
+                .as_slice(),
+            ),
+            (
+                VectorPhysicalLayout::Partitioned,
+                descriptor(
+                    VectorDistanceMetric::Euclidean,
+                    VectorScoreSemanticV2::SquaredEuclideanF32V1,
+                    CosineNormPolicyV2::NotApplicable,
+                    VectorRoutingLayoutV2::SimHashDirectoryV1,
+                ),
+                [
+                    0x04, 0, 0, 0, 0, 0, 0, 0, 5, 0x02, 0, 0, 0, 3, 0x02, 0x01, 0x02, 0x00,
+                ]
+                .as_slice(),
+            ),
+            (
+                unpartitioned,
+                descriptor(
+                    VectorDistanceMetric::Manhattan,
+                    VectorScoreSemanticV2::ManhattanF32V1,
+                    CosineNormPolicyV2::NotApplicable,
+                    VectorRoutingLayoutV2::SimHashDirectoryV1,
+                ),
+                [
+                    0x04, 0, 0, 0, 0, 0, 0, 0, 5, 0x01, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0x03,
+                    0x01, 0x03, 0x00,
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let physical = PhysicalGeneration::Vector {
+                generation,
+                layout,
+                descriptor,
+            };
+            let mut encoder = ValueEncoder::with_header(0x01);
+            put_physical_generation(&mut encoder, &physical);
+            let encoded = encoder.finish();
+            assert_eq!(&encoded[U8_LEN + U8_LEN..], frozen);
+            let mut decoded = decoder(frozen);
+            assert_eq!(take_physical_generation(&mut decoded).unwrap(), physical);
+            decoded.finish().unwrap();
+        }
+    }
+
     #[test]
     fn identity_decoder_accepts_every_persisted_family() {
         let identity = |family| {
