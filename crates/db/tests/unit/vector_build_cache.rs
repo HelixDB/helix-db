@@ -1,6 +1,6 @@
 //! Production contracts for the retained vector build planning cache.
 //!
-//! This test child of the vector lifecycle driver exercises the
+//! This test child of the vector planning cache exercises the
 //! driver-owned [`VectorBuildCache`] against canonical operation and index
 //! records written by the production lifecycle entry points. The sessions it
 //! retains hold only fixture SimHashes, so no vector row family is written.
@@ -11,12 +11,27 @@
 use std::num::NonZeroU64;
 
 use slatedb::object_store::memory::InMemory;
+use slatedb::{Db, IsolationLevel};
 
+use super::super::activate::{step_build, AppliedStateCheck};
+use super::super::rows::{corruption, scoped_index_key};
+use super::super::{bulk, VectorStepResult};
 use super::*;
-use crate::config::VectorIndexDefinition;
-use crate::encoding::v2::keys::NodePropertyKey;
+use crate::config::{
+    IndexLifecycleScanTuning, SearchIndexBackfillLimits, VectorBulkBuildTuning,
+    VectorIndexDefinition,
+};
+use crate::encoding::v2::keys::scope::DataScope;
+use crate::encoding::v2::keys::{DataKey, DataKeyKind, NodePropertyKey, ScopedKey};
+use crate::encoding::v2::values::decode_index_record;
+use crate::error::HelixDbError;
 use crate::index_lifecycle::lifecycle::{create_index_operation, InitialBuildProgress};
-use crate::index_lifecycle::{IndexDdlReceipt, IndexScopeGates};
+use crate::index_lifecycle::outbox::IndexOperationStepResult;
+use crate::index_lifecycle::{
+    IndexCursor, IndexDdlReceipt, IndexId, IndexScopeGates, OperationCounters, PrefixScanProgress,
+    SourceScanProgress, ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition,
+    VectorBuildProgress, VectorBuildStage,
+};
 use crate::migrations::startup::bootstrap_writer;
 use crate::search::vector::VectorDistanceMetric;
 
@@ -589,4 +604,18 @@ async fn budget_contracts(operation: &IndexOperationRecord, record: &IndexRecord
     ))
     .await;
     assert!(panicked.is_err(), "a panicking shrink resumes its panic");
+}
+
+/// Holds `cache`'s retained sessions, so every planning checkout and
+/// retention waits until the returned guard drops.
+#[cfg(feature = "index-lifecycle-testing")]
+pub(crate) async fn hold_planning_sessions(cache: &VectorBuildCache) -> impl Send + use<> {
+    Arc::clone(&cache.retained).lock_owned().await
+}
+
+/// Returns how many holders of `cache`'s retained-session lock exist outside
+/// the cache: held guards plus checkouts or retentions waiting for one.
+#[cfg(feature = "index-lifecycle-testing")]
+pub(crate) fn planning_session_lock_holders(cache: &VectorBuildCache) -> usize {
+    Arc::strong_count(&cache.retained) - 1
 }

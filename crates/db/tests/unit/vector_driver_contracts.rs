@@ -8,18 +8,42 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
+use bytes::Bytes;
 use slatedb::object_store::memory::InMemory;
+use slatedb::IsolationLevel;
 
+use super::cleanup::{
+    delete_delta_and_applied_rows, delete_physical_namespace, CleanupWorkOutcome,
+    PhysicalCleanupOutcome, PhysicalRows,
+};
 use super::legacy::{adopt_legacy, validate_adopted_directory};
+use super::planner::{
+    lifecycle_write_measurement, plan_and_apply, resolve_build_physical,
+    resolve_existing_build_physical, AppliedStateTransition, EntityPlanOutcome, EntityTransition,
+    VectorBatchAccounting, VectorPlanTarget, VectorPlanner,
+};
+use super::rows::{
+    applied_key, cursor_suffix, decode_applied, decode_delta, decode_mapping, generation_prefix,
+    load_applied, scoped_index_key, stage_applied,
+};
+use super::scan::scan_source;
+use super::validate::validate_descriptor;
 use super::*;
 use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
-use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
-use crate::encoding::v2::keys::{GlobalKey, NodePropertyKey};
-use crate::encoding::v2::values::{
-    encode_build_delta, encode_metadata_value, encode_partition_mapping,
+use crate::encoding::v2::keys::indexes::vector::{
+    VectorIndexMetadataKey, VectorKey, VectorStorageLane,
 };
+use crate::encoding::v2::keys::{
+    DataKey, DataKeyKind, GlobalKey, IndexEntity, IndexEntityStateKey, ManagedIndexKey as IndexKey,
+    NodePropertyKey, ScopedKey,
+};
+use crate::encoding::v2::values::{
+    decode_index_record, decode_partition_mapping, encode_applied_state, encode_build_delta,
+    encode_metadata_value, encode_partition_mapping,
+};
+use crate::error::HelixDbError;
 use crate::index_lifecycle::failpoints::{self, IndexOutboxFailpoint};
 use crate::index_lifecycle::lifecycle::{
     create_index_operation, create_legacy_vector_adoption_operation, drop_index_operation,
@@ -30,14 +54,24 @@ use crate::index_lifecycle::outbox::{
     CommittedOperationStep, OperationPointerObservation,
 };
 use crate::index_lifecycle::repository::peek_vector_physical_id;
+use crate::index_lifecycle::vector::vector_document;
+use crate::index_lifecycle::work::{
+    AppliedEntityStateValue, AppliedFamilyState, CoalescedBuildDeltaValue, VectorTenantPartition,
+};
 use crate::index_lifecycle::{
-    ActiveIndexHandle, ClaimSequence, DroppedGenerationValue, IndexDdlReceipt, IndexOperationId,
+    dropped, ActiveIndexHandle, BuildOperationOutcome, ClaimSequence, DroppedGenerationRows,
+    DroppedGenerationValue, IndexCursor, IndexDdlReceipt, IndexElementKind, IndexEntityId,
+    IndexGenerationId, IndexId, IndexOperationBlocker, IndexOperationId, IndexOperationOutcome,
     IndexScopeGates, IndexStateV2, IndexV2MetadataValue, LegacyVectorDirectoryValidationProgress,
-    LegacyVectorPhysicalReservation, LegacyVectorValidationProgress, WriterEpoch,
+    LegacyVectorPhysicalReservation, LegacyVectorValidationProgress, NoCursorProgress,
+    OperationCounters, PhysicalGeneration, PrefixScanProgress, SourceScanProgress, TextPartition,
+    ValidatedVectorIndexDefinition, VectorPhysicalIndexId, VectorPhysicalLayout, WriterEpoch,
 };
 use crate::migrations::startup::bootstrap_writer;
 use crate::search::vector::{
-    SimHasherRegistry, ValidatedVectorGenerationHandle, VectorCacheRegistry, VectorDistanceMetric,
+    MeasuredVectorTransaction, SimHasherRegistry, ValidatedVectorBuildGenerationHandle,
+    ValidatedVectorGenerationHandle, VectorBuildSessionStats, VectorCacheRegistry,
+    VectorCleanupFrom, VectorDistanceMetric, VectorIndex, VectorIndexConfig, VectorWriteRecorder,
 };
 use crate::transaction::recording;
 

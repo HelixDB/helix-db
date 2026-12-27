@@ -1,5 +1,5 @@
 //! The rules a vector build applies to each source row and each planned
-//! entity, the same in its serial scan ([`super::scan_source`]) and in every
+//! entity, the same in its serial scan ([`super::scan::scan_source`]) and in every
 //! pass of a bulk build ([`super::bulk`]).
 //!
 //! A step blocks only while it has staged nothing (see
@@ -18,7 +18,7 @@ use crate::index_lifecycle::{
 };
 use crate::transaction::recording;
 
-use super::VectorBatchAccounting;
+use super::planner::VectorBatchAccounting;
 
 /// Bytes a row that a step reads charges against the step's input limit: its
 /// key and its value.

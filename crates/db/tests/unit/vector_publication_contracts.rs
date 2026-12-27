@@ -1,6 +1,6 @@
 //! Production contracts for queued vector publication's planner boundaries.
 //!
-//! This test child of the vector lifecycle driver proves that queue
+//! This test child of the vector planner proves that queue
 //! publication fails closed on inconsistent state it cannot reach through a
 //! consistent database: a tenant partition whose zero-count metadata still
 //! names a graph, disagrees with its generation, or keeps physical rows; a
@@ -9,12 +9,16 @@
 //! current key and value codecs and are staged only in uncommitted
 //! transactions, so no row family or encoding is introduced.
 
-use slatedb::object_store::memory::InMemory;
+use std::num::NonZeroU64;
 
-use super::driver_contracts::{
+use slatedb::object_store::memory::InMemory;
+use slatedb::IsolationLevel;
+
+use super::super::driver_contracts::{
     create_build, definition, drive_to_terminal, driver, mapping_values, properties, put_source,
     read_index, test_db,
 };
+use super::super::planning_cache::VectorBuildCache;
 use super::*;
 use crate::config::{SearchIndexBackfillLimits, TextAnalyzerKind};
 use crate::encoding::property::property_value::PropertyValue;
@@ -28,9 +32,11 @@ use crate::index_lifecycle::mutation_catalog::MutationCatalogEntry;
 use crate::index_lifecycle::outbox::CommittedOperationStep;
 use crate::index_lifecycle::queue::publication::VectorPublicationResources;
 use crate::index_lifecycle::queue::storage::AcknowledgementOutput;
+use crate::index_lifecycle::queue::QueueTarget;
 use crate::index_lifecycle::vector::publication::stage_active_effects;
 use crate::index_lifecycle::{
-    IndexRevision, IndexScopeGates, IndexStateTransition, ValidatedTextIndexDefinition,
+    IndexOperationId, IndexRevision, IndexScopeGates, IndexStateTransition,
+    ValidatedDynamicIndexDefinition, ValidatedTextIndexDefinition,
 };
 use crate::search::vector::{
     SimHasherRegistry, ValidatedVectorGenerationHandle, VectorCacheRegistry, VectorCacheWriteSet,
@@ -153,7 +159,10 @@ async fn empty_tenant_reclamation_fails_closed() {
                     .expect("fixture guard stages");
             }
             let write = MeasuredVectorTransaction::new(&transaction);
-            super::super::publication::stage_empty_tenant_reclamation(&write, handle).await
+            crate::index_lifecycle::vector::publication::stage_empty_tenant_reclamation(
+                &write, handle,
+            )
+            .await
         }
     };
 
@@ -233,7 +242,7 @@ async fn empty_tenant_reclamation_fails_closed() {
     transaction
         .delete(&metadata_key)
         .expect("fixture metadata delete stages");
-    let missing = super::super::publication::stage_empty_tenant_reclamation(
+    let missing = crate::index_lifecycle::vector::publication::stage_empty_tenant_reclamation(
         &MeasuredVectorTransaction::new(&transaction),
         &handle,
     )
@@ -330,7 +339,7 @@ async fn other_family_targets_fail_closed() {
     ));
     drop(transaction);
 
-    let mut routed = super::super::VectorMutationSet::default();
+    let mut routed = crate::index_lifecycle::vector::VectorMutationSet::default();
     assert!(matches!(
         routed.queued_target(0),
         Err(HelixDbError::IndexCatalogCorruption(reason)) if reason.contains("outside its catalog")
@@ -370,7 +379,7 @@ async fn vector_payload_conversions_are_numeric() {
         unreachable!("fixture definition is vector");
     };
     let document = |embedding: PropertyValue| {
-        super::super::vector_document(
+        crate::index_lifecycle::vector::vector_document(
             &definition,
             &[
                 Property::new("$label", PropertyValue::String("Document".to_string())),
@@ -405,18 +414,4 @@ async fn vector_payload_conversions_are_numeric() {
             "{embedding:?}"
         );
     }
-}
-
-/// Holds `cache`'s retained sessions, so every planning checkout and
-/// retention waits until the returned guard drops.
-#[cfg(feature = "index-lifecycle-testing")]
-pub(crate) async fn hold_planning_sessions(cache: &VectorBuildCache) -> impl Send + use<> {
-    Arc::clone(&cache.retained).lock_owned().await
-}
-
-/// Returns how many holders of `cache`'s retained-session lock exist outside
-/// the cache: held guards plus checkouts or retentions waiting for one.
-#[cfg(feature = "index-lifecycle-testing")]
-pub(crate) fn planning_session_lock_holders(cache: &VectorBuildCache) -> usize {
-    Arc::strong_count(&cache.retained) - 1
 }

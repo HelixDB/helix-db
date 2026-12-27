@@ -39,10 +39,9 @@ use crate::search::vector::{
 };
 use crate::transaction::Mutation;
 
-use super::{
-    checked_add, corruption, delete_simhash_directory, generation_has_rows, operation_error,
-    progressed_build, progressed_cleanup, PhysicalCleanupOutcome, VectorStepResult,
-};
+use super::cleanup::{delete_simhash_directory, progressed_cleanup, PhysicalCleanupOutcome};
+use super::rows::{checked_add, corruption, generation_has_rows, operation_error};
+use super::{progressed_build, VectorStepResult};
 
 /// Detects build deltas written before vector operations were queued.
 ///
