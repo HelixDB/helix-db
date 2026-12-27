@@ -851,23 +851,12 @@ pub(crate) fn decode_item_borrowed<'a, D: Distance>(
     // Deserialize header
     let header = pod_read_unaligned::<D::Header>(parts.header());
 
-    let vector = unaligned_vector::UnalignedVector::<D::VectorCodec>::from_bytes(parts.payload())
+    let vector = unaligned_vector::UnalignedVector::from_bytes(parts.payload())
         .map_err(|error| VectorItemDecodeError::InvalidPayload(error.to_string()))?;
 
-    let word_size = <D::VectorCodec as unaligned_vector::UnalignedVectorCodec>::word_size();
-    let Some(word_adjustment) = word_size.checked_sub(1) else {
-        return Err(VectorItemDecodeError::ZeroCodecWordSize);
-    };
-    let Some(expected_words) = expected_dimension.get().checked_add(word_adjustment) else {
-        return Err(VectorItemDecodeError::DimensionArithmeticOverflow);
-    };
-    let Some(expected_encoded_dimension) = (expected_words / word_size).checked_mul(word_size)
-    else {
-        return Err(VectorItemDecodeError::DimensionArithmeticOverflow);
-    };
-    if vector.len() != expected_encoded_dimension {
+    if vector.len() != expected_dimension.get() {
         return Err(VectorItemDecodeError::DimensionMismatch {
-            expected: expected_encoded_dimension,
+            expected: expected_dimension.get(),
             actual: vector.len(),
         });
     }
@@ -925,21 +914,19 @@ pub enum VectorItemDecodeError {
         /// Bytes available in the row.
         actual: usize,
     },
-    /// The codec could not interpret the payload bytes.
+    /// The payload bytes do not hold whole `f32` components.
     #[error("invalid vector item payload: {0}")]
     InvalidPayload(String),
-    /// Computing the codec-padded dimension overflowed `usize`.
+    /// The metric's component magnitude limit could not be derived for the
+    /// bound dimension.
     #[error("vector item dimension arithmetic overflow")]
     DimensionArithmeticOverflow,
-    /// The selected codec violated its non-zero word-size contract.
-    #[error("vector item codec word size must be non-zero")]
-    ZeroCodecWordSize,
-    /// The encoded payload length did not match the bound logical dimension.
+    /// The payload length did not match the bound dimension.
     #[error("vector item dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch {
-        /// Encoded component count required by the logical dimension and codec.
+        /// Component count required by the bound dimension.
         expected: usize,
-        /// Encoded component count present in the row.
+        /// Component count present in the row.
         actual: usize,
     },
     /// A logical vector component was NaN or infinite.
@@ -1014,44 +1001,9 @@ pub fn decode_neighbors(data: &[u8]) -> Result<Vec<NodeId>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytemuck::{Pod, Zeroable};
     use rand::SeedableRng;
     use std::borrow::Cow;
     use std::collections::HashMap;
-
-    #[derive(Debug, Clone)]
-    enum BinaryTestDistance {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    struct BinaryTestHeader {
-        marker: u32,
-    }
-
-    impl Distance for BinaryTestDistance {
-        type Header = BinaryTestHeader;
-        type VectorCodec = unaligned_vector::Binary;
-
-        fn name() -> &'static str {
-            "binary-test"
-        }
-
-        fn new_header(
-            _vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>,
-        ) -> Self::Header {
-            BinaryTestHeader { marker: 7 }
-        }
-
-        fn distance(_p: &Item<Self>, _q: &Item<Self>) -> f32 {
-            0.0
-        }
-
-        fn norm_no_header(_v: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> f32 {
-            0.0
-        }
-    }
-
-    impl distance::sealed::Sealed for BinaryTestDistance {}
 
     #[test]
     fn test_config_builder_with_m_rederives_ml() {
@@ -1205,7 +1157,7 @@ mod tests {
         assert!(decode_entry_candidate_layer(&[0]).is_err());
         assert_eq!(decode_metadata(&[]).unwrap_err(), "Empty metadata data");
         assert!(matches!(
-            decode_item::<BinaryTestDistance>(&[0; 3], VectorDimension::try_new(8).unwrap()),
+            decode_item::<distance::Cosine>(&[0; 3], VectorDimension::try_new(8).unwrap()),
             Err(VectorItemDecodeError::HeaderTooShort { .. })
         ));
         assert_eq!(
@@ -1227,31 +1179,8 @@ mod tests {
     }
 
     #[test]
-    fn test_item_encoding_roundtrip_binary_codec() {
-        let vector = unaligned_vector::UnalignedVector::<unaligned_vector::Binary>::from_slice(&[
-            1.0, -1.0, 3.0, 0.0, 2.0, -5.0, 0.0, 1.0,
-        ]);
-        assert_eq!(BinaryTestDistance::name(), "binary-test");
-        assert_eq!(BinaryTestDistance::new_header(&vector).marker, 7);
-        assert_eq!(BinaryTestDistance::norm_no_header(&vector), 0.0);
-        let item = Item::<BinaryTestDistance> {
-            header: BinaryTestDistance::new_header(&vector),
-            vector: std::borrow::Cow::Owned(vector.into_owned()),
-        };
-        assert_eq!(BinaryTestDistance::distance(&item, &item), 0.0);
-
-        let encoded = encode_item(&item);
-        let decoded =
-            decode_item::<BinaryTestDistance>(&encoded, VectorDimension::try_new(8).unwrap())
-                .unwrap();
-
-        assert_eq!(decoded.header.marker, 7);
-        assert_eq!(decoded.vector.as_bytes(), item.vector.as_bytes());
-    }
-
-    #[test]
     fn test_item_encoding_roundtrip_f32_codec() {
-        let vector = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, -2.0, 0.5, 3.25]);
+        let vector = unaligned_vector::UnalignedVector::from_slice(&[1.0, -2.0, 0.5, 3.25]);
         let item = Item::<distance::Cosine> {
             header: distance::Cosine::new_header(&vector),
             vector: std::borrow::Cow::Owned(vector.into_owned()),
@@ -1271,7 +1200,7 @@ mod tests {
 
     #[test]
     fn item_decoder_rejects_dimension_finiteness_header_and_trailing_payload_corruption() {
-        let vector = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, 2.0, 3.0]);
+        let vector = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0, 3.0]);
         let item = Item::<distance::Cosine> {
             header: distance::Cosine::new_header(&vector),
             vector,
@@ -1367,7 +1296,7 @@ mod tests {
     }
 
     fn euclidean_item(value: f32) -> Item<'static, distance::Euclidean> {
-        let vector = unaligned_vector::UnalignedVector::<f32>::from_vec(vec![value]);
+        let vector = unaligned_vector::UnalignedVector::from_vec(vec![value]);
         Item::<distance::Euclidean> {
             header: distance::Euclidean::new_header(&vector),
             vector: Cow::Owned(vector.into_owned()),

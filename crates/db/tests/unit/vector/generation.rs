@@ -26,13 +26,12 @@ struct UnsupportedHeader(f32);
 
 impl Distance for UnsupportedDistance {
     type Header = UnsupportedHeader;
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "unsupported"
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {
         UnsupportedHeader(0.0)
     }
 
@@ -43,7 +42,7 @@ impl Distance for UnsupportedDistance {
         0.0
     }
 
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
         0.0
     }
 }

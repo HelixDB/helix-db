@@ -16,7 +16,7 @@ type Overlay = MutationOpCache<Euclidean>;
 
 fn item(value: f32) -> Arc<Item<'static, Euclidean>> {
     let values = [value, value];
-    let vector = UnalignedVector::<<Euclidean as Distance>::VectorCodec>::from_slice(&values);
+    let vector = UnalignedVector::from_slice(&values);
     Arc::new(
         Item::<Euclidean> {
             header: Euclidean::new_header(&vector),

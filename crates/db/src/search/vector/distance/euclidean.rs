@@ -33,13 +33,12 @@ impl fmt::Debug for NodeHeaderEuclidean {
 
 impl Distance for Euclidean {
     type Header = NodeHeaderEuclidean;
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "euclidean"
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderEuclidean { bias: 0.0 }
     }
 
@@ -47,7 +46,7 @@ impl Distance for Euclidean {
         euclidean_distance(&p.vector, &q.vector)
     }
 
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(v: &UnalignedVector) -> f32 {
         dot_product(v, v).sqrt()
     }
 }

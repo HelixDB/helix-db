@@ -32,13 +32,12 @@ impl fmt::Debug for NodeHeaderManhattan {
 
 impl Distance for Manhattan {
     type Header = NodeHeaderManhattan;
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "manhattan"
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {
         NodeHeaderManhattan { bias: 0.0 }
     }
 
@@ -46,7 +45,7 @@ impl Distance for Manhattan {
         manhattan_distance(&p.vector, &q.vector)
     }
 
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(v: &UnalignedVector) -> f32 {
         dot_product(v, v).sqrt()
     }
 }

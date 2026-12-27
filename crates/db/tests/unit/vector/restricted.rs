@@ -38,19 +38,18 @@ enum UnboundRestrictedDistance {}
 
 impl Distance for UnboundRestrictedDistance {
     type Header = ();
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "production-unbound-restricted-distance"
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
 
     fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
         0.0
     }
 
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
         0.0
     }
 }
@@ -397,7 +396,7 @@ async fn filtered_search<D: Distance>(
     let k = RestrictedResultCount::try_new(params.k(), allowed.len()).unwrap();
     let budgets =
         FilteredGraphBudgets::with_beam_percent(params, k, allowed.len(), FILTERED_BEAM_PERCENT);
-    let vector = UnalignedVector::<D::VectorCodec>::from_slice(query);
+    let vector = UnalignedVector::from_slice(query);
     let item = Item::<D> {
         header: D::new_header(&vector),
         vector,

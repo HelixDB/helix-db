@@ -54,7 +54,7 @@ impl VectorDimension {
 /// An unaligned f32 vector proven to have an expected dimension.
 #[derive(Debug, Clone, Copy)]
 pub struct VectorRef<'a> {
-    values: &'a UnalignedVector<f32>,
+    values: &'a UnalignedVector,
     dimension: VectorDimension,
 }
 
@@ -72,7 +72,7 @@ impl<'a> VectorRef<'a> {
     /// # Ok::<(), db::search::vector::VectorDimensionError>(())
     /// ```
     pub fn try_new(
-        values: &'a UnalignedVector<f32>,
+        values: &'a UnalignedVector,
         expected: VectorDimension,
     ) -> Result<Self, VectorDimensionError> {
         if values.len() != expected.get() {
@@ -88,7 +88,7 @@ impl<'a> VectorRef<'a> {
     }
 
     /// Return the checked unaligned vector.
-    pub const fn values(self) -> &'a UnalignedVector<f32> {
+    pub const fn values(self) -> &'a UnalignedVector {
         self.values
     }
 
@@ -119,8 +119,8 @@ impl<'a> SameDimensionPair<'a> {
     /// # Ok::<(), db::search::vector::VectorDimensionError>(())
     /// ```
     pub fn try_new(
-        left: &'a UnalignedVector<f32>,
-        right: &'a UnalignedVector<f32>,
+        left: &'a UnalignedVector,
+        right: &'a UnalignedVector,
     ) -> Result<Self, VectorDimensionError> {
         let dimension = VectorDimension::try_new(left.len())?;
         let left = VectorRef::try_new(left, dimension)?;
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn vector_ref_checks_authoritative_dimension() {
-        let values = UnalignedVector::<f32>::from_slice(&[1.0, 2.0, 3.0]);
+        let values = UnalignedVector::from_slice(&[1.0, 2.0, 3.0]);
         let dimension = VectorDimension::try_new(3).unwrap();
         let checked = VectorRef::try_new(&values, dimension).unwrap();
         assert_eq!(checked.dimension(), dimension);
@@ -207,14 +207,14 @@ mod tests {
 
     #[test]
     fn same_dimension_pair_rejects_zero_and_mismatch() {
-        let empty = UnalignedVector::<f32>::from_slice(&[]);
+        let empty = UnalignedVector::from_slice(&[]);
         assert_eq!(
             SameDimensionPair::try_new(&empty, &empty).unwrap_err(),
             VectorDimensionError::ZeroDimension
         );
 
-        let left = UnalignedVector::<f32>::from_slice(&[1.0, 2.0]);
-        let right = UnalignedVector::<f32>::from_slice(&[1.0]);
+        let left = UnalignedVector::from_slice(&[1.0, 2.0]);
+        let right = UnalignedVector::from_slice(&[1.0]);
         assert_eq!(
             SameDimensionPair::try_new(&left, &right).unwrap_err(),
             VectorDimensionError::DimensionMismatch {

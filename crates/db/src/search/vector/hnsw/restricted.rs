@@ -822,7 +822,7 @@ impl<D: Distance> VectorIndex<D> {
             ))
         })?;
         let query_vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(query),
+            UnalignedVector::from_slice(query),
             semantics.distance_metric(),
             dimension,
         )

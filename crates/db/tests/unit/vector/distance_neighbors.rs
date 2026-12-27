@@ -25,13 +25,12 @@ struct UnsupportedHeader(f32);
 
 impl distance::Distance for UnsupportedDistance {
     type Header = UnsupportedHeader;
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "unsupported"
     }
 
-    fn new_header(_vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> Self::Header {
+    fn new_header(_vector: &unaligned_vector::UnalignedVector) -> Self::Header {
         UnsupportedHeader(0.0)
     }
 
@@ -39,7 +38,7 @@ impl distance::Distance for UnsupportedDistance {
         0.0
     }
 
-    fn norm_no_header(_vector: &unaligned_vector::UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(_vector: &unaligned_vector::UnalignedVector) -> f32 {
         0.0
     }
 }
@@ -138,8 +137,8 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     )
     .is_err());
 
-    let short_left = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, 2.0, 3.0]);
-    let short_right = unaligned_vector::UnalignedVector::<f32>::from_slice(&[3.0, 2.0, 1.0]);
+    let short_left = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0, 3.0]);
+    let short_right = unaligned_vector::UnalignedVector::from_slice(&[3.0, 2.0, 1.0]);
     assert_eq!(spaces::simple::dot_product(&short_left, &short_right), 10.0);
     assert_eq!(
         spaces::simple::dot_product_non_optimized(&short_left, &short_right),
@@ -157,16 +156,15 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
         spaces::simple::manhattan_distance(&short_left, &short_right),
         4.0
     );
-    let empty = unaligned_vector::UnalignedVector::<f32>::from_slice(&[]);
+    let empty = unaligned_vector::UnalignedVector::from_slice(&[]);
     assert!(matches!(
         dimension::SameDimensionPair::try_new(&empty, &empty),
         Err(VectorDimensionError::ZeroDimension)
     ));
 
-    let long_left = unaligned_vector::UnalignedVector::<f32>::from_vec(
-        (0..33).map(|value| value as f32).collect(),
-    );
-    let long_right = unaligned_vector::UnalignedVector::<f32>::from_vec(
+    let long_left =
+        unaligned_vector::UnalignedVector::from_vec((0..33).map(|value| value as f32).collect());
+    let long_right = unaligned_vector::UnalignedVector::from_vec(
         (0..33).rev().map(|value| value as f32).collect(),
     );
     let optimized_dot = spaces::simple::dot_product(&long_left, &long_right);
@@ -266,11 +264,11 @@ fn distance_neighbors_exercise_metric_and_graph_invariants() {
     for dimension in [3, 33] {
         let mut boundary = vec![0.0_f32; dimension];
         boundary[..3].copy_from_slice(&[16_777_215.0, 9.0 / 32.0, 8192.0]);
-        let boundary = unaligned_vector::UnalignedVector::<f32>::from_vec(boundary);
+        let boundary = unaligned_vector::UnalignedVector::from_vec(boundary);
         assert_eq!(distance::Cosine::norm_no_header(&boundary), 16_777_216.0);
     }
 
-    let mismatched = unaligned_vector::UnalignedVector::<f32>::from_slice(&[1.0, 2.0]);
+    let mismatched = unaligned_vector::UnalignedVector::from_slice(&[1.0, 2.0]);
     for rejected in [
         std::panic::catch_unwind(|| spaces::simple::dot_product(&short_left, &mismatched)),
         std::panic::catch_unwind(|| {

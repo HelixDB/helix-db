@@ -1684,13 +1684,12 @@ mod tests {
 
     impl Distance for CustomDistance {
         type Header = CustomHeader;
-        type VectorCodec = f32;
 
         fn name() -> &'static str {
             "custom"
         }
 
-        fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
+        fn new_header(_vector: &UnalignedVector) -> Self::Header {
             CustomHeader(0.0)
         }
 
@@ -1698,7 +1697,7 @@ mod tests {
             0.0
         }
 
-        fn norm_no_header(_v: &UnalignedVector<Self::VectorCodec>) -> f32 {
+        fn norm_no_header(_v: &UnalignedVector) -> f32 {
             0.0
         }
     }

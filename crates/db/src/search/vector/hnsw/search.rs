@@ -1053,7 +1053,7 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
         ))
     })?;
     let query_vector = ValidatedMetricVector::try_new(
-        UnalignedVector::<D::VectorCodec>::from_slice(query),
+        UnalignedVector::from_slice(query),
         semantics.distance_metric(),
         dimension,
     )
@@ -1066,7 +1066,7 @@ pub(crate) fn score_exact_in_memory<'a, D: Distance>(
         .into_iter()
         .map(|(node_id, vector)| {
             let candidate = ValidatedMetricVector::try_new(
-                UnalignedVector::<D::VectorCodec>::from_slice(vector),
+                UnalignedVector::from_slice(vector),
                 semantics.distance_metric(),
                 dimension,
             )
@@ -1138,7 +1138,7 @@ where
             ))
         })?;
         let query_vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(query),
+            UnalignedVector::from_slice(query),
             semantics.distance_metric(),
             expected_dimension,
         )

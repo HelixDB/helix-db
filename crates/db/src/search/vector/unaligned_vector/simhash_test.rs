@@ -119,13 +119,13 @@ mod tests {
                 for values in &vectors {
                     let expected = hasher.hash_from_slice(values).unwrap();
 
-                    let aligned = UnalignedVector::<f32>::from_slice(values);
+                    let aligned = UnalignedVector::from_slice(values);
                     assert!(
                         bytemuck::try_cast_slice::<u8, f32>(aligned.as_bytes()).is_ok(),
                         "borrowed f32 input should retain alignment"
                     );
                     assert_eq!(
-                        f32::compute_simhash(&aligned, &hasher).unwrap(),
+                        aligned.compute_simhash(&hasher).unwrap(),
                         expected,
                         "aligned dimension={dimension}, seed={seed}"
                     );
@@ -137,9 +137,9 @@ mod tests {
                         bytemuck::try_cast_slice::<u8, f32>(payload).is_err(),
                         "fixture must force the repeatable-iterator fallback"
                     );
-                    let unaligned = UnalignedVector::<f32>::from_bytes(payload).unwrap();
+                    let unaligned = UnalignedVector::from_bytes(payload).unwrap();
                     assert_eq!(
-                        f32::compute_simhash(&unaligned, &hasher).unwrap(),
+                        unaligned.compute_simhash(&hasher).unwrap(),
                         expected,
                         "unaligned dimension={dimension}, seed={seed}"
                     );
@@ -153,11 +153,11 @@ mod tests {
         let hasher = SimHasher::new(128);
 
         let vector = vec![1.0; 128];
-        let unaligned = UnalignedVector::<f32>::from_slice(&vector);
+        let unaligned = UnalignedVector::from_slice(&vector);
 
         // Hash the same vector twice - should get same result
-        let hash1 = f32::compute_simhash(&unaligned, &hasher).unwrap();
-        let hash2 = f32::compute_simhash(&unaligned, &hasher).unwrap();
+        let hash1 = unaligned.compute_simhash(&hasher).unwrap();
+        let hash2 = unaligned.compute_simhash(&hasher).unwrap();
 
         assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
     }
@@ -173,11 +173,11 @@ mod tests {
             *value = -1.0;
         }
 
-        let unaligned1 = UnalignedVector::<f32>::from_slice(&vector1);
-        let unaligned2 = UnalignedVector::<f32>::from_slice(&vector2);
+        let unaligned1 = UnalignedVector::from_slice(&vector1);
+        let unaligned2 = UnalignedVector::from_slice(&vector2);
 
-        let hash1 = f32::compute_simhash(&unaligned1, &hasher).unwrap();
-        let hash2 = f32::compute_simhash(&unaligned2, &hasher).unwrap();
+        let hash1 = unaligned1.compute_simhash(&hasher).unwrap();
+        let hash2 = unaligned2.compute_simhash(&hasher).unwrap();
 
         // Similar vectors should have high collision count
         let collisions = hash1.collision_count(&hash2);
@@ -195,11 +195,11 @@ mod tests {
         let vector1 = vec![1.0; 128];
         let vector2 = vec![-1.0; 128];
 
-        let unaligned1 = UnalignedVector::<f32>::from_slice(&vector1);
-        let unaligned2 = UnalignedVector::<f32>::from_slice(&vector2);
+        let unaligned1 = UnalignedVector::from_slice(&vector1);
+        let unaligned2 = UnalignedVector::from_slice(&vector2);
 
-        let hash1 = f32::compute_simhash(&unaligned1, &hasher).unwrap();
-        let hash2 = f32::compute_simhash(&unaligned2, &hasher).unwrap();
+        let hash1 = unaligned1.compute_simhash(&hasher).unwrap();
+        let hash2 = unaligned2.compute_simhash(&hasher).unwrap();
 
         // Dissimilar vectors should have low collision count
         let collisions = hash1.collision_count(&hash2);
@@ -211,105 +211,14 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_simhash_consistency() {
-        let hasher = SimHasher::new(128);
-
-        let vector = vec![1.0; 128];
-        let unaligned = UnalignedVector::<Binary>::from_slice(&vector);
-
-        let hash1 = Binary::compute_simhash(&unaligned, &hasher).unwrap();
-        let hash2 = Binary::compute_simhash(&unaligned, &hasher).unwrap();
-
-        assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
-    }
-
-    #[test]
-    fn test_binary_simhash_different_vectors() {
-        let hasher = SimHasher::new(64);
-
-        let vector1 = vec![1.0; 64];
-        let mut vector2 = vec![1.0; 64];
-        // Flip some bits
-        for value in vector2.iter_mut().take(10) {
-            *value = 0.0;
-        }
-
-        let unaligned1 = UnalignedVector::<Binary>::from_slice(&vector1);
-        let unaligned2 = UnalignedVector::<Binary>::from_slice(&vector2);
-
-        let hash1 = Binary::compute_simhash(&unaligned1, &hasher).unwrap();
-        let hash2 = Binary::compute_simhash(&unaligned2, &hasher).unwrap();
-
-        // Different vectors should produce different hashes
-        assert_ne!(hash1, hash2);
-    }
-
-    #[test]
-    fn test_binary_quantized_simhash_consistency() {
-        let hasher = SimHasher::new(128);
-
-        let vector = vec![1.0; 128];
-        let unaligned = UnalignedVector::<BinaryQuantized>::from_slice(&vector);
-
-        let hash1 = BinaryQuantized::compute_simhash(&unaligned, &hasher).unwrap();
-        let hash2 = BinaryQuantized::compute_simhash(&unaligned, &hasher).unwrap();
-
-        assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
-    }
-
-    #[test]
-    fn test_binary_quantized_simhash_positive_vs_negative() {
-        let hasher = SimHasher::new(64);
-
-        let vector1 = vec![1.0; 64]; // All positive
-        let vector2 = vec![-1.0; 64]; // All negative
-
-        let unaligned1 = UnalignedVector::<BinaryQuantized>::from_slice(&vector1);
-        let unaligned2 = UnalignedVector::<BinaryQuantized>::from_slice(&vector2);
-
-        let hash1 = BinaryQuantized::compute_simhash(&unaligned1, &hasher).unwrap();
-        let hash2 = BinaryQuantized::compute_simhash(&unaligned2, &hasher).unwrap();
-
-        // Opposite vectors should have very different hashes
-        let collisions = hash1.collision_count(&hash2);
-        assert!(
-            collisions < 20,
-            "Opposite sign vectors should have <20 collisions, got {}",
-            collisions
-        );
-    }
-
-    #[test]
-    fn test_cross_codec_consistency() {
-        // Test that f32 and Binary produce related hashes for the same logical vector
-        let hasher = SimHasher::new(64);
-
-        let vector = vec![1.0; 64];
-
-        let unaligned_f32 = UnalignedVector::<f32>::from_slice(&vector);
-        let unaligned_binary = UnalignedVector::<Binary>::from_slice(&vector);
-
-        let hash_f32 = f32::compute_simhash(&unaligned_f32, &hasher).unwrap();
-        let hash_binary = Binary::compute_simhash(&unaligned_binary, &hasher).unwrap();
-
-        // They should be similar since the logical vector is the same
-        let collisions = hash_f32.collision_count(&hash_binary);
-        assert!(
-            collisions > 40,
-            "Same logical vector should produce similar hashes, got {} collisions",
-            collisions
-        );
-    }
-
-    #[test]
     fn test_simhash_filtering_performance() {
         // Test that SimHash actually filters effectively
         let hasher = SimHasher::new(128);
         let threshold = crate::search::vector::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
 
         let query = vec![1.0; 128];
-        let query_unaligned = UnalignedVector::<f32>::from_slice(&query);
-        let query_hash = f32::compute_simhash(&query_unaligned, &hasher).unwrap();
+        let query_unaligned = UnalignedVector::from_slice(&query);
+        let query_hash = query_unaligned.compute_simhash(&hasher).unwrap();
 
         // Create similar and dissimilar vectors
         let mut similar = vec![1.0; 128];
@@ -319,11 +228,11 @@ mod tests {
 
         let dissimilar = vec![-1.0; 128];
 
-        let similar_unaligned = UnalignedVector::<f32>::from_slice(&similar);
-        let dissimilar_unaligned = UnalignedVector::<f32>::from_slice(&dissimilar);
+        let similar_unaligned = UnalignedVector::from_slice(&similar);
+        let dissimilar_unaligned = UnalignedVector::from_slice(&dissimilar);
 
-        let similar_hash = f32::compute_simhash(&similar_unaligned, &hasher).unwrap();
-        let dissimilar_hash = f32::compute_simhash(&dissimilar_unaligned, &hasher).unwrap();
+        let similar_hash = similar_unaligned.compute_simhash(&hasher).unwrap();
+        let dissimilar_hash = dissimilar_unaligned.compute_simhash(&hasher).unwrap();
 
         // Similar vector should pass threshold
         assert!(
@@ -344,10 +253,10 @@ mod tests {
 
         // Create a vector with wrong dimension
         let vector = vec![1.0; 128]; // hasher expects 64
-        let unaligned = UnalignedVector::<f32>::from_slice(&vector);
+        let unaligned = UnalignedVector::from_slice(&vector);
 
         assert_eq!(
-            f32::compute_simhash(&unaligned, &hasher),
+            unaligned.compute_simhash(&hasher),
             Err(SimHashError::DimensionMismatch {
                 expected: 64,
                 actual: 128,
@@ -360,13 +269,13 @@ mod tests {
         let hasher = SimHasher::new(128);
 
         let zero_vector = vec![0.0; 128];
-        let unaligned = UnalignedVector::<f32>::from_slice(&zero_vector);
+        let unaligned = UnalignedVector::from_slice(&zero_vector);
 
         // Zero vector should still produce a valid hash
-        let hash = f32::compute_simhash(&unaligned, &hasher).unwrap();
+        let hash = unaligned.compute_simhash(&hasher).unwrap();
 
         // Hash should be deterministic
-        let hash2 = f32::compute_simhash(&unaligned, &hasher).unwrap();
+        let hash2 = unaligned.compute_simhash(&hasher).unwrap();
         assert_eq!(hash, hash2);
     }
 }

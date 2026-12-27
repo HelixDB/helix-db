@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use super::unaligned_vector::{UnalignedVector, UnalignedVectorCodec};
+use super::unaligned_vector::UnalignedVector;
 use super::{VectorDimension, VectorDistanceMetric};
 
 /// Inclusive component magnitude limit for a bounded active metric.
@@ -96,22 +96,16 @@ impl VectorComponentLimit {
 ///
 /// Fields are private so active HNSW code cannot construct this proof without
 /// running the complete validation contract.
-pub(crate) struct ValidatedMetricVector<'a, C>
-where
-    C: UnalignedVectorCodec,
-{
-    values: Cow<'a, UnalignedVector<C>>,
+pub(crate) struct ValidatedMetricVector<'a> {
+    values: Cow<'a, UnalignedVector>,
     metric: VectorDistanceMetric,
     dimension: VectorDimension,
 }
 
-impl<'a, C> ValidatedMetricVector<'a, C>
-where
-    C: UnalignedVectorCodec,
-{
+impl<'a> ValidatedMetricVector<'a> {
     /// Validate one decoded or borrowed vector under authoritative semantics.
     pub(crate) fn try_new(
-        values: Cow<'a, UnalignedVector<C>>,
+        values: Cow<'a, UnalignedVector>,
         metric: VectorDistanceMetric,
         dimension: VectorDimension,
     ) -> Result<Self, VectorValidationError> {
@@ -152,7 +146,7 @@ where
     }
 
     /// Borrow the validated physical vector.
-    pub(crate) fn values(&self) -> &UnalignedVector<C> {
+    pub(crate) fn values(&self) -> &UnalignedVector {
         debug_assert_eq!(self.values.len(), self.dimension.get());
         debug_assert!(
             VectorComponentLimit::try_new(self.metric, self.dimension).is_ok(),
@@ -162,7 +156,7 @@ where
     }
 
     /// Consume the proof and return the validated physical vector.
-    pub(crate) fn into_values(self) -> Cow<'a, UnalignedVector<C>> {
+    pub(crate) fn into_values(self) -> Cow<'a, UnalignedVector> {
         self.values
     }
 
@@ -177,9 +171,7 @@ where
     pub(crate) const fn dimension(&self) -> VectorDimension {
         self.dimension
     }
-}
 
-impl<'a> ValidatedMetricVector<'a, f32> {
     /// Validate a borrowed aligned request vector without copying.
     pub(crate) fn try_from_slice(
         values: &'a [f32],
@@ -195,7 +187,7 @@ impl<'a> ValidatedMetricVector<'a, f32> {
         values: Vec<f32>,
         metric: VectorDistanceMetric,
         dimension: VectorDimension,
-    ) -> Result<ValidatedMetricVector<'static, f32>, VectorValidationError> {
+    ) -> Result<ValidatedMetricVector<'static>, VectorValidationError> {
         ValidatedMetricVector::try_new(UnalignedVector::from_vec(values), metric, dimension)
     }
 }

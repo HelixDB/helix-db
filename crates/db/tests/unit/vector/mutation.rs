@@ -26,19 +26,18 @@ enum UnboundMutationDistance {}
 
 impl Distance for UnboundMutationDistance {
     type Header = ();
-    type VectorCodec = f32;
 
     fn name() -> &'static str {
         "production-unbound-mutation-distance"
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {}
 
     fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
         0.0
     }
 
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(_vector: &UnalignedVector) -> f32 {
         0.0
     }
 }

@@ -267,7 +267,7 @@ proptest! {
             .iter()
             .map(|(x, y)| {
                 let point = [f32::from(*x), f32::from(*y)];
-                let vector = UnalignedVector::<f32>::from_slice(&point);
+                let vector = UnalignedVector::from_slice(&point);
                 Item::<Euclidean> {
                     header: Euclidean::new_header(&vector),
                     vector: Cow::Owned(vector.into_owned()),
@@ -619,7 +619,7 @@ async fn a_serial_beam_enters_each_entry_point_once() {
     store_serially(&db, &index, &source, &config).await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    let origin = UnalignedVector::<f32>::from_slice(&[0.0, 0.0]);
+    let origin = UnalignedVector::from_slice(&[0.0, 0.0]);
     let query = Item::<Euclidean> {
         header: Euclidean::new_header(&origin),
         vector: Cow::Owned(origin.into_owned()),
