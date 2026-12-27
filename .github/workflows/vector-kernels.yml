@@ -83,3 +83,11 @@ jobs:
             search::vector::kernel::tests::distance_neighbors_exercise_metric_and_graph_invariants \
             | tee kernel-test.log
           grep -q "test result: ok. 1 passed" kernel-test.log
+      - name: Call every kernel this CPU supports directly
+        # The dispatched test above runs only the kernel the runner's CPU
+        # selects. These call each SIMD kernel the CPU supports (SSE, AVX,
+        # AVX with FMA, NEON) against the scalar reference.
+        if: matrix.feature-args == ''
+        run: |
+          cargo test -p db --lib -- search::vector::kernel:: | tee direct-kernels.log
+          grep -Eq "test result: ok. [1-9][0-9]* passed" direct-kernels.log

@@ -98,11 +98,21 @@ fn ids(values: Vec<u64>) -> ir::ElementIds {
     .expect("fixture ids are valid")
 }
 
-/// Builds dynamic node-vector DDL with an explicit dimension and distance identity.
+/// Builds dynamic two-dimensional node-vector DDL for one metric.
 fn node_vector_ddl_plan(
     label: &str,
     property: &str,
     metric: ir::VectorIndexMetric,
+) -> exec::ExecutablePlan {
+    node_vector_ddl_plan_with_dimension(label, property, metric, 2)
+}
+
+/// Builds dynamic node-vector DDL with an explicit dimension and metric.
+fn node_vector_ddl_plan_with_dimension(
+    label: &str,
+    property: &str,
+    metric: ir::VectorIndexMetric,
+    dimension: usize,
 ) -> exec::ExecutablePlan {
     executable(
         ir::PlanKind::Write,
@@ -114,7 +124,7 @@ fn node_vector_ddl_plan(
                     spec: ir::IndexDdlCreateSpec::NodeVector {
                         key: catalog::ScopedPropertyKey::try_new(label, property)
                             .expect("fixture vector key is valid"),
-                        dimension: ir::VectorIndexDimension::new(2)
+                        dimension: ir::VectorIndexDimension::new(dimension)
                             .expect("fixture vector dimension is positive"),
                         metric,
                         scope: catalog::SearchIndexScope::Unscoped,
@@ -269,6 +279,17 @@ fn node_vector_search_plan_with_tenant(
     query: Vec<f32>,
     tenant: ir::SearchTenantPlan,
 ) -> exec::ExecutablePlan {
+    node_vector_top_k_plan(label, property, query, tenant, NonZeroUsize::MIN)
+}
+
+/// Builds a top-`k` vector search followed by an ID projection.
+fn node_vector_top_k_plan(
+    label: &str,
+    property: &str,
+    query: Vec<f32>,
+    tenant: ir::SearchTenantPlan,
+    k: NonZeroUsize,
+) -> exec::ExecutablePlan {
     let access_id = exec::ExecStepId::new(1).expect("fixture access id is positive");
     let index_name = vector_index_name(VectorElementType::Node, label, property);
     executable(
@@ -290,7 +311,7 @@ fn node_vector_search_plan_with_tenant(
                                 ir::SearchVector::new(query)
                                     .expect("fixture query vector is non-empty and finite"),
                             ),
-                            k: ir::SearchLimitPlan::Literal(NonZeroUsize::MIN),
+                            k: ir::SearchLimitPlan::Literal(k),
                         },
                     )),
                 },
@@ -880,14 +901,19 @@ impl VectorMachine {
             VectorAction::Drop => {
                 execute_ddl_to_success(&self.db, &node_vector_drop_plan("Doc", "embedding")).await;
                 self.model.active = false;
-                assert!(self
+                let error = self
                     .db
                     .execute(
                         &node_vector_search_plan("Doc", "embedding", vec![1.0, 0.0]),
                         context::ParamBindings::default(),
                     )
                     .await
-                    .is_err());
+                    .expect_err("a dropped index refuses searches");
+                assert_eq!(
+                    error.index_error_code(),
+                    Some("index_not_found"),
+                    "search after DROP returned {error:?}"
+                );
             }
             VectorAction::Recreate => {
                 assert!(!self.model.active, "model recreate starts from Dropped");
@@ -1085,27 +1111,17 @@ fn squared_euclidean(left: [f32; 2], right: [f32; 2]) -> f32 {
         .sum()
 }
 
-/// Independent test-only component limit for one active float metric.
-fn magnitude_limit(metric: ir::VectorIndexMetric, dimension: u32) -> f32 {
-    let factor = match metric {
-        ir::VectorIndexMetric::Euclidean => 8_u64,
-        ir::VectorIndexMetric::Manhattan => 4_u64,
+/// The largest f32 component a two-dimensional index of `metric` accepts.
+///
+/// Literals, not the production formula: the largest positive f32 `l` with
+/// `8 * 2 * l * l <= f32::MAX` (Euclidean) or `4 * 2 * l <= f32::MAX`
+/// (Manhattan), found over f32 bit patterns in exact rational arithmetic.
+fn magnitude_limit(metric: ir::VectorIndexMetric) -> f32 {
+    f32::from_bits(match metric {
+        ir::VectorIndexMetric::Euclidean => 0x5e7f_ffff,
+        ir::VectorIndexMetric::Manhattan => 0x7dff_ffff,
         ir::VectorIndexMetric::Cosine => panic!("cosine has no magnitude limit"),
-    };
-    let divisor = u64::from(dimension)
-        .checked_mul(factor)
-        .expect("test-only magnitude divisor remains bounded");
-    let exact = match metric {
-        ir::VectorIndexMetric::Euclidean => (f64::from(f32::MAX) / divisor as f64).sqrt(),
-        ir::VectorIndexMetric::Manhattan => f64::from(f32::MAX) / divisor as f64,
-        ir::VectorIndexMetric::Cosine => unreachable!("cosine rejected above"),
-    };
-    let rounded = exact as f32;
-    if f64::from(rounded) > exact {
-        f32::from_bits(rounded.to_bits() - 1)
-    } else {
-        rounded
-    }
+    })
 }
 
 /// Returns the next representable float above one positive finite value.
@@ -1122,16 +1138,13 @@ fn record_public_rejection<T>(
     metric: VectorDistanceMetric,
     observed_magnitude: f32,
 ) {
-    let inclusive_maximum = magnitude_limit(
-        match metric {
-            VectorDistanceMetric::Cosine => {
-                panic!("cosine has no magnitude rejection contract")
-            }
-            VectorDistanceMetric::Euclidean => ir::VectorIndexMetric::Euclidean,
-            VectorDistanceMetric::Manhattan => ir::VectorIndexMetric::Manhattan,
-        },
-        2,
-    );
+    let inclusive_maximum = magnitude_limit(match metric {
+        VectorDistanceMetric::Cosine => {
+            panic!("cosine has no magnitude rejection contract")
+        }
+        VectorDistanceMetric::Euclidean => ir::VectorIndexMetric::Euclidean,
+        VectorDistanceMetric::Manhattan => ir::VectorIndexMetric::Manhattan,
+    });
     match result {
         Err(db::error::HelixDbError::InvalidVector(vector::VectorValidationError::ComponentMagnitudeExceeded {
             metric: actual_metric,
@@ -1412,13 +1425,18 @@ async fn public_dynamic_vector_ddl_backfills_existing_nodes() {
         vec![first]
     );
     execute_ddl_to_success(&reopened, &node_vector_drop_plan("Doc", "embedding")).await;
-    assert!(reopened
+    let error = reopened
         .execute(
             &node_vector_search_plan("Doc", "embedding", vec![1.0, 0.0]),
             context::ParamBindings::default(),
         )
         .await
-        .is_err());
+        .expect_err("a dropped index refuses searches");
+    assert_eq!(
+        error.index_error_code(),
+        Some("index_not_found"),
+        "search after DROP returned {error:?}"
+    );
     reopened.close().await.expect("reopened writer closes");
 }
 
@@ -1545,6 +1563,12 @@ async fn public_vector_backfill_splits_scan_and_publishes_queued_writes_under_sm
     db.close().await.expect("bounded-batch writer closes");
 }
 
+/// Each metric ranks the same three nodes in its own order, so a search
+/// that scored with another metric's kernel returns a different list.
+///
+/// For the query `[1, 0]`: `far` points the same way (cosine distance 0) but
+/// lies 9 away; `diagonal` has the least squared Euclidean distance (0.5
+/// against 0.5625) and `level` the least Manhattan distance (0.75 against 1).
 #[tokio::test]
 async fn public_managed_search_executes_every_active_vector_metric() {
     let db = HelixDB::open(HelixDbSource::InMemoryToken {
@@ -1553,23 +1577,21 @@ async fn public_managed_search_executes_every_active_vector_metric() {
     })
     .await
     .expect("writer opens");
+    let properties = [
+        "cosine_embedding",
+        "euclidean_embedding",
+        "manhattan_embedding",
+    ];
     let mut node_ids = Vec::new();
-    for offset in 0_u16..20 {
-        let displacement = f32::from(offset) / 20.0;
+    for vector in [[10.0, 0.0], [0.5, 0.5], [1.0, 0.75]] {
         node_ids.push(created_node_id(
             db.execute(
                 &add_node_plan(
                     "Doc",
-                    vec![
-                        (
-                            "cosine_embedding",
-                            PropertyValue::F32Array(vec![1.0 - displacement, displacement]),
-                        ),
-                        (
-                            "manhattan_embedding",
-                            PropertyValue::F32Array(vec![1.0 - displacement, displacement]),
-                        ),
-                    ],
+                    properties
+                        .iter()
+                        .map(|property| (*property, PropertyValue::F32Array(vector.to_vec())))
+                        .collect(),
                 ),
                 context::ParamBindings::default(),
             )
@@ -1577,22 +1599,43 @@ async fn public_managed_search_executes_every_active_vector_metric() {
             .expect("fixture node commits before DDL"),
         ));
     }
+    let [far, diagonal, level] = [node_ids[0], node_ids[1], node_ids[2]];
 
-    for (property, metric) in [
-        ("cosine_embedding", ir::VectorIndexMetric::Cosine),
-        ("manhattan_embedding", ir::VectorIndexMetric::Manhattan),
+    for (property, metric, expected) in [
+        (
+            "cosine_embedding",
+            ir::VectorIndexMetric::Cosine,
+            [far, level, diagonal],
+        ),
+        (
+            "euclidean_embedding",
+            ir::VectorIndexMetric::Euclidean,
+            [diagonal, level, far],
+        ),
+        (
+            "manhattan_embedding",
+            ir::VectorIndexMetric::Manhattan,
+            [level, diagonal, far],
+        ),
     ] {
         execute_ddl_to_success(&db, &node_vector_ddl_plan("Doc", property, metric)).await;
         assert_eq!(
             projected_node_ids(
                 db.execute(
-                    &node_vector_search_plan("Doc", property, vec![1.0, 0.0]),
+                    &node_vector_top_k_plan(
+                        "Doc",
+                        property,
+                        vec![1.0, 0.0],
+                        ir::SearchTenantPlan::Unscoped,
+                        NonZeroUsize::new(3).expect("three is positive"),
+                    ),
                     context::ParamBindings::default(),
                 )
                 .await
                 .expect("managed metric-specific vector search succeeds"),
             ),
-            vec![node_ids[0]]
+            expected,
+            "{metric:?} ranking"
         );
     }
 
@@ -2260,18 +2303,34 @@ async fn public_edge_mutations_keep_vector_generation_synchronized() {
 
 #[tokio::test]
 async fn public_node_magnitude_rejection_is_atomic_for_insert_and_update() {
+    for (index_metric, metric) in [
+        (
+            ir::VectorIndexMetric::Euclidean,
+            VectorDistanceMetric::Euclidean,
+        ),
+        (
+            ir::VectorIndexMetric::Manhattan,
+            VectorDistanceMetric::Manhattan,
+        ),
+    ] {
+        public_node_magnitude_rejection_is_atomic(index_metric, metric).await;
+    }
+}
+
+async fn public_node_magnitude_rejection_is_atomic(
+    index_metric: ir::VectorIndexMetric,
+    metric: VectorDistanceMetric,
+) {
     let db = HelixDB::open(HelixDbSource::InMemoryToken {
-        token: ProcessLocalDatabaseToken::new("production-vector-node-magnitude-red")
-            .expect("fixture token is valid"),
+        token: ProcessLocalDatabaseToken::new(format!(
+            "production-vector-node-magnitude-red-{metric:?}"
+        ))
+        .expect("fixture token is valid"),
     })
     .await
     .expect("writer opens");
-    execute_ddl_to_success(
-        &db,
-        &node_vector_ddl_plan("Doc", "embedding", ir::VectorIndexMetric::Euclidean),
-    )
-    .await;
-    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean, 2);
+    execute_ddl_to_success(&db, &node_vector_ddl_plan("Doc", "embedding", index_metric)).await;
+    let limit = magnitude_limit(index_metric);
     let outside = next_up(limit);
 
     let invalid_insert = db
@@ -2332,16 +2391,16 @@ async fn public_node_magnitude_rejection_is_atomic_for_insert_and_update() {
     let mut failures = Vec::new();
     record_public_rejection(
         &mut failures,
-        "public node insert",
+        &format!("public {metric:?} node insert"),
         invalid_insert,
-        VectorDistanceMetric::Euclidean,
+        metric,
         outside,
     );
     record_public_rejection(
         &mut failures,
-        "public node update",
+        &format!("public {metric:?} node update"),
         invalid_update,
-        VectorDistanceMetric::Euclidean,
+        metric,
         outside,
     );
     match nearest_after {
@@ -2382,7 +2441,7 @@ async fn public_edge_magnitude_rejection_is_atomic_for_insert_and_update() {
         .expect("target node commits"),
     );
     let source_param = name("magnitude_source");
-    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean, 2);
+    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean);
     let outside = next_up(limit);
     let invalid_insert = db
         .execute(
@@ -2522,7 +2581,7 @@ async fn public_magnitude_queries_cover_unrestricted_restricted_and_tenant_index
         &node_vector_tenant_ddl_plan("Doc", "tenant_embedding", "tenant_id"),
     )
     .await;
-    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean, 2);
+    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean);
     let outside = next_up(limit);
     let unrestricted = db
         .execute(
@@ -2610,7 +2669,7 @@ async fn public_preexisting_magnitude_violation_blocks_ddl_build() {
     })
     .await
     .expect("writer opens");
-    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean, 2);
+    let limit = magnitude_limit(ir::VectorIndexMetric::Euclidean);
     let entity_id = created_node_id(
         db.execute(
             &add_node_plan(
@@ -2705,7 +2764,7 @@ async fn public_magnitude_validation_survives_reopen_and_drop_recreate() {
     let reopened = HelixDB::open(HelixDbSource::InMemoryToken { token })
         .await
         .expect("writer reopens");
-    let outside = next_up(magnitude_limit(ir::VectorIndexMetric::Euclidean, 2));
+    let outside = next_up(magnitude_limit(ir::VectorIndexMetric::Euclidean));
     let after_reopen = reopened
         .execute(
             &node_vector_search_plan("Doc", "embedding", vec![outside, 0.0]),
@@ -2744,5 +2803,166 @@ async fn public_magnitude_validation_survives_reopen_and_drop_recreate() {
         VectorDistanceMetric::Euclidean,
         outside,
     );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Nodes in the recall gate's index.
+const RECALL_GATE_NODES: usize = 600;
+/// Components of each recall gate vector.
+const RECALL_GATE_DIMENSION: usize = 8;
+/// Queries the recall gate averages over.
+const RECALL_GATE_QUERIES: usize = 30;
+/// Neighbors each recall gate query asks for.
+const RECALL_GATE_K: usize = 10;
+/// Lowest mean recall@10 the gate accepts for any metric.
+const RECALL_GATE_FLOOR: f64 = 0.95;
+
+/// Deterministic xorshift64 generator of components in `[-1, 1)`.
+struct RecallGateRng(u64);
+
+impl RecallGateRng {
+    fn vector(&mut self) -> Vec<f32> {
+        (0..RECALL_GATE_DIMENSION)
+            .map(|_| {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                ((self.0 >> 40) as f32 / 8_388_608.0) - 1.0
+            })
+            .collect()
+    }
+}
+
+/// Exact distance of `metric` between two vectors, in f64.
+fn exact_distance(metric: ir::VectorIndexMetric, left: &[f32], right: &[f32]) -> f64 {
+    let pairs = left
+        .iter()
+        .zip(right)
+        .map(|(left, right)| (f64::from(*left), f64::from(*right)));
+    match metric {
+        ir::VectorIndexMetric::Cosine => {
+            let (dot, left_norm, right_norm) = pairs.fold(
+                (0.0, 0.0, 0.0),
+                |(dot, left_norm, right_norm), (left, right)| {
+                    (
+                        dot + left * right,
+                        left_norm + left * left,
+                        right_norm + right * right,
+                    )
+                },
+            );
+            1.0 - dot / (left_norm.sqrt() * right_norm.sqrt())
+        }
+        ir::VectorIndexMetric::Euclidean => pairs.map(|(left, right)| (left - right).powi(2)).sum(),
+        ir::VectorIndexMetric::Manhattan => pairs.map(|(left, right)| (left - right).abs()).sum(),
+    }
+}
+
+/// Recall@10 of unrestricted search over the public API, per metric, on a
+/// small fixed-seed index: DDL backfill, each index's metric and search
+/// agree end to end with an exact scan in f64.
+///
+/// Every node carries one vector under a property per metric, each indexed
+/// by DDL backfill. The data is random in 8 dimensions, so distances do not
+/// tie. Public search keeps a beam of at least 100, which reaches nearly all
+/// of 600 nodes, so this catches a wrong metric or an unreachable part of
+/// the graph, not worse links: the graph-quality gate is
+/// `serial_build_keeps_recall_under_a_narrow_beam` in the unit tests.
+#[tokio::test]
+async fn public_vector_search_keeps_recall_for_every_metric() {
+    let db = HelixDB::open(HelixDbSource::InMemoryToken {
+        token: ProcessLocalDatabaseToken::new("production-vector-recall-gate")
+            .expect("fixture token is valid"),
+    })
+    .await
+    .expect("writer opens");
+    let metrics = [
+        ("cosine_embedding", ir::VectorIndexMetric::Cosine),
+        ("euclidean_embedding", ir::VectorIndexMetric::Euclidean),
+        ("manhattan_embedding", ir::VectorIndexMetric::Manhattan),
+    ];
+    let started = std::time::Instant::now();
+    let mut rng = RecallGateRng(0x2026_1218);
+    let mut stored = Vec::with_capacity(RECALL_GATE_NODES);
+    for _ in 0..RECALL_GATE_NODES {
+        let vector = rng.vector();
+        let node_id = created_node_id(
+            db.execute(
+                &add_node_plan(
+                    "Doc",
+                    metrics
+                        .iter()
+                        .map(|(property, _)| (*property, PropertyValue::F32Array(vector.clone())))
+                        .collect(),
+                ),
+                context::ParamBindings::default(),
+            )
+            .await
+            .expect("recall gate node commits"),
+        );
+        stored.push((node_id, vector));
+    }
+    let queries = (0..RECALL_GATE_QUERIES)
+        .map(|_| rng.vector())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "vector_recall_gate inserted={RECALL_GATE_NODES} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+
+    let mut failures = Vec::new();
+    for (property, metric) in metrics {
+        execute_ddl_to_success(
+            &db,
+            &node_vector_ddl_plan_with_dimension("Doc", property, metric, RECALL_GATE_DIMENSION),
+        )
+        .await;
+        let mut hits = 0_usize;
+        for query in &queries {
+            let mut exact = stored
+                .iter()
+                .map(|(node_id, vector)| (exact_distance(metric, query, vector), *node_id))
+                .collect::<Vec<_>>();
+            exact.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+            let exact = exact[..RECALL_GATE_K]
+                .iter()
+                .map(|(_, node_id)| *node_id)
+                .collect::<std::collections::HashSet<_>>();
+            let returned = projected_node_ids(
+                db.execute(
+                    &node_vector_top_k_plan(
+                        "Doc",
+                        property,
+                        query.clone(),
+                        ir::SearchTenantPlan::Unscoped,
+                        NonZeroUsize::new(RECALL_GATE_K).expect("k is positive"),
+                    ),
+                    context::ParamBindings::default(),
+                )
+                .await
+                .expect("recall gate search succeeds"),
+            );
+            assert_eq!(
+                returned.len(),
+                RECALL_GATE_K,
+                "{metric:?} returned {returned:?}"
+            );
+            hits += returned
+                .iter()
+                .filter(|node_id| exact.contains(node_id))
+                .count();
+        }
+        let recall = hits as f64 / (RECALL_GATE_QUERIES * RECALL_GATE_K) as f64;
+        eprintln!(
+            "vector_recall_gate metric={metric:?} recall_at_10={recall:.4} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        if recall < RECALL_GATE_FLOOR {
+            failures.push(format!(
+                "{metric:?} recall@10 {recall:.4} is below {RECALL_GATE_FLOOR}"
+            ));
+        }
+    }
+    db.close().await.expect("writer closes");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

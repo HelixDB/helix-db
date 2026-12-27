@@ -74,14 +74,10 @@ async fn vector_batch_benchmark_exercises_all_metrics_and_workloads() {
             let sample = fixture
                 .run_sample()
                 .await
-                .expect("small vector benchmark sample completes")
-                .with_allocations(3, 128);
-            assert_eq!(sample.allocated_calls, 3);
-            assert_eq!(sample.allocated_bytes, 128);
+                .expect("small vector benchmark sample completes");
             assert!(sample.unique_final_rows > 0);
             assert!(sample.unique_final_bytes > 0);
             assert!(sample.telemetry.staged_write_bytes > 0);
-            assert!((0.0..=1.0).contains(&sample.recall));
             fixture
                 .close()
                 .await

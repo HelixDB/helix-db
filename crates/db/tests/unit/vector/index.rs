@@ -128,8 +128,6 @@ fn handle_contracts() {
         simhash_fetch_ns: 3,
     };
     assert_eq!(fetch.total_reads(), usize::MAX);
-    assert_eq!(fetch.simhash_multi_get_calls, 2);
-    assert_eq!(fetch.simhash_fetch_ns, 3);
 }
 
 /// Verifies creation validation and exact current metadata accounting.

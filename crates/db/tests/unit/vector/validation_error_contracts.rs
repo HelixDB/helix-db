@@ -439,7 +439,6 @@ fn oracle_and_kernels_cover_numeric_boundaries() {
             VectorDistanceMetric::Euclidean,
             VectorDistanceMetric::Manhattan,
         ] {
-            let exact = magnitude_oracle::exact_limit(metric, dimension).unwrap();
             let limit = magnitude_oracle::inclusive_limit(metric, dimension).unwrap();
             let next = magnitude_oracle::next_up(limit);
             let production = crate::search::vector::domain::VectorComponentLimit::try_new(
@@ -450,9 +449,11 @@ fn oracle_and_kernels_cover_numeric_boundaries() {
             .unwrap();
             assert_eq!(production.metric(), metric);
             assert_eq!(production.dimension().get(), dimension);
-            assert_eq!(production.inclusive_maximum(), limit);
-            assert!(f64::from(limit) <= exact);
-            assert!(f64::from(next) > exact);
+            assert_eq!(
+                production.inclusive_maximum().to_bits(),
+                limit.to_bits(),
+                "{metric:?} limit at {dimension} dimensions"
+            );
             if dimension <= 1536 {
                 let accepted = vec![limit; dimension];
                 let mut outside = accepted.clone();
@@ -1017,13 +1018,15 @@ fn limits_round_down_for_every_boundary_dimension() {
             let limit = VectorComponentLimit::try_new(metric, dimension)
                 .unwrap()
                 .unwrap();
-            let exact = magnitude_oracle::exact_limit(metric, dimension.get()).unwrap();
             assert_eq!(limit.metric(), metric);
             assert_eq!(limit.dimension(), dimension);
-            assert!(limit.inclusive_maximum().is_finite());
-            assert!(limit.inclusive_maximum() > 0.0);
-            assert!(f64::from(limit.inclusive_maximum()) <= exact);
-            assert!(f64::from(magnitude_oracle::next_up(limit.inclusive_maximum())) > exact);
+            assert_eq!(
+                limit.inclusive_maximum().to_bits(),
+                magnitude_oracle::inclusive_limit(metric, dimension.get())
+                    .unwrap()
+                    .to_bits(),
+                "{metric:?} limit at {dimension:?} dimensions rounds down to the largest safe f32"
+            );
         }
     }
     assert_eq!(

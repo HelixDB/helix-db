@@ -430,7 +430,9 @@ async fn commit_outcome_contracts() {
 #[tokio::test]
 async fn identity_hydration_and_read_guard_contracts() {
     // A registry that never saw the identity's scope has nothing to forget.
-    assert!(!VectorCacheRegistry::default().forget_validated_closed(&validated(1)));
+    assert!(
+        !VectorCacheRegistry::new(VectorCacheRole::Writer).forget_validated_closed(&validated(1))
+    );
     let first = VectorCacheIdentity::from_validated(&validated(1));
     let same = VectorCacheIdentity::from_validated(&validated(1));
     let successor = VectorCacheIdentity::from_validated(&validated(2));
@@ -451,7 +453,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     );
 
     {
-        let registry = Arc::new(VectorCacheRegistry::default());
+        let registry = Arc::new(VectorCacheRegistry::new(VectorCacheRole::Writer));
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
         assert!(registry.publish_hydrated(&handle, store(&identity)).await);
@@ -479,7 +481,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = Arc::new(VectorCacheRegistry::default());
+        let registry = Arc::new(VectorCacheRegistry::new(VectorCacheRole::Writer));
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
         let initial = reserve_initial(
@@ -515,7 +517,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let first = validated(1);
         let successor = validated(2);
         assert!(
@@ -535,7 +537,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         registry.retire(&handle).await;
         assert!(matches!(
@@ -546,7 +548,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
         let mut builder =
@@ -577,7 +579,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let identity = VectorCacheIdentity::from_validated(&handle);
         let mut builder =
@@ -617,7 +619,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let initial = reserve_initial(
             &registry,
@@ -645,7 +647,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         assert!(
             registry
@@ -677,7 +679,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         assert!(matches!(
             registry.resident_guard_for(&handle),
@@ -789,7 +791,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let initial = reserve_initial(
             &registry,
@@ -806,7 +808,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let initial = reserve_initial(
             &registry,
@@ -828,7 +830,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let initial = reserve_initial(
             &registry,
@@ -847,7 +849,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let initial = reserve_initial(
             &registry,
@@ -883,7 +885,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let initial = reserve_initial(
             &registry,
@@ -912,7 +914,7 @@ async fn identity_hydration_and_read_guard_contracts() {
     }
 
     {
-        let registry = VectorCacheRegistry::default();
+        let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
         let handle = validated(1);
         let authority = cleanup_authority();
         assert!(
@@ -1337,7 +1339,7 @@ async fn a_load_charges_rows_index_entries_and_opened_chunks() {
     put_upper_vector(&db, 121, 3, b"").await;
     put_upper_vector(&db, 121, 4, &[4; 5]).await;
 
-    let registry = VectorCacheRegistry::default();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate(&db, &registry, vec![active.clone()]).await.unwrap();
     assert_eq!(registry.estimated_bytes(), 20_838);
     let guard = registry.resident_guard_for(&handle).unwrap();
@@ -1350,7 +1352,7 @@ async fn a_load_charges_rows_index_entries_and_opened_chunks() {
     assert_eq!(store.get_upper_vector(4).as_deref(), Some(&[4; 5][..]));
     assert_eq!(store.get_upper_vector(5), None);
 
-    let bounded = VectorCacheRegistry::default();
+    let bounded = VectorCacheRegistry::new(VectorCacheRole::Writer);
     hydrate_active_generations(
         VectorCacheSnapshotSource::Writer(&db),
         SCOPE,

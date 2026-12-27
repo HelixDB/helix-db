@@ -257,6 +257,163 @@ fn exact_top(source: &[(NodeId, Vec<f32>, u16)], query: &[f32], k: usize) -> BTr
         .collect()
 }
 
+/// Nodes in the narrow-beam recall gate's index.
+const RECALL_GATE_NODES: usize = 1_000;
+/// Components of each recall gate vector.
+const RECALL_GATE_DIMENSION: usize = 16;
+/// Cluster centers the recall gate's vectors gather around.
+const RECALL_GATE_CLUSTERS: usize = 20;
+/// Largest distance of any component from its cluster center's.
+const RECALL_GATE_SPREAD: f32 = 0.15;
+/// Queries the recall gate averages over.
+const RECALL_GATE_QUERIES: usize = 100;
+/// Neighbors each recall gate query asks for, and the search beam.
+const RECALL_GATE_K: usize = 10;
+/// Lowest mean recall@10 the gate accepts for any metric. The serial build
+/// measured 0.999 (cosine), 0.999 (Euclidean) and 0.994 (Manhattan) on
+/// 2026-12-18; the build and search are deterministic, so these repeat.
+const RECALL_GATE_FLOOR: f64 = 0.98;
+
+/// Clustered source for the recall gate: `count` vectors, each component
+/// within [`RECALL_GATE_SPREAD`] of one of [`RECALL_GATE_CLUSTERS`] fixed
+/// centers, with entity IDs `10, 20, ..` and layers drawn as the lifecycle
+/// draws them. `seed` picks the points; the centers never change.
+fn clustered_source(seed: u64, count: usize, ml: f32) -> Vec<(NodeId, Vec<f32>, u16)> {
+    let mut centers = StdRng::seed_from_u64(1);
+    let centers = (0..RECALL_GATE_CLUSTERS)
+        .map(|_| {
+            (0..RECALL_GATE_DIMENSION)
+                .map(|_| centers.random_range(-1.0_f32..1.0))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut rng = StdRng::seed_from_u64(seed);
+    (0..count)
+        .map(|position| {
+            let center = &centers[rng.random_range(0..RECALL_GATE_CLUSTERS)];
+            let vector = center
+                .iter()
+                .map(|component| {
+                    component + rng.random_range(-RECALL_GATE_SPREAD..RECALL_GATE_SPREAD)
+                })
+                .collect();
+            let layer = vector::select_layer(ml, &mut rng);
+            ((position as NodeId + 1) * 10, vector, layer)
+        })
+        .collect()
+}
+
+/// Exact distance of `metric` between two vectors, in f64.
+fn exact_distance(metric: vector::VectorDistanceMetric, left: &[f32], right: &[f32]) -> f64 {
+    let pairs = left
+        .iter()
+        .zip(right)
+        .map(|(left, right)| (f64::from(*left), f64::from(*right)));
+    match metric {
+        vector::VectorDistanceMetric::Cosine => {
+            let (dot, left_norm, right_norm) = pairs.fold(
+                (0.0, 0.0, 0.0),
+                |(dot, left_norm, right_norm), (left, right)| {
+                    (
+                        dot + left * right,
+                        left_norm + left * left,
+                        right_norm + right * right,
+                    )
+                },
+            );
+            1.0 - dot / (left_norm.sqrt() * right_norm.sqrt())
+        }
+        vector::VectorDistanceMetric::Euclidean => {
+            pairs.map(|(left, right)| (left - right).powi(2)).sum()
+        }
+        vector::VectorDistanceMetric::Manhattan => {
+            pairs.map(|(left, right)| (left - right).abs()).sum()
+        }
+    }
+}
+
+/// Mean recall@10 of a serial build of the clustered source under metric
+/// `D`, searched with a beam of 10, against an exact scan in f64.
+async fn narrow_beam_recall<D: Distance>() -> f64 {
+    let config = config(RECALL_GATE_DIMENSION, 8);
+    let source = clustered_source(7, RECALL_GATE_NODES, config.ml);
+    let index = index::<D>(RECALL_GATE_DIMENSION);
+    let config = VectorIndexConfig {
+        index_name: index.name().to_string(),
+        ..config
+    };
+    let db = test_support::test_inner_db("serial-recall-gate").await;
+    store_serially(&db, &index, &source, &config).await;
+    let searchable = test_support::TestVectorIndex::<D>::new(test_support::configured_like::<D>(
+        ValidatedVectorGenerationHandle::create_current::<D>(identity(RECALL_GATE_DIMENSION))
+            .unwrap(),
+        &config,
+    ));
+    let params = SearchParams::new(RECALL_GATE_K)
+        .unwrap()
+        .with_ef(RECALL_GATE_K)
+        .unwrap();
+    let metric = D::SEMANTICS.metric();
+    let mut found = 0_usize;
+    for (_, query, _) in clustered_source(8, RECALL_GATE_QUERIES, config.ml) {
+        let mut ranked = source
+            .iter()
+            .map(|(entity_id, vector, _)| (exact_distance(metric, &query, vector), *entity_id))
+            .collect::<Vec<_>>();
+        ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+        let exact = ranked[..RECALL_GATE_K]
+            .iter()
+            .map(|(_, entity_id)| *entity_id)
+            .collect::<BTreeSet<_>>();
+        found += searchable
+            .search(db.as_ref(), &query, &params)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|result| exact.contains(&result.entity_id()))
+            .count();
+    }
+    found as f64 / (RECALL_GATE_QUERIES * RECALL_GATE_K) as f64
+}
+
+/// The PR-sized graph-quality gate: a serial build keeps recall@10 under a
+/// beam of 10 for every metric.
+///
+/// A beam as wide as public search's (at least 100) reaches nearly every
+/// node of an index this size, so it finds the answer however poor the
+/// links are. A beam of `k` follows the links, and the clustered source
+/// needs diverse ones: links that only reach a node's own cluster strand the
+/// walk. Measured with neighbor selection made worse on 2026-12-18, each
+/// variant falls below the floor for at least one metric: nearest-only
+/// links (0.84 to 0.87), a quarter of the links (0.84 to 0.96), half of the
+/// links (0.947 cosine, 0.954 Manhattan).
+#[tokio::test(flavor = "multi_thread")]
+async fn serial_build_keeps_recall_under_a_narrow_beam() {
+    let started = std::time::Instant::now();
+    let (cosine, euclidean, manhattan) = tokio::join!(
+        tokio::spawn(narrow_beam_recall::<Cosine>()),
+        tokio::spawn(narrow_beam_recall::<Euclidean>()),
+        tokio::spawn(narrow_beam_recall::<Manhattan>()),
+    );
+    let recalls = [
+        ("cosine", cosine.unwrap()),
+        ("euclidean", euclidean.unwrap()),
+        ("manhattan", manhattan.unwrap()),
+    ];
+    eprintln!(
+        "serial_recall_gate recall_at_10={recalls:?} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let failures = recalls
+        .iter()
+        .filter(|(_, recall)| *recall < RECALL_GATE_FLOOR)
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "recall@{RECALL_GATE_K} below {RECALL_GATE_FLOOR}: {failures:?}"
+    );
+}
+
 proptest! {
     /// The ordinal selection keeps exactly the nodes the serial selection keeps.
     #[test]

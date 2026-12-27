@@ -333,48 +333,49 @@ mod tests {
     fn test_spaces_avx() {
         use super::*;
 
-        if is_x86_feature_detected!("avx") {
-            let v1: Vec<f32> = vec![
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                26., 27., 28., 29., 30., 31.,
-            ];
-            let v2: Vec<f32> = vec![
-                40., 41., 42., 43., 44., 45., 46., 47., 48., 49., 50., 51., 52., 53., 54., 55.,
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25.,
-                56., 57., 58., 59., 60., 61.,
-            ];
-
-            let v1 = UnalignedVector::from_slice(&v1[..]);
-            let v2 = UnalignedVector::from_slice(&v2[..]);
-            let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
-
-            let euclid_simd = if is_x86_feature_detected!("fma") {
-                unsafe { euclid_similarity_avx_fma(pair) }
-            } else {
-                unsafe { euclid_similarity_avx(pair) }
-            };
-            let euclid = euclidean_distance_non_optimized(&v1, &v2);
-            assert_eq!(euclid_simd, euclid);
-
-            let dot_simd = if is_x86_feature_detected!("fma") {
-                unsafe { dot_similarity_avx_fma(pair) }
-            } else {
-                unsafe { dot_similarity_avx(pair) }
-            };
-            let dot = dot_product_non_optimized(&v1, &v2);
-            assert_eq!(dot_simd, dot);
-
-            // let cosine_simd = unsafe { cosine_preprocess_avx(v1.clone()) };
-            // let cosine = cosine_preprocess(v1);
-            // assert_eq!(cosine_simd, cosine);
-        } else {
-            println!("avx test skipped");
+        // Runs only on a CPU with AVX. Without it, the dispatch selects the
+        // SSE kernels, which the SSE tests call directly.
+        if !is_x86_feature_detected!("avx") {
+            return;
         }
+        let v1: Vec<f32> = vec![
+            10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 10.,
+            11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 10., 11.,
+            12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 10., 11., 12.,
+            13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 26., 27., 28., 29.,
+            30., 31.,
+        ];
+        let v2: Vec<f32> = vec![
+            40., 41., 42., 43., 44., 45., 46., 47., 48., 49., 50., 51., 52., 53., 54., 55., 10.,
+            11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 10., 11.,
+            12., 13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 10., 11., 12.,
+            13., 14., 15., 16., 17., 18., 19., 20., 21., 22., 23., 24., 25., 56., 57., 58., 59.,
+            60., 61.,
+        ];
+
+        let v1 = UnalignedVector::from_slice(&v1[..]);
+        let v2 = UnalignedVector::from_slice(&v2[..]);
+        let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
+
+        let euclid_simd = if is_x86_feature_detected!("fma") {
+            unsafe { euclid_similarity_avx_fma(pair) }
+        } else {
+            unsafe { euclid_similarity_avx(pair) }
+        };
+        let euclid = euclidean_distance_non_optimized(&v1, &v2);
+        assert_eq!(euclid_simd, euclid);
+
+        let dot_simd = if is_x86_feature_detected!("fma") {
+            unsafe { dot_similarity_avx_fma(pair) }
+        } else {
+            unsafe { dot_similarity_avx(pair) }
+        };
+        let dot = dot_product_non_optimized(&v1, &v2);
+        assert_eq!(dot_simd, dot);
+
+        // let cosine_simd = unsafe { cosine_preprocess_avx(v1.clone()) };
+        // let cosine = cosine_preprocess(v1);
+        // assert_eq!(cosine_simd, cosine);
     }
 
     /// The fixed vectors above are small integers, so every intermediate is

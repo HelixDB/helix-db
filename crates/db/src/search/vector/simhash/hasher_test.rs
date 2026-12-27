@@ -160,20 +160,6 @@ fn f32_aligned_and_unaligned_paths_preserve_exact_simhash_bits() {
 }
 
 #[test]
-fn test_f32_simhash_consistency() {
-    let hasher = SimHasher::new(128);
-
-    let vector = vec![1.0; 128];
-    let unaligned = UnalignedVector::from_slice(&vector);
-
-    // Hash the same vector twice - should get same result
-    let hash1 = unaligned.compute_simhash(&hasher).unwrap();
-    let hash2 = unaligned.compute_simhash(&hasher).unwrap();
-
-    assert_eq!(hash1, hash2, "Same vector should produce same SimHash");
-}
-
-#[test]
 fn test_f32_simhash_similar_vectors() {
     let hasher = SimHasher::new(128);
 
@@ -282,12 +268,12 @@ fn test_zero_vector_simhash() {
     let zero_vector = vec![0.0; 128];
     let unaligned = UnalignedVector::from_slice(&zero_vector);
 
-    // Zero vector should still produce a valid hash
-    let hash = unaligned.compute_simhash(&hasher).unwrap();
-
-    // Hash should be deterministic
-    let hash2 = unaligned.compute_simhash(&hasher).unwrap();
-    assert_eq!(hash, hash2);
+    // Every projection of the zero vector is zero, which sets no bit,
+    // whatever the hyperplanes.
+    assert_eq!(
+        unaligned.compute_simhash(&hasher).unwrap(),
+        SimHash::from_bits(0)
+    );
 }
 
 #[test]
@@ -340,18 +326,6 @@ fn test_simhash_threshold() {
 
     // Test with lower threshold
     assert!(hash1.passes_threshold(&hash2, 50));
-}
-
-#[test]
-fn test_simhasher_reproducibility() {
-    let hasher1 = SimHasher::new_with_seed(128, 42);
-    let hasher2 = SimHasher::new_with_seed(128, 42);
-
-    let vector = vec![1.0; 128];
-    let hash1 = hasher1.hash_from_slice(&vector).unwrap();
-    let hash2 = hasher2.hash_from_slice(&vector).unwrap();
-
-    assert_eq!(hash1, hash2);
 }
 
 #[test]

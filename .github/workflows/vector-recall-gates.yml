@@ -1,0 +1,70 @@
+name: Vector recall gates
+
+# The PR-sized recall gates run with every pull request in Rust CI:
+# `serial_build_keeps_recall_under_a_narrow_beam` (db unit tests) for graph
+# quality, `public_vector_search_keeps_recall_for_every_metric`
+# (`production_vector_planner`) for the public path end to end.
+# These are the large ones: too slow for a pull request, so they run nightly
+# and on demand.
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vector-recall-gates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Labels OSS telemetry from this workflow's Helix processes as internal.
+  HELIX_DEPLOYMENT_ID: helix-internal-ci
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  vector-100k:
+    name: 100k vector recall, drop and residue
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Recall@10 over 100 queries, then DROP, compaction and residue
+        run: >-
+          cargo test --release --locked -p db --features production-scale
+          --test production_index_lifecycle_scale index_lifecycle_vector_scale_contract
+          -- --exact --nocapture --test-threads=1
+
+  scoped-search:
+    name: Traversal-scoped search recall
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Scoped search recall and filter semantics
+        run: >-
+          cargo test --release --locked -p db --features production-scale
+          --test scoped_search_gate
+          -- --include-ignored --nocapture --test-threads=1
+
+  hnsw-recall:
+    name: HNSW recall and throughput diagnostic
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Vector kernel recall and throughput diagnostic
+        run: >-
+          cargo test --release --locked -p db --lib
+          vector_search_scale_gate_reports_recall_and_median_throughput
+          -- --ignored --nocapture --test-threads=1
