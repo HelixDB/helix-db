@@ -310,10 +310,11 @@ async fn commit_outcome_contracts() {
     let entry = registry.entry(&handle).unwrap();
 
     let empty = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
-    assert!(super::super::commit::commit_fenced(
+    assert!(crate::transaction::applied::commit(
         empty,
-        vec![prepare_commit_for(&registry, &handle)],
-        |_| {}
+        super::super::commit::VectorCacheFences::from_iter([prepare_commit_for(
+            &registry, &handle,
+        )]),
     )
     .await
     .unwrap()
@@ -329,10 +330,11 @@ async fn commit_outcome_contracts() {
     db.put(b"fenced-key", Bytes::from_static(b"winner"))
         .await
         .unwrap();
-    let error = super::super::commit::commit_fenced(
+    let error = crate::transaction::applied::commit(
         conflicted,
-        vec![prepare_commit_for(&registry, &handle)],
-        |_| {},
+        super::super::commit::VectorCacheFences::from_iter([prepare_commit_for(
+            &registry, &handle,
+        )]),
     )
     .await
     .unwrap_err();
@@ -346,13 +348,15 @@ async fn commit_outcome_contracts() {
     stopped
         .put(b"fenced-key", Bytes::from_static(b"stopped"))
         .unwrap();
-    let fences = vec![prepare_commit_for(&registry, &handle)];
+    let fences = super::super::commit::VectorCacheFences::from_iter([prepare_commit_for(
+        &registry, &handle,
+    )]);
     let commit = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let mut commit = Box::pin(super::super::commit::commit_fenced(stopped, fences, |_| {}));
+        let mut commit = Box::pin(crate::transaction::applied::commit(stopped, fences));
         assert!(runtime
             .block_on(async { futures::poll!(commit.as_mut()) })
             .is_pending());
@@ -364,7 +368,7 @@ async fn commit_outcome_contracts() {
     let error = commit.await.unwrap_err();
     assert!(error
         .to_string()
-        .contains("vector cache commit task stopped before resolving its fences"));
+        .contains("commit task stopped before resolving its participants"));
     assert!(resident.get_upper_vector(7).is_some());
     assert_eq!(entry.pending_dirty.generation(), 1);
     assert!(matches!(
@@ -379,10 +383,11 @@ async fn commit_outcome_contracts() {
         .put(b"fenced-key", Bytes::from_static(b"after-close"))
         .unwrap();
     db.close().await.unwrap();
-    let error = super::super::commit::commit_fenced(
+    let error = crate::transaction::applied::commit(
         after_close,
-        vec![prepare_commit_for(&registry, &handle)],
-        |_| {},
+        super::super::commit::VectorCacheFences::from_iter([prepare_commit_for(
+            &registry, &handle,
+        )]),
     )
     .await
     .unwrap_err();

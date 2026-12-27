@@ -1525,7 +1525,7 @@ async fn commit_operation(db: &HelixDB, target: QueueTarget, operation: &codec::
             std::slice::from_ref(operation),
         )
         .expect("enqueue stages");
-    crate::index_lifecycle::queue::shared::commit_recorded(
+    crate::transaction::applied::commit(
         transaction,
         db.index_queue_store().shared().begin_commit(changes),
     )
@@ -1556,7 +1556,7 @@ async fn acknowledge_in_storage(db: &HelixDB, target: QueueTarget, id: codec::Qu
             &[id],
         )
         .expect("acknowledgement stages");
-    crate::index_lifecycle::queue::shared::commit_recorded(
+    crate::transaction::applied::commit(
         transaction,
         db.index_queue_store().shared().begin_commit(changes),
     )

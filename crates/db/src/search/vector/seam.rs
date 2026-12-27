@@ -185,10 +185,13 @@ impl VectorSeam {
     pub(crate) fn search_seed(&self) -> Option<u64> {
         self.live()?.search_seed.get().copied()
     }
+}
 
-    /// The failure of the measured write about to be staged, if one is set.
+/// Measured vector transactions run these around each storage call: a fault
+/// a test set, then the read count it watches, then benchmark telemetry.
+impl crate::transaction::recording::Hooks for VectorSeam {
     #[inline]
-    pub(crate) fn before_write(&self) -> Result<(), slatedb::Error> {
+    fn before_write(&self) -> Result<(), slatedb::Error> {
         match self.live() {
             Some(hooks) if Hooks::take_fault(&hooks.writes_until_failure) => Err(
                 slatedb::Error::unavailable("injected measured vector write failure".to_string()),
@@ -197,22 +200,78 @@ impl VectorSeam {
         }
     }
 
-    /// The failure of the measured read of `keys` keys about to run, if one
-    /// is set; otherwise counts the keys.
     #[inline]
-    pub(crate) fn before_read(&self, keys: usize) -> Result<(), slatedb::Error> {
-        let Some(hooks) = self.live() else {
-            return Ok(());
-        };
-        if Hooks::take_fault(&hooks.reads_until_failure) {
-            return Err(slatedb::Error::unavailable(
-                "injected measured vector read failure".to_string(),
-            ));
+    fn staged(&self, write: crate::transaction::recording::StagedWrite) {
+        #[cfg(feature = "bench-internals")]
+        match write {
+            crate::transaction::recording::StagedWrite::Put {
+                key_bytes,
+                value_bytes,
+            } => crate::search::vector::record_benchmark_put(key_bytes, value_bytes),
+            crate::transaction::recording::StagedWrite::Delete { key_bytes } => {
+                crate::search::vector::record_benchmark_delete(key_bytes);
+            }
         }
-        hooks
-            .reads
-            .fetch_add(u64::try_from(keys).unwrap_or(u64::MAX), Ordering::Relaxed);
+        #[cfg(not(feature = "bench-internals"))]
+        let _ = write;
+    }
+
+    /// Fails the read if a test set a fault for it; otherwise counts its keys.
+    #[inline]
+    fn before_read(&self, kind: crate::transaction::ReadKind) -> Result<(), slatedb::Error> {
+        match self.live() {
+            Some(hooks) if Hooks::take_fault(&hooks.reads_until_failure) => {
+                return Err(slatedb::Error::unavailable(
+                    "injected measured vector read failure".to_string(),
+                ));
+            }
+            Some(hooks) => {
+                let keys = match kind {
+                    crate::transaction::ReadKind::Point => 1,
+                    crate::transaction::ReadKind::MultiGet { keys } => keys,
+                    crate::transaction::ReadKind::Scan => 0,
+                };
+                hooks
+                    .reads
+                    .fetch_add(u64::try_from(keys).unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
+            None => {}
+        }
+        #[cfg(feature = "bench-internals")]
+        match kind {
+            crate::transaction::ReadKind::Point => {
+                crate::search::vector::record_benchmark_point_get();
+            }
+            crate::transaction::ReadKind::MultiGet { keys } => {
+                crate::search::vector::record_benchmark_multi_get(keys);
+            }
+            crate::transaction::ReadKind::Scan => crate::search::vector::record_benchmark_scan(),
+        }
         Ok(())
+    }
+}
+
+/// Fault switches on a measured transaction, for tests that fail one of its
+/// storage calls.
+#[cfg(test)]
+impl crate::search::vector::MeasuredVectorTransaction<'_> {
+    /// Fails the next measured write.
+    pub(crate) fn fail_next_write(&self) {
+        self.fail_write_after(0);
+    }
+
+    /// Fails one measured write after `successful_writes` succeed.
+    pub(crate) fn fail_write_after(&self, successful_writes: usize) {
+        self.hooks().fail_write_after(successful_writes);
+    }
+
+    /// Fails one measured read after `successful_reads` succeed.
+    ///
+    /// This faults the complete measured transaction read boundary, so
+    /// mutation contracts can visit every async error continuation without
+    /// replacing SlateDB or duplicating vector codecs.
+    pub(crate) fn fail_read_after(&self, successful_reads: usize) {
+        self.hooks().fail_read_after(successful_reads);
     }
 }
 

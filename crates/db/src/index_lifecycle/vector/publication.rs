@@ -195,7 +195,8 @@ async fn stage_with_distance<D: Distance + 'static>(
     retain: VectorPublicationCheckpoint,
 ) -> Result<StagedEffects> {
     let planning = db.begin(IsolationLevel::Snapshot)?;
-    let recorder = VectorWriteRecorder::with_seam(resources.planning_cache.seam().search().clone());
+    let recorder =
+        VectorWriteRecorder::with_hooks(resources.planning_cache.seam().search().clone());
     let mut accounting =
         VectorBatchAccounting::reserving(limits, reserved.operations, reserved.bytes);
     let mut session = resources

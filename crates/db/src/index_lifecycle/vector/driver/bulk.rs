@@ -478,9 +478,10 @@ use crate::index_lifecycle::{
 };
 use crate::search::vector::{
     self, distance, BulkConstruction, BulkGraph, BulkParameters, BulkVectors, Distance, LinkChange,
-    MeasuredVectorTransaction, PlannedVectorMutation, ValidatedVectorBuildGenerationHandle,
-    VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteMeasurement, VectorWriteRecorder,
+    MeasuredVectorTransaction, ValidatedVectorBuildGenerationHandle, VectorCleanupRow, VectorIndex,
+    VectorIndexConfig, VectorWriteRecorder,
 };
+use crate::transaction::recording;
 
 /// Longest a parked operation goes without a step: a wake that never came
 /// delays a build by this much, not for good.
@@ -3450,7 +3451,7 @@ struct WriteBatch<'a, D: Distance> {
     /// Records the journal and metadata rows staged into `planning`.
     write: MeasuredVectorTransaction<'a>,
     /// Admitted node plans, which `write` does not record.
-    nodes: VectorWriteMeasurement,
+    nodes: recording::WriteMeasurement,
     graph: &'a mut BulkGraph<D>,
     journal: &'a mut Vec<LinkChange>,
     accounting: VectorBatchAccounting,
@@ -3477,10 +3478,10 @@ impl<D: Distance> WriteBatch<'_, D> {
     /// sum counts both, which only fills the step sooner.
     fn cumulative(
         &self,
-        unrecorded: VectorWriteMeasurement,
-    ) -> std::result::Result<VectorWriteMeasurement, Halt> {
+        unrecorded: recording::WriteMeasurement,
+    ) -> std::result::Result<recording::WriteMeasurement, Halt> {
         let recorded = self.write.measurement().map_err(measurement_error)?;
-        Ok(VectorWriteMeasurement::from_exact_parts(
+        Ok(recording::WriteMeasurement::from_exact_parts(
             recorded
                 .operations()
                 .saturating_add(self.nodes.operations())
@@ -3500,8 +3501,8 @@ impl<D: Distance> WriteBatch<'_, D> {
     /// for a source row names the row instead ([`Self::for_row`]).
     fn admit(
         &self,
-        plan: PlannedVectorMutation,
-        cumulative: VectorWriteMeasurement,
+        plan: recording::PlannedWrites,
+        cumulative: recording::WriteMeasurement,
         lifecycle: (u64, u64),
         entity_id: IndexEntityId,
     ) -> std::result::Result<u64, Halt> {
@@ -3560,7 +3561,7 @@ impl<D: Distance> WriteBatch<'_, D> {
                     .write
                     .plan_since(checkpoint)
                     .map_err(measurement_error)?;
-                let cumulative = self.cumulative(VectorWriteMeasurement::zero())?;
+                let cumulative = self.cumulative(recording::WriteMeasurement::zero())?;
                 let entity_id = IndexEntityId::new(self.graph.entity_id(change.source));
                 let bytes = self
                     .admit(plan, cumulative, (0, 0), entity_id)
@@ -3753,7 +3754,7 @@ impl<D: Distance> WriteBatch<'_, D> {
             {
                 return Ok(read);
             }
-            reading.admit(input_bytes, VectorWriteMeasurement::zero(), 0, 0, 0)?;
+            reading.admit(input_bytes, recording::WriteMeasurement::zero(), 0, 0, 0)?;
             read.position = node.map_or(read.position, |node| node + 1);
             read.rows.push(ReadRow {
                 key: row.key,
@@ -3769,7 +3770,7 @@ impl<D: Distance> WriteBatch<'_, D> {
     ///
     /// A node's rows depend on the graph and its vector alone and nothing
     /// unlinks while this runs, so the plans are the ones one thread makes.
-    fn plan(&self, read: &SourceRead) -> Result<Vec<PlannedVectorMutation>> {
+    fn plan(&self, read: &SourceRead) -> Result<Vec<recording::PlannedWrites>> {
         let nodes = read
             .rows
             .iter()
@@ -3869,7 +3870,7 @@ impl<D: Distance> WriteBatch<'_, D> {
             let bytes = self
                 .admit(plan, cumulative, lifecycle, entity_id)
                 .map_err(|halt| Self::for_row(halt, row.key, entity_id))?;
-            self.nodes = VectorWriteMeasurement::from_exact_parts(
+            self.nodes = recording::WriteMeasurement::from_exact_parts(
                 self.nodes.operations().saturating_add(planned.operations()),
                 self.nodes
                     .encoded_bytes()
@@ -3907,7 +3908,7 @@ impl<D: Distance> WriteBatch<'_, D> {
             .write
             .plan_since(checkpoint)
             .map_err(measurement_error)?;
-        let cumulative = self.cumulative(VectorWriteMeasurement::zero())?;
+        let cumulative = self.cumulative(recording::WriteMeasurement::zero())?;
         let bytes = self.admit(plan, cumulative, (0, 0), IndexEntityId::initial())?;
         self.accounting.admit_vector_writes(cumulative, bytes);
         Ok(())
@@ -3986,7 +3987,7 @@ async fn write_step<D: Distance>(
         target,
         planning: &planning,
         write: recorder.bind(&planning),
-        nodes: VectorWriteMeasurement::zero(),
+        nodes: recording::WriteMeasurement::zero(),
         graph,
         journal,
         accounting: VectorBatchAccounting::new(progress.counters, step.limits),

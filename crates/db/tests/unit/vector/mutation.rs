@@ -18,7 +18,8 @@ use crate::encoding::v2::keys::indexes::vector::{
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use crate::search::vector::{self, test_support, VectorIndexConfig, VectorWriteMeasurement};
+use crate::search::vector::{self, test_support, VectorIndexConfig};
+use crate::transaction::recording;
 
 /// Builds one canonical present row for concise transition fixtures.
 fn neighbors(owner: NodeId, nodes: Vec<NodeId>) -> NeighborRowValue {
@@ -116,7 +117,7 @@ async fn run_clean_row_transition_contract(db: &Db) {
     .unwrap();
     assert_eq!(
         measured.measurement().unwrap(),
-        VectorWriteMeasurement::zero()
+        recording::WriteMeasurement::zero()
     );
     txn.rollback();
 }
@@ -770,7 +771,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut insert_reached_success = false;
     for successful_writes in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -788,7 +789,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut insert_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -808,7 +809,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut descent_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -825,7 +826,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut delete_reached_success = false;
     for successful_writes in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -842,7 +843,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut delete_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -861,7 +862,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut cached_item_delete_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );
@@ -1435,7 +1436,7 @@ async fn run_build_session_flush_recovery_contract<D: Distance>() {
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
+    let measured = MeasuredVectorTransaction::with_hooks(
         &transaction,
         crate::search::vector::seam::VectorSeam::armed(),
     );

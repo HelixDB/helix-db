@@ -2147,7 +2147,7 @@ mod tests {
     async fn failed_neighbor_flush_retains_dirty_state_for_exact_retry() {
         let db = test_inner_db("failed_neighbor_flush_retries_exactly").await;
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(
+        let measured = MeasuredVectorTransaction::with_hooks(
             &txn,
             crate::search::vector::seam::VectorSeam::armed(),
         );

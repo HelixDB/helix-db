@@ -2157,6 +2157,91 @@ async fn publication_fences_resolve_once_applied_before_the_wal_is_durable() {
     fixture.db.close().await.unwrap();
 }
 
+/// The publisher records its acknowledgement in the shared search views
+/// only once its cache fences resolved, so a search that sees the
+/// acknowledgement can no longer be served the rows it replaced.
+#[tokio::test]
+async fn publication_records_its_acknowledgement_only_after_its_fences_resolve() {
+    let fixture = FencedPublication::open("publish-fence-before-queue").await;
+    let shared = Arc::clone(fixture.db.index_queue_store().shared());
+    let fence = Arc::clone(
+        fixture
+            .db
+            .vector_cache_registry()
+            .resident_guard_for(&fixture.handle)
+            .expect("the Active generation is hydrated")
+            .pending_dirty(),
+    );
+    // Resolving a fence that may have applied takes the publication lock,
+    // so holding it stops the commit right after its fences start resolving.
+    let publication = fence.lock_publish().await;
+    let before = fixture.db.inner_db().snapshot().unwrap().seq();
+    fixture.gate.hold();
+    let mut publishing = Box::pin(publisher(&fixture.db).publish_once(fixture.target));
+    let applied = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut publishing => panic!("a held WAL upload cannot finish: {outcome:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            let applied = fixture.db.inner_db().snapshot().unwrap().seq();
+            if applied > before {
+                break applied;
+            }
+        }
+    })
+    .await
+    .expect("the publication batch applies while its WAL upload is held");
+    // Lets the commit task run as far as it can.
+    for _ in 0..20 {
+        assert!(
+            futures::poll!(publishing.as_mut()).is_pending(),
+            "a held WAL upload cannot finish"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        fixture.commit_pending(),
+        "the held publication lock keeps the fence pending"
+    );
+    assert!(
+        futures::FutureExt::now_or_never(shared.plan(fixture.target, applied)).is_none(),
+        "a search still waits for the acknowledgement while the fence is pending"
+    );
+
+    drop(publication);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut publishing => panic!("a held WAL upload cannot finish: {outcome:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            if futures::FutureExt::now_or_never(shared.plan(fixture.target, applied)).is_some() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the acknowledgement is recorded while the WAL upload is still held");
+    assert!(
+        !fixture.commit_pending(),
+        "the fence resolved before the acknowledgement was recorded"
+    );
+    fixture.assert_only_moved_evicted().await;
+
+    fixture.gate.release();
+    assert_eq!(
+        publishing.await.unwrap(),
+        PublicationOutcome::Published {
+            operations: 1,
+            entities: 1
+        }
+    );
+    fixture.db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_publication_conflict_retries_without_evicting_the_resident_store() {
     let fixture = FencedPublication::open("publish-fence-conflict").await;

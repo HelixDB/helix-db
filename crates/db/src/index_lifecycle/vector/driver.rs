@@ -54,12 +54,12 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
-    self, shrink_off_executor, Distance, MeasuredVectorTransaction, PlannedVectorMutation,
+    self, shrink_off_executor, Distance, MeasuredVectorTransaction,
     ValidatedVectorBuildGenerationHandle, ValidatedVectorCleanupAuthority,
     ValidatedVectorGenerationHandle, VectorBuildSession, VectorBuildSessionStats,
-    VectorCleanupFrom, VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteMeasurement,
-    VectorWriteRecorder,
+    VectorCleanupFrom, VectorCleanupRow, VectorIndex, VectorIndexConfig, VectorWriteRecorder,
 };
+use crate::transaction::recording;
 
 use super::seam::VectorDriverSeam;
 #[cfg(test)]
@@ -319,7 +319,7 @@ impl VectorPlanningCheckpoint {
 /// foreground mutations of a building index enqueue their operations for that
 /// generation, and queue publication defers a `Building` generation without
 /// touching its rows until activation. The planning/apply contract of
-/// [`crate::search::vector::PlannedVectorMutation::apply_to`] relies on the same
+/// [`crate::transaction::recording::PlannedWrites::apply_to`] relies on the same
 /// exclusivity. A build session is retained only through
 /// [`CommittedStepState`], which the outbox releases after the step that
 /// produced it committed. Every later commit that writes the generation's rows
@@ -2163,7 +2163,7 @@ async fn delete_simhash_directory(
     entity_kind: IndexElementKind,
     counters: OperationCounters,
     limits: SearchIndexBatchLimits,
-) -> Result<(PhysicalCleanupOutcome, VectorWriteMeasurement)> {
+) -> Result<(PhysicalCleanupOutcome, recording::WriteMeasurement)> {
     let mut scan = vector::VectorRows::new(transaction, keyspace)
         .simhash_directory_cleanup_scan()
         .await?;
@@ -2197,7 +2197,7 @@ async fn delete_simhash_directory(
                             .get()
                             .min(limits.max_output_bytes().get()),
                     }),
-                    VectorWriteMeasurement::zero(),
+                    recording::WriteMeasurement::zero(),
                 ));
             }
             namespace_empty = false;
@@ -2520,7 +2520,11 @@ async fn delete_delta_and_applied_rows(
             let input_bytes = source_row::input_bytes(&row.key, &row.value);
             let output_bytes = row.key.len() as u64;
             if !accounting.can_admit_input(input_bytes)
-                || !accounting.can_admit_output(VectorWriteMeasurement::zero(), 1, output_bytes)
+                || !accounting.can_admit_output(
+                    recording::WriteMeasurement::zero(),
+                    1,
+                    output_bytes,
+                )
             {
                 if accounting.is_empty() {
                     let entity = if *kind == RecordKind::BuildDelta {
@@ -2546,7 +2550,7 @@ async fn delete_delta_and_applied_rows(
             transaction.delete(&row.key)?;
             accounting.admit(
                 input_bytes,
-                VectorWriteMeasurement::zero(),
+                recording::WriteMeasurement::zero(),
                 0,
                 1,
                 output_bytes,
@@ -2643,7 +2647,7 @@ impl VectorStepResult {
 
     fn vector_writes(
         result: IndexOperationStepResult,
-        measurement: VectorWriteMeasurement,
+        measurement: recording::WriteMeasurement,
     ) -> Self {
         Self {
             result,
@@ -3924,7 +3928,7 @@ pub(super) async fn plan_and_apply<D: Distance>(
             reclaimed
         }
     };
-    let plan: PlannedVectorMutation = planning_write
+    let plan: recording::PlannedWrites = planning_write
         .plan_since(checkpoint)
         .map_err(measurement_error)?;
     let entity_vector = plan.measurement();
@@ -4397,7 +4401,11 @@ async fn validate_descriptor<D: Distance>(
             }
             let output_bytes = row.key.len() as u64;
             if !accounting.can_admit_input(input_bytes)
-                || !accounting.can_admit_output(VectorWriteMeasurement::zero(), 1, output_bytes)
+                || !accounting.can_admit_output(
+                    recording::WriteMeasurement::zero(),
+                    1,
+                    output_bytes,
+                )
             {
                 if accounting.is_empty() {
                     return Ok(IndexOperationStepResult::Blocked(
@@ -4418,7 +4426,7 @@ async fn validate_descriptor<D: Distance>(
             transaction.delete(&row.key)?;
             accounting.admit(
                 input_bytes,
-                VectorWriteMeasurement::zero(),
+                recording::WriteMeasurement::zero(),
                 0,
                 1,
                 output_bytes,
@@ -4508,7 +4516,7 @@ async fn validate_mappings_or_finish<D: Distance>(
                         ),
                     )
                     .await?;
-                let plan: PlannedVectorMutation = planning_write
+                let plan: recording::PlannedWrites = planning_write
                     .plan_since(checkpoint)
                     .map_err(measurement_error)?;
                 let writes = plan.measurement();
@@ -4589,7 +4597,7 @@ async fn validate_mappings_or_finish<D: Distance>(
             mapping.partition.as_partition(),
         )
         .await?;
-        accounting.admit(input_bytes, VectorWriteMeasurement::zero(), 0, 0, 0)?;
+        accounting.admit(input_bytes, recording::WriteMeasurement::zero(), 0, 0, 0)?;
         next_cursor = Some(IndexCursor::try_new(row.key).map_err(operation_error)?);
     }
     if !accounting.can_read_another() {
@@ -4968,7 +4976,7 @@ fn progressed_build(stage: VectorBuildStage) -> IndexOperationStepResult {
 pub(super) enum EntityPlanOutcome {
     /// The plan was applied to the target transaction.
     Admitted {
-        vector_writes: VectorWriteMeasurement,
+        vector_writes: recording::WriteMeasurement,
         single_vector_output_bytes: u64,
         lifecycle_operations: u64,
         lifecycle_bytes: u64,
@@ -4987,7 +4995,7 @@ pub(super) struct VectorBatchAccounting {
     limits: SearchIndexBatchLimits,
     entities: usize,
     input_bytes: u64,
-    vector_writes: VectorWriteMeasurement,
+    vector_writes: recording::WriteMeasurement,
     max_single_vector_output_bytes: u64,
     lifecycle_operations: u64,
     lifecycle_bytes: u64,
@@ -5001,7 +5009,7 @@ impl VectorBatchAccounting {
             limits,
             entities: 0,
             input_bytes: 0,
-            vector_writes: VectorWriteMeasurement::zero(),
+            vector_writes: recording::WriteMeasurement::zero(),
             max_single_vector_output_bytes: 0,
             lifecycle_operations: 0,
             lifecycle_bytes: 0,
@@ -5053,7 +5061,7 @@ impl VectorBatchAccounting {
 
     fn can_admit_output(
         &self,
-        cumulative_vector: VectorWriteMeasurement,
+        cumulative_vector: recording::WriteMeasurement,
         lifecycle_operations: u64,
         lifecycle_bytes: u64,
     ) -> bool {
@@ -5095,7 +5103,7 @@ impl VectorBatchAccounting {
     pub(super) fn admit(
         &mut self,
         input_bytes: u64,
-        cumulative_vector: VectorWriteMeasurement,
+        cumulative_vector: recording::WriteMeasurement,
         single_vector_output_bytes: u64,
         lifecycle_operations: u64,
         lifecycle_bytes: u64,
@@ -5122,7 +5130,7 @@ impl VectorBatchAccounting {
     /// Records vector writes no source entity of the batch accounts for.
     fn admit_vector_writes(
         &mut self,
-        cumulative_vector: VectorWriteMeasurement,
+        cumulative_vector: recording::WriteMeasurement,
         single_vector_output_bytes: u64,
     ) {
         self.vector_writes = cumulative_vector;
@@ -5287,10 +5295,22 @@ mod tests {
         let limits = SearchIndexBackfillLimits::default().batch();
         let mut accounting = VectorBatchAccounting::new(OperationCounters::default(), limits);
         accounting
-            .admit(10, VectorWriteMeasurement::for_test(2, 20), 20, 1, 5)
+            .admit(
+                10,
+                recording::WriteMeasurement::from_exact_parts(2, 20),
+                20,
+                1,
+                5,
+            )
             .unwrap();
         accounting
-            .admit(10, VectorWriteMeasurement::for_test(2, 14), 8, 1, 5)
+            .admit(
+                10,
+                recording::WriteMeasurement::from_exact_parts(2, 14),
+                8,
+                1,
+                5,
+            )
             .unwrap();
 
         let counters = accounting.finish().unwrap();

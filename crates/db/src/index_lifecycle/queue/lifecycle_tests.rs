@@ -3955,7 +3955,7 @@ async fn a_retry_or_abort_committed_after_a_blocker_repair_reserves_fails_the_re
             }
         }
         reservation.begin_commit();
-        let error = crate::index_lifecycle::queue::shared::commit_recorded(
+        let error = crate::transaction::applied::commit(
             transaction,
             db.index_queue_store().shared().begin_commit(changes),
         )

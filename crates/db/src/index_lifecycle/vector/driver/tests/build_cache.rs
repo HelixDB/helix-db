@@ -753,7 +753,7 @@ async fn queued_writes_to_a_building_generation_leave_the_retained_session_sound
             &operations,
         )
         .expect("fixture operations stage");
-    queue::shared::commit_recorded(transaction, store.shared().begin_commit(changes))
+    crate::transaction::applied::commit(transaction, store.shared().begin_commit(changes))
         .await
         .expect("fixture operations commit");
 
@@ -2493,7 +2493,7 @@ async fn publication_shares_the_planning_budget_with_a_retained_build() {
             &operations,
         )
         .expect("fixture operation stages");
-    queue::shared::commit_recorded(transaction, store.shared().begin_commit(changes))
+    crate::transaction::applied::commit(transaction, store.shared().begin_commit(changes))
         .await
         .expect("fixture operations commit");
     let publisher = publication::QueuePublisher::new(

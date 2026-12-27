@@ -10,8 +10,8 @@ use slatedb::{config, DbReadOps};
 // unadmitted future before dispatch. Explicit boxed signatures let admission run
 // synchronously at the storage trait boundary, before its first allocation.
 macro_rules! read_ops {
-    ($target:ty) => {
-        impl DbReadOps for $target {
+    ([$($generics:tt)*] $target:ty) => {
+        impl<$($generics)*> DbReadOps for $target {
             fn get<'life0, 'async_trait, K>(
                 &'life0 self,
                 key: K,
@@ -242,6 +242,6 @@ macro_rules! read_ops {
         }
     };
 }
-read_ops!(Owned);
-read_ops!(View<'_>);
-read_ops!(crate::search::vector::MeasuredVectorTransaction<'_>);
+read_ops!([] Owned);
+read_ops!([] View<'_>);
+read_ops!([H: super::recording::Hooks] super::recording::Recording<'_, H>);

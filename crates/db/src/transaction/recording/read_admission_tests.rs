@@ -1,4 +1,6 @@
 use super::*;
+use crate::search::vector::seam::VectorSeam;
+use crate::search::vector::{MeasuredVectorTransaction, VectorWriteRecorder};
 use crate::{
     encoding::v2::{keys::scope::DataScope, values::property::Property},
     index_lifecycle::graph_mutation::{CanonicalPropertyRow, GraphEntity},
@@ -20,7 +22,7 @@ async fn native_read_frames_reserve_before_first_poll() {
         )
         .await
         .unwrap();
-        let measured = MeasuredVectorTransaction::with_seam(&transaction, VectorSeam::armed());
+        let measured = MeasuredVectorTransaction::with_hooks(&transaction, VectorSeam::armed());
         measured.fail_read_after(0);
         let key = GraphEntity::node(1).property_key(DataScope::LegacyUnscoped);
         fn check<F>(budget: &query_resources::Budget, admitted: bool, create: impl FnOnce() -> F) {
@@ -54,7 +56,7 @@ async fn native_read_frames_reserve_before_first_poll() {
         check(&budget, admitted, || {
             measured.scan_prefix_with_options(&key, .., &scan)
         });
-        assert_eq!(measured.recorder.seam.read_fault(), Some(0));
+        assert_eq!(measured.recorder.hooks.read_fault(), Some(0));
         drop(measured);
         drop(transaction);
         assert_eq!(budget.available(), 1024 * 1024);
@@ -75,7 +77,7 @@ async fn native_read_frames_reject_without_allocation() {
     )
     .await
     .unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(&transaction, VectorSeam::armed());
+    let measured = MeasuredVectorTransaction::with_hooks(&transaction, VectorSeam::armed());
     measured.fail_read_after(0);
     let occupied = budget.reserve(budget.available()).unwrap();
     let key = GraphEntity::node(1).property_key(DataScope::LegacyUnscoped);
@@ -105,7 +107,7 @@ async fn native_read_frames_reject_without_allocation() {
     check(|| measured.scan_with_options(.., &scan)).await;
     check(|| measured.scan_prefix(&key, ..)).await;
     check(|| measured.scan_prefix_with_options(&key, .., &scan)).await;
-    assert_eq!(measured.recorder.seam.read_fault(), Some(0));
+    assert_eq!(measured.recorder.hooks.read_fault(), Some(0));
     drop(occupied);
     let before = budget.available();
     assert!(measured
@@ -119,7 +121,7 @@ async fn native_read_frames_reject_without_allocation() {
         before,
         "failed hook must not register a dependency"
     );
-    assert_eq!(measured.recorder.seam.read_fault(), None);
+    assert_eq!(measured.recorder.hooks.read_fault(), None);
     assert!(measured.get(&key).await.unwrap().is_none());
     assert!(
         budget.available() < before,
@@ -148,7 +150,7 @@ async fn native_read_entries_preserve_values_and_invoke_one_hook_each() {
         )
         .await
         .unwrap();
-        let measured = VectorWriteRecorder::with_seam(VectorSeam::armed()).bind(&transaction);
+        let measured = VectorWriteRecorder::with_hooks(VectorSeam::armed()).bind(&transaction);
         measured
             .put_bytes(key.clone(), row.encoded().clone())
             .unwrap();
@@ -203,14 +205,14 @@ async fn native_read_entries_preserve_values_and_invoke_one_hook_each() {
             assert_eq!((&pair.key, &pair.value), (&key, row.encoded()));
             assert!(cursor.next().await.unwrap().is_none());
         }
-        assert_eq!(measured.recorder.seam.read_fault(), Some(0));
+        assert_eq!(measured.recorder.hooks.read_fault(), Some(0));
         assert!(measured
             .get(&key)
             .await
             .unwrap_err()
             .to_string()
             .contains("injected measured vector read failure"));
-        assert_eq!(measured.recorder.seam.read_fault(), None);
+        assert_eq!(measured.recorder.hooks.read_fault(), None);
         assert_eq!(
             measured.measurement().unwrap(),
             measurement,
@@ -239,10 +241,7 @@ async fn native_read_telemetry_counts_each_entry_once() {
     )
     .await
     .unwrap();
-    let measured = MeasuredVectorTransaction::with_seam(
-        &transaction,
-        crate::search::vector::seam::VectorSeam::armed(),
-    );
+    let measured = MeasuredVectorTransaction::with_hooks(&transaction, VectorSeam::armed());
     let key = GraphEntity::node(1).property_key(DataScope::LegacyUnscoped);
     let keys = [&key, &key];
     let read = config::ReadOptions::default();
