@@ -19,6 +19,7 @@ use super::*;
 use crate::config::{SearchIndexBackfillLimits, TextAnalyzerKind};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
+use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::legacy::vector::transaction_guard::{
     encode_active_txn_guard, LegacyVectorTxnGuardKey,
 };

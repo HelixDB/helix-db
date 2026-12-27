@@ -40,9 +40,7 @@ use crate::config::{
     IndexLifecycleScanTuning, SearchIndexBackfillLimits, SearchIndexBatchLimits,
     VectorBulkBuildTuning,
 };
-use crate::encoding::v2::keys::indexes::vector::{
-    VectorIndexMetadataKey, VectorKey, VectorStorageLane,
-};
+use crate::encoding::v2::keys::indexes::vector::{VectorIndexMetadataKey, VectorKey};
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::ManagedIndexKey as IndexKey;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
@@ -81,11 +79,11 @@ use crate::index_lifecycle::{
     IndexOperationBlocker, IndexOperationFamily, IndexOperationId, IndexOperationOutcome,
     IndexOperationProgress, IndexOperationRecord, IndexRecordV2, IndexV2MetadataValue,
     LegacyVectorDirectoryValidationProgress, LegacyVectorPhysicalReservation,
-    LegacyVectorValidationLane, LegacyVectorValidationProgress, NoCursorProgress,
-    OperationCounters, PhysicalGeneration, PrefixScanProgress, SourceScanProgress, StepGate,
-    TextPartition, ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition,
-    VectorBuildProgress, VectorBuildStage, VectorCleanupProgress, VectorPhysicalIdWatermark,
-    VectorPhysicalIndexId, VectorPhysicalLayout, VectorRoutingLayoutV2,
+    LegacyVectorValidationProgress, NoCursorProgress, OperationCounters, PhysicalGeneration,
+    PrefixScanProgress, SourceScanProgress, StepGate, TextPartition,
+    ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorBuildProgress,
+    VectorBuildStage, VectorCleanupProgress, VectorPhysicalIdWatermark, VectorPhysicalIndexId,
+    VectorPhysicalLayout, VectorRoutingLayoutV2,
 };
 use crate::transaction::Mutation;
 
@@ -3154,11 +3152,6 @@ async fn adopt_legacy<D: Distance>(
             "legacy vector adoption physical ID differs from its deterministic name",
         ));
     }
-    let lane = match progress.lane {
-        LegacyVectorValidationLane::Core => VectorStorageLane::Core,
-        LegacyVectorValidationLane::Hot => VectorStorageLane::Hot,
-        LegacyVectorValidationLane::Layer0 => VectorStorageLane::Layer0,
-    };
     let started = std::time::Instant::now();
     let legacy = VectorIndex::<D>::for_legacy_migration(legacy_name, scope);
     #[cfg(test)]
@@ -3169,7 +3162,7 @@ async fn adopt_legacy<D: Distance>(
         .validate_legacy_physical(
             transaction,
             vector::LegacyVectorValidationPass::new(
-                lane,
+                progress.lane,
                 match descriptor.routing_layout() {
                     VectorRoutingLayoutV2::LegacyHnsw => {
                         vector::LegacyVectorValidationMode::ReadOnly
@@ -5276,6 +5269,7 @@ mod tests {
     use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
     use crate::encoding::property::property_value::PropertyValue;
     use crate::encoding::property::Property;
+    use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
     use crate::encoding::v2::values::property::encode_properties;
     use crate::index_lifecycle::lifecycle::{
         create_legacy_vector_adoption_operation, drop_index_operation,
@@ -6468,7 +6462,7 @@ mod tests {
             read_operation(&db, scope, operation_id).await.progress(),
             IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                 VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                    lane: LegacyVectorValidationLane::Hot,
+                    lane: VectorStorageLane::Hot,
                     ..
                 })
             ))
@@ -6494,7 +6488,7 @@ mod tests {
             read_operation(&db, scope, operation_id).await.progress(),
             IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                 VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                    lane: LegacyVectorValidationLane::Layer0,
+                    lane: VectorStorageLane::Layer0,
                     ..
                 })
             ))

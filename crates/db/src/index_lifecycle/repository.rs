@@ -802,7 +802,7 @@ fn legacy_vector_physical_id(operation: &IndexOperationRecord) -> u64 {
 fn legacy_vector_cursor_is_valid(
     scope: DataScope,
     operation: &IndexOperationRecord,
-    lane: super::LegacyVectorValidationLane,
+    lane: VectorStorageLane,
     cursor: &[u8],
 ) -> bool {
     let Ok(GraphKey::Data {
@@ -812,14 +812,9 @@ fn legacy_vector_cursor_is_valid(
     else {
         return false;
     };
-    let expected_lane = match lane {
-        super::LegacyVectorValidationLane::Core => VectorStorageLane::Core,
-        super::LegacyVectorValidationLane::Hot => VectorStorageLane::Hot,
-        super::LegacyVectorValidationLane::Layer0 => VectorStorageLane::Layer0,
-    };
     cursor_scope == scope
         && key.index_id() == legacy_vector_physical_id(operation)
-        && key.storage_lane() == expected_lane
+        && key.storage_lane() == lane
         && !matches!(
             key,
             VectorKey::IndexPrefix(_)

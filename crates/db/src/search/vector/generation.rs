@@ -388,17 +388,10 @@ impl ValidatedVectorGenerationHandle {
         }
         let semantics = D::SEMANTICS;
         let metric = semantics.metric();
-        let codec = match semantics.codec() {
-            crate::encoding::v2::values::indexes::vector::ActiveVectorCodec::F32V1 => {
-                crate::index_lifecycle::ActiveVectorCodecV2::F32V1
-            }
-        };
         if metric != descriptor.metric()
-            || codec != descriptor.codec()
-            || crate::index_lifecycle::VectorScoreSemanticV2::from(semantics.score())
-                != descriptor.score_semantic()
-            || crate::index_lifecycle::CosineNormPolicyV2::from(semantics.cosine_norm())
-                != descriptor.cosine_norm_policy()
+            || semantics.codec() != descriptor.codec()
+            || semantics.score() != descriptor.score_semantic()
+            || semantics.cosine_norm() != descriptor.cosine_norm_policy()
         {
             return Err(VectorGenerationValidationError::MetricMismatch);
         }

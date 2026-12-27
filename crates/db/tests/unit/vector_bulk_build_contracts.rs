@@ -19,6 +19,7 @@ use super::*;
 use crate::config::{SearchIndexBackfillLimits, VectorIndexDefinition};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::Property;
+use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
 use crate::encoding::v2::values::property::encode_properties;
 use crate::index_lifecycle::lifecycle::drop_index_operation;
 use crate::index_lifecycle::outbox::{

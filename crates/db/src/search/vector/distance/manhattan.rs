@@ -36,7 +36,7 @@ impl Distance for Manhattan {
         metric: VectorDistanceMetric::Manhattan,
         codec: vector_values::ActiveVectorCodec::F32V1,
         score: vector_values::ActiveScoreSemantic::ManhattanF32V1,
-        cosine_norm: None,
+        cosine_norm: vector_values::CosineNormPolicyId::NotApplicable,
     };
 
     fn new_header(_vector: &UnalignedVector) -> Self::Header {

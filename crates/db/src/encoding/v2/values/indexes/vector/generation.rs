@@ -84,16 +84,20 @@ pub(crate) enum VectorEntityKind {
     Edge = 2,
 }
 
-/// Codec proven safe for active descriptor-bound reads and writes.
+/// Payload codec of a vector generation.
+///
+/// One of the three stored vector identities, with [`ActiveScoreSemantic`]
+/// and [`CosineNormPolicyId`]. Their stored bytes are written and read as
+/// literals in `encoding::v2::values::codec`, never taken from these types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ActiveVectorCodec {
+pub enum ActiveVectorCodec {
     /// Current byte-compatible `f32` payload codec.
     F32V1,
 }
 
-/// Score semantic proven available for current descriptor-bound execution.
+/// Exact score meaning of a vector generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ActiveScoreSemantic {
+pub enum ActiveScoreSemantic {
     /// Current `(1 - cosine) / 2` f32 score.
     CosineHalfF32V1,
     /// Current squared-Euclidean f32 score.
@@ -102,10 +106,11 @@ pub(crate) enum ActiveScoreSemantic {
     ManhattanF32V1,
 }
 
-/// Stable identity of the cosine norm and near-zero policy.
-#[repr(u8)]
+/// Cosine norm and near-zero policy of a vector generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CosineNormPolicyId {
+pub enum CosineNormPolicyId {
+    /// The metric does not consume a cosine norm.
+    NotApplicable,
     /// Reject zero norms and use overflow/underflow-safe scaled L2 norms.
-    RejectZeroScaledL2V1 = 1,
+    RejectZeroScaledL2V1,
 }
