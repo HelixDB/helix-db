@@ -100,12 +100,10 @@ impl VectorMemoryRuntime {
         }
     }
 
-    /// The descriptor-bound resident store registry.
     pub(crate) const fn registry(&self) -> &Arc<VectorCacheRegistry> {
         &self.registry
     }
 
-    /// The bounded SimHasher projection registry.
     pub(crate) const fn simhasher_registry(&self) -> &Arc<SimHasherRegistry> {
         &self.simhasher_registry
     }
@@ -316,7 +314,6 @@ impl VectorMemoryRuntime {
         }
     }
 
-    /// Which background tasks this runtime holds.
     #[cfg(test)]
     pub(crate) async fn started_tasks(&self) -> StartedTasks {
         match self.tasks.lock().await.as_ref() {

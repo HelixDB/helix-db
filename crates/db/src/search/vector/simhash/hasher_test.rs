@@ -176,7 +176,6 @@ fn test_f32_simhash_similar_vectors() {
     let hash1 = unaligned1.compute_simhash(&hasher).unwrap();
     let hash2 = unaligned2.compute_simhash(&hasher).unwrap();
 
-    // Similar vectors should have high collision count
     let collisions = hash1.collision_count(&hash2);
     assert!(
         collisions > 50,
@@ -198,7 +197,6 @@ fn test_f32_simhash_dissimilar_vectors() {
     let hash1 = unaligned1.compute_simhash(&hasher).unwrap();
     let hash2 = unaligned2.compute_simhash(&hasher).unwrap();
 
-    // Dissimilar vectors should have low collision count
     let collisions = hash1.collision_count(&hash2);
     assert!(
         collisions < 20,
@@ -209,7 +207,6 @@ fn test_f32_simhash_dissimilar_vectors() {
 
 #[test]
 fn test_simhash_filtering_performance() {
-    // Test that SimHash actually filters effectively
     let hasher = SimHasher::new(128);
     let threshold = crate::search::vector::simhash::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
 
@@ -217,7 +214,6 @@ fn test_simhash_filtering_performance() {
     let query_unaligned = UnalignedVector::from_slice(&query);
     let query_hash = query_unaligned.compute_simhash(&hasher).unwrap();
 
-    // Create similar and dissimilar vectors
     let mut similar = vec![1.0; 128];
     for value in similar.iter_mut().take(5) {
         *value = 0.9; // Slightly different
@@ -231,13 +227,11 @@ fn test_simhash_filtering_performance() {
     let similar_hash = similar_unaligned.compute_simhash(&hasher).unwrap();
     let dissimilar_hash = dissimilar_unaligned.compute_simhash(&hasher).unwrap();
 
-    // Similar vector should pass threshold
     assert!(
         similar_hash.passes_threshold(&query_hash, threshold),
         "Similar vector should pass SimHash threshold"
     );
 
-    // Dissimilar vector should NOT pass threshold
     assert!(
         !dissimilar_hash.passes_threshold(&query_hash, threshold),
         "Dissimilar vector should NOT pass SimHash threshold"
@@ -278,16 +272,13 @@ fn test_zero_vector_simhash() {
 
 #[test]
 fn test_simhash_collision_count() {
-    // Test identical hashes
     let hash1 = SimHash::from_bits(0xAAAA_AAAA_AAAA_AAAAu64);
     let hash2 = SimHash::from_bits(0xAAAA_AAAA_AAAA_AAAAu64);
     assert_eq!(hash1.collision_count(&hash2), 64);
 
-    // Test completely opposite hashes
     let hash3 = SimHash::from_bits(0x5555_5555_5555_5555u64); // Inverted pattern
     assert_eq!(hash1.collision_count(&hash3), 0);
 
-    // Test partially matching
     let hash4 = SimHash::from_bits(0xAAAA_AAAA_0000_0000u64); // Upper 32 match, lower 32 differ
     let collision_count = hash1.collision_count(&hash4);
     // Upper 32 bits match completely (32 matches)
@@ -298,16 +289,13 @@ fn test_simhash_collision_count() {
 
 #[test]
 fn test_simhash_hamming_distance() {
-    // Test identical hashes
     let hash1 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFFu64);
     let hash2 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFFu64);
     assert_eq!(hash1.hamming_distance(&hash2), 0);
 
-    // Test completely opposite hashes
     let hash3 = SimHash::from_bits(0x0000_0000_0000_0000u64);
     assert_eq!(hash1.hamming_distance(&hash3), 64);
 
-    // Test one bit different
     let hash4 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFEu64);
     assert_eq!(hash1.hamming_distance(&hash4), 1);
 }
@@ -319,12 +307,9 @@ fn test_simhash_threshold() {
     // Lower 4 bits cleared (60 bits match)
     let hash2 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFF0u64);
 
-    // 60 bits match, should pass threshold of 60
     assert!(hash1.passes_threshold(&hash2, 60));
-    // Should not pass threshold of 61
     assert!(!hash1.passes_threshold(&hash2, 61));
 
-    // Test with lower threshold
     assert!(hash1.passes_threshold(&hash2, 50));
 }
 
@@ -383,7 +368,6 @@ fn test_simhasher_similar_vectors() {
     let hash1 = hasher.hash_from_slice(&vector1).unwrap();
     let hash2 = hasher.hash_from_slice(&vector2).unwrap();
 
-    // Similar vectors should have high collision count
     let collisions = hash1.collision_count(&hash2);
     assert!(
         collisions > 40,
@@ -402,7 +386,6 @@ fn test_simhasher_dissimilar_vectors() {
     let hash1 = hasher.hash_from_slice(&vector1).unwrap();
     let hash2 = hasher.hash_from_slice(&vector2).unwrap();
 
-    // Opposite vectors should have low collision count
     let collisions = hash1.collision_count(&hash2);
     assert!(
         collisions < 20,

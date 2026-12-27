@@ -23,22 +23,18 @@ pub struct ActiveVectorSemantics {
 }
 
 impl ActiveVectorSemantics {
-    /// Return the metric.
     pub(crate) const fn metric(self) -> VectorDistanceMetric {
         self.metric
     }
 
-    /// Return the active payload codec identity.
     pub(crate) const fn codec(self) -> ActiveVectorCodec {
         self.codec
     }
 
-    /// Return the exact score semantic.
     pub(crate) const fn score(self) -> ActiveScoreSemantic {
         self.score
     }
 
-    /// Return the cosine norm policy.
     pub(crate) const fn cosine_norm(self) -> CosineNormPolicyId {
         self.cosine_norm
     }

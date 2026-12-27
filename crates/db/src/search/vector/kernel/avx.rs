@@ -3,6 +3,9 @@ use std::ptr::read_unaligned;
 
 use crate::search::vector::{dimension::SameDimensionPair, unaligned_vector};
 
+/// # Safety
+///
+/// The CPU must support AVX.
 #[target_feature(enable = "avx")]
 unsafe fn hsum256_ps_avx(x: __m256) -> f32 {
     let x128: __m128 = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
@@ -11,21 +14,24 @@ unsafe fn hsum256_ps_avx(x: __m256) -> f32 {
     _mm_cvtss_f32(x32)
 }
 
+/// # Safety
+///
+/// The CPU must support AVX.
 #[target_feature(enable = "avx")]
 unsafe fn hsum256_pd_avx(x: __m256d) -> f64 {
     let x128: __m128d = _mm_add_pd(_mm256_extractf128_pd(x, 1), _mm256_castpd256_pd128(x));
     _mm_cvtsd_f64(_mm_add_sd(x128, _mm_unpackhi_pd(x128, x128)))
 }
 
+/// # Safety
+///
+/// The CPU must support AVX.
 #[target_feature(enable = "avx")]
 pub(crate) unsafe fn euclid_similarity_avx(pair: SameDimensionPair<'_>) -> f32 {
-    // The pair proves that both pointers cover the same non-zero number of f32 values.
-    // Loop bounds keep all pointer arithmetic in range, and the loads accept unaligned data.
-    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
-
     // SAFETY: The pair proves both pointers cover the same non-zero number of f32 values.
     // The caller guarantees AVX support, the loads accept unaligned data, and the loop bounds
-    // keep every pointer operation in range.
+    // keep every pointer operation in range. Unaligned loads:
+    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
     unsafe {
         let n = pair.dimension().get();
         let m = n - (n % 32);
@@ -72,15 +78,15 @@ pub(crate) unsafe fn euclid_similarity_avx(pair: SameDimensionPair<'_>) -> f32 {
     }
 }
 
+/// # Safety
+///
+/// The CPU must support AVX.
 #[target_feature(enable = "avx")]
 pub(crate) unsafe fn dot_similarity_avx(pair: SameDimensionPair<'_>) -> f32 {
-    // The pair proves that both pointers cover the same non-zero number of f32 values.
-    // Loop bounds keep all pointer arithmetic in range, and the loads accept unaligned data.
-    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
-
     // SAFETY: The pair proves both pointers cover the same non-zero number of f32 values.
     // The caller guarantees AVX support, the loads accept unaligned data, and the loop bounds
-    // keep every pointer operation in range.
+    // keep every pointer operation in range. Unaligned loads:
+    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
     unsafe {
         let n = pair.dimension().get();
         let m = n - (n % 32);
@@ -129,16 +135,16 @@ pub(crate) unsafe fn dot_similarity_avx(pair: SameDimensionPair<'_>) -> f32 {
     }
 }
 
+/// # Safety
+///
+/// The CPU must support AVX and FMA.
 #[target_feature(enable = "avx")]
 #[target_feature(enable = "fma")]
 pub(crate) unsafe fn euclid_similarity_avx_fma(pair: SameDimensionPair<'_>) -> f32 {
-    // The pair proves that both pointers cover the same non-zero number of f32 values.
-    // Loop bounds keep all pointer arithmetic in range, and the loads accept unaligned data.
-    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
-
     // SAFETY: The pair proves both pointers cover the same non-zero number of f32 values.
     // The caller guarantees AVX and FMA support, the loads accept unaligned data, and the loop
-    // bounds keep every pointer operation in range.
+    // bounds keep every pointer operation in range. Unaligned loads:
+    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
     unsafe {
         let n = pair.dimension().get();
         let m = n - (n % 32);
@@ -185,16 +191,16 @@ pub(crate) unsafe fn euclid_similarity_avx_fma(pair: SameDimensionPair<'_>) -> f
     }
 }
 
+/// # Safety
+///
+/// The CPU must support AVX and FMA.
 #[target_feature(enable = "avx")]
 #[target_feature(enable = "fma")]
 pub(crate) unsafe fn dot_similarity_avx_fma(pair: SameDimensionPair<'_>) -> f32 {
-    // The pair proves that both pointers cover the same non-zero number of f32 values.
-    // Loop bounds keep all pointer arithmetic in range, and the loads accept unaligned data.
-    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
-
     // SAFETY: The pair proves both pointers cover the same non-zero number of f32 values.
     // The caller guarantees AVX and FMA support, the loads accept unaligned data, and the loop
-    // bounds keep every pointer operation in range.
+    // bounds keep every pointer operation in range. Unaligned loads:
+    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_loadu_ps&ig_expand=4134>
     unsafe {
         let n = pair.dimension().get();
         let m = n - (n % 32);
@@ -248,6 +254,10 @@ pub(crate) unsafe fn dot_similarity_avx_fma(pair: SameDimensionPair<'_>) -> f32 
 ///
 /// Each square is exact in f64, so the separate multiply never rounds and this
 /// kernel returns the same bits as [`squared_norm_avx_fma`].
+///
+/// # Safety
+///
+/// The CPU must support AVX.
 #[target_feature(enable = "avx")]
 pub(crate) unsafe fn squared_norm_avx(vector: &unaligned_vector::UnalignedVector) -> f64 {
     // SAFETY: The view holds exactly `n` f32 values. The caller guarantees AVX support,
@@ -285,6 +295,10 @@ pub(crate) unsafe fn squared_norm_avx(vector: &unaligned_vector::UnalignedVector
 }
 
 /// Sum of squares in f64 with FMA; same layout and result as [`squared_norm_avx`].
+///
+/// # Safety
+///
+/// The CPU must support AVX and FMA.
 #[target_feature(enable = "avx")]
 #[target_feature(enable = "fma")]
 pub(crate) unsafe fn squared_norm_avx_fma(vector: &unaligned_vector::UnalignedVector) -> f64 {
@@ -358,24 +372,24 @@ mod tests {
         let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
 
         let euclid_simd = if is_x86_feature_detected!("fma") {
+            // SAFETY: AVX was detected above and FMA on this branch.
             unsafe { euclid_similarity_avx_fma(pair) }
         } else {
+            // SAFETY: the test returned early unless AVX was detected.
             unsafe { euclid_similarity_avx(pair) }
         };
         let euclid = euclidean_distance_non_optimized(&v1, &v2);
         assert_eq!(euclid_simd, euclid);
 
         let dot_simd = if is_x86_feature_detected!("fma") {
+            // SAFETY: AVX was detected above and FMA on this branch.
             unsafe { dot_similarity_avx_fma(pair) }
         } else {
+            // SAFETY: the test returned early unless AVX was detected.
             unsafe { dot_similarity_avx(pair) }
         };
         let dot = dot_product_non_optimized(&v1, &v2);
         assert_eq!(dot_simd, dot);
-
-        // let cosine_simd = unsafe { cosine_preprocess_avx(v1.clone()) };
-        // let cosine = cosine_preprocess(v1);
-        // assert_eq!(cosine_simd, cosine);
     }
 
     /// The fixed vectors above are small integers, so every intermediate is
@@ -417,6 +431,7 @@ mod tests {
             let scale = dot_scale(&left_values, &right_values);
 
             assert_agrees(
+                // SAFETY: the test returned early unless AVX was detected.
                 unsafe { euclid_similarity_avx(pair) },
                 euclid_scalar,
                 euclid_scalar,
@@ -424,6 +439,7 @@ mod tests {
                 dimension,
             );
             assert_agrees(
+                // SAFETY: the test returned early unless AVX was detected.
                 unsafe { dot_similarity_avx(pair) },
                 dot_scalar,
                 scale,
@@ -433,6 +449,7 @@ mod tests {
 
             if has_fma {
                 assert_agrees(
+                    // SAFETY: AVX was detected above and FMA (`has_fma`) on this branch.
                     unsafe { euclid_similarity_avx_fma(pair) },
                     euclid_scalar,
                     euclid_scalar,
@@ -440,6 +457,7 @@ mod tests {
                     dimension,
                 );
                 assert_agrees(
+                    // SAFETY: AVX was detected above and FMA (`has_fma`) on this branch.
                     unsafe { dot_similarity_avx_fma(pair) },
                     dot_scalar,
                     scale,
@@ -461,6 +479,7 @@ mod tests {
             return;
         }
         assert_squared_norm_kernel(
+            // SAFETY: the test returned early unless AVX was detected.
             |vector| unsafe { squared_norm_avx(vector) },
             "avx squared norm",
         );
@@ -468,6 +487,7 @@ mod tests {
             return;
         }
         assert_squared_norm_kernel(
+            // SAFETY: the test returned early unless AVX and FMA were detected.
             |vector| unsafe { squared_norm_avx_fma(vector) },
             "avx+fma squared norm",
         );
@@ -476,7 +496,9 @@ mod tests {
             let values = rng.vector(dimension);
             let vector = UnalignedVector::from_slice(&values);
             assert_eq!(
+                // SAFETY: the test returned early unless AVX and FMA were detected.
                 unsafe { squared_norm_avx(&vector) }.to_bits(),
+                // SAFETY: as above.
                 unsafe { squared_norm_avx_fma(&vector) }.to_bits(),
                 "avx variants at {dimension} dimensions"
             );

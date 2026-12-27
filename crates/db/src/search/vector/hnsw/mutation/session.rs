@@ -728,7 +728,6 @@ impl<D: Distance> VectorBuildSession<D> {
         }
     }
 
-    /// Returns whether any neighbor row still awaits a flush.
     pub(crate) fn has_dirty_neighbors(&self) -> bool {
         !self.dirty.is_empty()
     }
@@ -1226,7 +1225,6 @@ struct SessionEvictionOrder {
     identity: VectorGenerationIdentity,
 }
 
-/// Returns the row keyspace of one build-session namespace.
 pub(super) fn session_keyspace(identity: &VectorGenerationIdentity) -> VectorRowKeyspace {
     VectorRowKeyspace::from_allocated(
         identity.physical_name().to_string(),

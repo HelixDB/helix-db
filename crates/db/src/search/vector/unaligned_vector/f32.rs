@@ -34,7 +34,6 @@ impl UnalignedVector {
         Self::from_bytes(cast_slice(slice)).unwrap()
     }
 
-    /// Creates an owned unaligned vector from a `Vec<f32>`.
     pub fn from_vec(vec: Vec<f32>) -> Cow<'static, UnalignedVector> {
         let bytes = vec.into_iter().flat_map(|f| f.to_ne_bytes()).collect();
         Cow::Owned(bytes)

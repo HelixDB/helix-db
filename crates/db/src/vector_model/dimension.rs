@@ -64,8 +64,9 @@ pub enum VectorDimensionError {
 
 /// A vector whose length is not the dimension it was checked against.
 ///
-/// Every vector length check reports this one type, and the errors that can
-/// carry a length failure hold it.
+/// Vector, item and search length checks report this one type, and the errors
+/// that can carry a length failure hold it. `SimHasher` keeps its own
+/// `SimHashError::DimensionMismatch`, which callers convert.
 ///
 /// ```
 /// use db::search::vector::unaligned_vector::UnalignedVector;

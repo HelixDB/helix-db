@@ -112,7 +112,6 @@ pub(crate) enum VectorIndexState {
     Populated {
         /// Entry point used to begin HNSW traversal.
         entry_point: u64,
-        /// Maximum populated HNSW layer.
         max_layer: u16,
     },
 }
@@ -154,7 +153,6 @@ impl ProvenVectorMetadata {
         &self.metadata
     }
 
-    /// The graph state the stored row describes.
     pub(crate) fn state(&self) -> VectorIndexState {
         self.state
     }
@@ -233,15 +231,14 @@ impl VectorIndexConfig {
             ef_construction: 200,
             ml: parameters::default_ml_for_m(m),
             simhash_threshold,
-            // Paper uses ρ=0.8 for NVMe. Lower default (0.3) reduces S3 GETs;
-            // adaptive_sampling_ratio() dynamically boosts when frontier is promising.
+            // The paper's ρ=0.8 for NVMe; `adaptive_sampling_ratio` in `hnsw::policy`
+            // raises it when the frontier is promising.
             sampling_ratio: 0.8,
             adaptive_enabled: true,
             adaptive_failure_prob: 0.1,
         }
     }
 
-    /// Set HNSW M parameter
     pub(crate) fn with_m(mut self, m: usize) -> Self {
         self.m = m;
         self.ml = parameters::default_ml_for_m(m);
@@ -265,7 +262,6 @@ impl VectorIndexConfig {
         self
     }
 
-    /// Set HNSW ef_construction parameter
     pub(crate) fn with_ef_construction(mut self, ef_construction: usize) -> Self {
         self.ef_construction = ef_construction;
         self
@@ -298,7 +294,6 @@ impl VectorIndexConfig {
 }
 
 impl VectorIndexMetadata {
-    /// Create new metadata from config
     pub(crate) fn new(config: VectorIndexConfig) -> Self {
         Self {
             config,

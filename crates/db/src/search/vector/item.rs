@@ -13,9 +13,7 @@ use crate::vector_model::VectorItemDecodeError;
 /// An item node which corresponds to the vector inputed
 /// by the user and the distance header.
 pub struct Item<'a, D: Distance> {
-    /// The header of this item.
     pub header: D::Header,
-    /// The vector of this item.
     pub vector: Cow<'a, UnalignedVector>,
 }
 
@@ -47,7 +45,6 @@ impl<D: Distance> Item<'_, D> {
         }
     }
 
-    /// Builds a new item from a `Vec<f32>`.
     pub fn new(vec: Vec<f32>) -> Self {
         let vector = UnalignedVector::from_vec(vec);
         let header = D::new_header(&vector);

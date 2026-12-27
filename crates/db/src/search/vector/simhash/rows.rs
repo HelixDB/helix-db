@@ -41,7 +41,6 @@ pub struct SimHashCache {
     index_id: u64,
     /// Tenant namespace used for physical SimHash keys.
     tenant_scope: DataScope,
-    /// SimHasher for computing hashes
     simhasher: Arc<SimHasher>,
 }
 
@@ -113,7 +112,6 @@ impl SimHashCache {
         .to_bytes()
     }
 
-    /// Get SimHash and return read count.
     pub async fn get_counted(
         &self,
         txn: &DbTransaction,
@@ -198,12 +196,10 @@ impl SimHashCache {
         Ok(simhash)
     }
 
-    /// Get the SimHasher (for direct use by codecs)
     pub fn simhasher(&self) -> &SimHasher {
         &self.simhasher
     }
 
-    /// Delete SimHash for a node.
     pub fn delete(&self, txn: &DbTransaction, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self.make_simhash_key(node_id);
         txn.delete(key)?;

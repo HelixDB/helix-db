@@ -225,7 +225,6 @@ impl BuildMemory {
         }
     }
 
-    /// Bytes the running builds reserve together.
     #[cfg(test)]
     pub(super) fn reserved(&self) -> u64 {
         self.ledger.lock().reserved

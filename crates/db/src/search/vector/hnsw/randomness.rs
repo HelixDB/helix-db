@@ -159,14 +159,12 @@ mod tests {
         let ml = parameters::default_ml_for_m(16);
         let mut rng = StdRng::seed_from_u64(42);
 
-        // Generate 1000 layers and check distribution
         let mut layers = vec![];
         for _ in 0..1000 {
             let layer = select_layer(ml, &mut rng);
             layers.push(layer);
         }
 
-        // Most nodes should be at layer 0
         let layer_0_count = layers.iter().filter(|&&l| l == 0).count();
         assert!(
             layer_0_count > 850,
@@ -174,7 +172,6 @@ mod tests {
             layer_0_count
         );
 
-        // Some nodes should be at higher layers
         let higher_layers = layers.iter().filter(|&&l| l > 0).count();
         assert!(higher_layers > 0, "Expected some nodes at higher layers");
         assert!(
@@ -183,7 +180,6 @@ mod tests {
             higher_layers
         );
 
-        // Very few nodes should be at very high layers
         let very_high = layers.iter().filter(|&&l| l > 5).count();
         assert!(
             very_high < 50,

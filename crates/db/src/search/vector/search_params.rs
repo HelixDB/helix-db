@@ -113,7 +113,6 @@ impl SearchParams {
         })
     }
 
-    /// Returns the requested result count.
     pub const fn k(&self) -> usize {
         self.k.get()
     }
@@ -123,7 +122,6 @@ impl SearchParams {
         self.ef.get()
     }
 
-    /// Set the ef parameter
     pub fn with_ef(mut self, ef: usize) -> Result<Self, VectorParameterError> {
         self.ef = SearchBeamWidth::try_new(ef, self.k)?;
         Ok(self)
@@ -151,7 +149,6 @@ impl SearchParams {
         Ok(self)
     }
 
-    /// Clear pre-SimHash sampling ratio override.
     pub fn clear_pre_simhash_sampling_ratio_override(mut self) -> Self {
         self.pre_simhash_sampling_ratio_override = None;
         self
@@ -193,7 +190,6 @@ impl SearchParams {
         Ok(self)
     }
 
-    /// Clear per-query SimHash sampling ratio override.
     pub fn clear_simhash_sampling_ratio_override(mut self) -> Self {
         self.simhash_sampling_ratio_override = None;
         self
@@ -208,7 +204,6 @@ impl SearchParams {
         Ok(self)
     }
 
-    /// Clear per-query SimHash failure probability override.
     pub fn clear_simhash_failure_prob_override(mut self) -> Self {
         self.simhash_failure_prob_override = None;
         self

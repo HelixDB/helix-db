@@ -94,7 +94,6 @@ enum VectorCacheCommitEffect {
 }
 
 impl VectorCacheWriteEntry {
-    /// Returns the descriptor proof used to locate the registry entry.
     pub(crate) const fn handle(&self) -> &ValidatedVectorGenerationHandle {
         &self.handle
     }

@@ -85,8 +85,9 @@ jobs:
           grep -q "test result: ok. 1 passed" kernel-test.log
       - name: Call every kernel this CPU supports directly
         # The dispatched test above runs only the kernel the runner's CPU
-        # selects. These call each SIMD kernel the CPU supports (SSE, AVX,
-        # AVX with FMA, NEON) against the scalar reference.
+        # selects. These call each x86_64 SIMD kernel the CPU supports (SSE,
+        # AVX, AVX with FMA) against the scalar reference. Rust CI's arm
+        # partitions run the same tests for NEON.
         if: matrix.feature-args == ''
         run: |
           cargo test -p db --lib -- search::vector::kernel:: | tee direct-kernels.log

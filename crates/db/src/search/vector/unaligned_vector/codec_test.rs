@@ -5,8 +5,6 @@ use proptest::prelude::*;
 
 use super::*;
 
-// ── A. from_bytes error paths (SizeMismatch) ────────────────────────────
-
 #[test]
 fn f32_from_bytes_size_mismatch() {
     // Invalid: not multiples of 4
@@ -26,8 +24,6 @@ fn f32_from_bytes_size_mismatch() {
         );
     }
 }
-
-// ── B. f32 codec edge cases ─────────────────────────────────────────────
 
 #[test]
 fn f32_roundtrip_special_values() {
@@ -58,11 +54,8 @@ fn f32_roundtrip_empty() {
     assert_eq!(encoded.to_vec(), Vec::<f32>::new());
 }
 
-// ── D. is_zero tests ────────────────────────────────────────────────────
-
 #[test]
 fn f32_is_zero() {
-    // All zeros
     let v = UnalignedVector::from_slice(&[0.0, 0.0, 0.0]);
     assert!(v.is_zero());
 
@@ -70,24 +63,18 @@ fn f32_is_zero() {
     let v = UnalignedVector::from_slice(&[-0.0, 0.0, -0.0]);
     assert!(v.is_zero());
 
-    // Non-zero
     let v = UnalignedVector::from_slice(&[0.0, 1.0, 0.0]);
     assert!(!v.is_zero());
 
-    // Empty
     let v = UnalignedVector::from_slice(&[]);
     assert!(v.is_zero());
 }
-
-// ── E. is_empty tests ──────────────────────────────────────────────────
 
 #[test]
 fn is_empty_f32() {
     let f32_v = UnalignedVector::from_bytes(&[]).unwrap();
     assert!(f32_v.is_empty());
 }
-
-// ── G. from_vec equivalence ─────────────────────────────────────────────
 
 #[test]
 fn from_vec_equals_from_slice() {
@@ -98,8 +85,6 @@ fn from_vec_equals_from_slice() {
     assert_eq!(from_slice.as_bytes(), from_vec.as_bytes());
 }
 
-// ── H. ToOwned / Borrow roundtrip ──────────────────────────────────────
-
 #[test]
 fn to_owned_borrow_roundtrip_f32() {
     let original = vec![1.0_f32, -2.5, core::f32::consts::PI, 0.0];
@@ -108,8 +93,6 @@ fn to_owned_borrow_roundtrip_f32() {
     let borrowed: &UnalignedVector = owned.borrow();
     assert_eq!(encoded.to_vec(), borrowed.to_vec());
 }
-
-// ── K. Property-based tests ────────────────────────────────────────────
 
 proptest! {
     #[test]

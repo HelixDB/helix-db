@@ -816,7 +816,6 @@ pub(super) fn lifecycle_write_measurement(
     ))
 }
 
-/// Admission of one planned entity.
 pub(in crate::index_lifecycle::vector) enum EntityPlanOutcome {
     /// The plan was applied to the target transaction.
     Admitted {

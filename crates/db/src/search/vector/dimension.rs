@@ -53,7 +53,6 @@ impl<'a> VectorRef<'a> {
         self.values
     }
 
-    /// Return the authoritative dimension.
     pub const fn dimension(self) -> VectorDimension {
         self.dimension
     }
@@ -89,17 +88,14 @@ impl<'a> SameDimensionPair<'a> {
         Ok(Self { left, right })
     }
 
-    /// Return the checked left vector.
     pub const fn left(self) -> VectorRef<'a> {
         self.left
     }
 
-    /// Return the checked right vector.
     pub const fn right(self) -> VectorRef<'a> {
         self.right
     }
 
-    /// Return the shared non-zero dimension.
     pub const fn dimension(self) -> VectorDimension {
         self.left.dimension()
     }

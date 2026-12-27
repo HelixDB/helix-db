@@ -299,7 +299,6 @@ impl RetainedSessions {
         }
     }
 
-    /// Returns every retained session.
     #[cfg(test)]
     fn iter(&self) -> impl DoubleEndedIterator<Item = &RetainedVectorBuild> {
         self.builds.iter().chain(&self.pending).chain(&self.drained)
@@ -386,7 +385,6 @@ enum LeaseDemand {
 }
 
 impl LeaseDemand {
-    /// Returns the demand as a max-min size.
     const fn bytes(self) -> usize {
         match self {
             Self::Unbounded => usize::MAX,
@@ -540,7 +538,6 @@ impl VectorBuildCache {
         }
     }
 
-    /// The seam of the driver this cache belongs to.
     pub(crate) fn seam(&self) -> &VectorDriverSeam {
         &self.seam
     }
@@ -552,7 +549,6 @@ impl VectorBuildCache {
         self.seam.search().reads()
     }
 
-    /// Returns entries publication planning has evicted.
     #[cfg(test)]
     pub(crate) fn publication_evictions(&self) -> u64 {
         self.seam.publication_evictions()
@@ -728,12 +724,10 @@ impl VectorBuildCache {
         .await;
     }
 
-    /// Forgets the session retained for `target`, if any.
     pub(crate) async fn forget_publication(&self, target: QueueTarget) {
         self.forget(VectorPlanningOwner::Publication(target)).await;
     }
 
-    /// Forgets `owner`'s retained session, if any.
     async fn forget(&self, owner: VectorPlanningOwner) {
         drop(self.retained.lock().await.take(owner));
     }

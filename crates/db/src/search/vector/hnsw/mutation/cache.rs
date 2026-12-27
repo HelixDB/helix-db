@@ -362,7 +362,6 @@ impl<D: Distance> MutationOpCache<D> {
         Ok(())
     }
 
-    /// Returns the validated final degree for one physical layer.
     pub(in crate::search::vector) fn degree_limit(&self, layer: u16) -> NeighborDegreeLimit {
         self.degree_limits.for_layer(layer)
     }
@@ -687,7 +686,6 @@ impl<D: Distance> MutationOpCache<D> {
         }
     }
 
-    /// Returns the number of loaded neighbor rows.
     pub(in crate::search::vector) fn neighbor_count(&self) -> usize {
         self.neighbor_rows.len()
     }
@@ -713,7 +711,6 @@ impl<D: Distance> MutationOpCache<D> {
             .map(|cached| cached.value.clone())
     }
 
-    /// Returns one item of the shared graph.
     fn shared_item(&self, layer: u16, node_id: NodeId) -> Option<Arc<Item<'static, D>>> {
         let graph = match &self.shared {
             SharedGraphAccess::None => return None,
@@ -724,7 +721,6 @@ impl<D: Distance> MutationOpCache<D> {
             .map(|item| Arc::clone(&item.value))
     }
 
-    /// Installs or replaces one decoded item state.
     pub(in crate::search::vector) fn put_item(
         &mut self,
         layer: u16,
@@ -760,7 +756,6 @@ impl<D: Distance> MutationOpCache<D> {
         }
     }
 
-    /// Removes one layer-specific item state.
     pub(in crate::search::vector) fn remove_item(&mut self, layer: u16, node_id: NodeId) {
         let Some(removed) = self.items.remove(&(layer, node_id)) else {
             return;
@@ -769,7 +764,6 @@ impl<D: Distance> MutationOpCache<D> {
             .expect("retained vector item payload covers every cached item");
     }
 
-    /// Returns the number of retained decoded item states.
     pub(in crate::search::vector) fn item_count(&self) -> usize {
         self.items.len()
     }
@@ -812,7 +806,6 @@ impl<D: Distance> MutationOpCache<D> {
             .map(|cached| cached.value)
     }
 
-    /// Installs or replaces one SimHash state.
     pub(in crate::search::vector) fn put_simhash(
         &mut self,
         node_id: NodeId,
@@ -844,7 +837,6 @@ impl<D: Distance> MutationOpCache<D> {
             .expect("retained vector SimHash payload covers every cached value");
     }
 
-    /// Returns the number of retained SimHash states.
     pub(in crate::search::vector) fn simhash_count(&self) -> usize {
         self.simhashes.len()
     }
@@ -855,7 +847,6 @@ impl<D: Distance> MutationOpCache<D> {
         Ok(self.retained_payload_bytes)
     }
 
-    /// Returns the least recently used dirty row.
     pub(in crate::search::vector) fn oldest_dirty_neighbor(&self) -> Option<NeighborRowId> {
         self.dirty_neighbor_recency.first().map(|(_, row)| *row)
     }

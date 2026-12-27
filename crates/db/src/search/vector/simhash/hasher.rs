@@ -25,7 +25,6 @@ pub struct SimHash {
 }
 
 impl SimHash {
-    /// Create a SimHash from a precomputed 64-bit value
     #[inline]
     pub fn from_bits(bits: u64) -> Self {
         Self { bits }
@@ -72,7 +71,6 @@ pub struct SimHasher {
     /// 64 random hyperplanes, each of dimension D
     /// Stored as a flat vector for cache efficiency: [plane0_dim0, plane0_dim1, ..., plane1_dim0, ...]
     hyperplanes: Arc<Vec<f32>>,
-    /// Dimension of the vectors being hashed
     dimension: usize,
 }
 
@@ -140,7 +138,6 @@ impl SimHasher {
         })
     }
 
-    /// Get the dimension of vectors this hasher expects
     #[inline]
     pub fn dimension(&self) -> usize {
         self.dimension
@@ -209,9 +206,7 @@ impl SimHasher {
 
         let mut bits = 0u64;
 
-        // For each of the 64 hyperplanes
         for plane_idx in 0..64 {
-            // Compute dot product with the hyperplane
             let mut dot_product = 0.0f32;
             let plane_offset = plane_idx * self.dimension;
 
@@ -219,7 +214,6 @@ impl SimHasher {
                 dot_product += value * self.hyperplanes[plane_offset + dim_idx];
             }
 
-            // Set bit i to 1 if dot product is positive
             if dot_product > 0.0 {
                 bits |= 1u64 << plane_idx;
             }
@@ -228,7 +222,6 @@ impl SimHasher {
         Ok(SimHash { bits })
     }
 
-    /// Get a reference to the underlying hyperplanes (for advanced use cases)
     pub fn hyperplanes(&self) -> &[f32] {
         &self.hyperplanes
     }

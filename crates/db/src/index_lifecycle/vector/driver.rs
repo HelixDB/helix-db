@@ -26,7 +26,8 @@
 //! bulk            the bulk source scan, linked in memory
 //! validate        descriptor validation after the scan
 //! cleanup         drop and build-abort cleanup
-//! legacy          legacy adoption, the only importer of `crate::migrations`
+//! legacy          legacy adoption, the only production importer of
+//!                 `crate::migrations`
 //! planner         per-entity planning shared with queue publication
 //! planning_cache  planning sessions shared with queue publication
 //! source_row      the rules each source row and planned entity follow
@@ -280,7 +281,6 @@ impl VectorIndexDriver {
         self.build_cache.forget_all().await;
     }
 
-    /// Bytes the bulk builds of this driver reserve together.
     #[cfg(test)]
     pub(crate) fn bulk_reserved_bytes(&self) -> u64 {
         self.bulk.reserved_bytes()

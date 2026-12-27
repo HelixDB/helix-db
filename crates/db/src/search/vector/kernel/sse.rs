@@ -8,6 +8,9 @@ use crate::search::vector::dimension::SameDimensionPair;
 #[cfg(target_arch = "x86_64")]
 use crate::search::vector::unaligned_vector;
 
+/// # Safety
+///
+/// The CPU must support SSE.
 #[target_feature(enable = "sse")]
 unsafe fn hsum128_ps_sse(x: __m128) -> f32 {
     let x64: __m128 = _mm_add_ps(x, _mm_movehl_ps(x, x));
@@ -15,15 +18,15 @@ unsafe fn hsum128_ps_sse(x: __m128) -> f32 {
     _mm_cvtss_f32(x32)
 }
 
+/// # Safety
+///
+/// The CPU must support SSE.
 #[target_feature(enable = "sse")]
 pub(crate) unsafe fn euclid_similarity_sse(pair: SameDimensionPair<'_>) -> f32 {
-    // The pair proves that both pointers cover the same non-zero number of f32 values.
-    // Loop bounds keep all pointer arithmetic in range, and the loads accept unaligned data.
-    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_loadu_ps&ig_expand=4131>
-
     // SAFETY: The pair proves both pointers cover the same non-zero number of f32 values.
     // The caller guarantees SSE support, the loads accept unaligned data, and the loop bounds
-    // keep every pointer operation in range.
+    // keep every pointer operation in range. Unaligned loads:
+    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_loadu_ps&ig_expand=4131>
     unsafe {
         let n = pair.dimension().get();
         let m = n - (n % 16);
@@ -67,15 +70,15 @@ pub(crate) unsafe fn euclid_similarity_sse(pair: SameDimensionPair<'_>) -> f32 {
     }
 }
 
+/// # Safety
+///
+/// The CPU must support SSE.
 #[target_feature(enable = "sse")]
 pub(crate) unsafe fn dot_similarity_sse(pair: SameDimensionPair<'_>) -> f32 {
-    // The pair proves that both pointers cover the same non-zero number of f32 values.
-    // Loop bounds keep all pointer arithmetic in range, and the loads accept unaligned data.
-    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_loadu_ps&ig_expand=4131>
-
     // SAFETY: The pair proves both pointers cover the same non-zero number of f32 values.
     // The caller guarantees SSE support, the loads accept unaligned data, and the loop bounds
-    // keep every pointer operation in range.
+    // keep every pointer operation in range. Unaligned loads:
+    // <https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_loadu_ps&ig_expand=4131>
     unsafe {
         let n = pair.dimension().get();
         let m = n - (n % 16);
@@ -129,6 +132,10 @@ pub(crate) unsafe fn dot_similarity_sse(pair: SameDimensionPair<'_>) -> f32 {
 ///
 /// Compiled for x86_64 only, where SSE2 is part of the baseline; 32-bit x86
 /// dispatch only proves SSE and uses the scalar reference instead.
+///
+/// # Safety
+///
+/// The CPU must support SSE2, which every x86_64 CPU does.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 pub(crate) unsafe fn squared_norm_sse2(vector: &unaligned_vector::UnalignedVector) -> f64 {
@@ -193,17 +200,15 @@ mod tests {
         let v2 = UnalignedVector::from_slice(&v2[..]);
         let pair = SameDimensionPair::try_new(&v1, &v2).unwrap();
 
+        // SAFETY: SSE is asserted above.
         let euclid_simd = unsafe { euclid_similarity_sse(pair) };
         let euclid = euclidean_distance_non_optimized(&v1, &v2);
         assert_eq!(euclid_simd, euclid);
 
+        // SAFETY: SSE is asserted above.
         let dot_simd = unsafe { dot_similarity_sse(pair) };
         let dot = dot_product_non_optimized(&v1, &v2);
         assert_eq!(dot_simd, dot);
-
-        // let cosine_simd = unsafe { cosine_preprocess_sse(v1.clone()) };
-        // let cosine = cosine_preprocess(v1);
-        // assert_eq!(cosine_simd, cosine);
     }
 
     /// The fixed vectors above are small integers, so every intermediate is
@@ -232,6 +237,7 @@ mod tests {
 
             let euclid_scalar = euclidean_distance_non_optimized(&left, &right);
             assert_agrees(
+                // SAFETY: SSE is asserted above.
                 unsafe { euclid_similarity_sse(pair) },
                 euclid_scalar,
                 euclid_scalar,
@@ -241,6 +247,7 @@ mod tests {
 
             let dot_scalar = dot_product_non_optimized(&left, &right);
             assert_agrees(
+                // SAFETY: SSE is asserted above.
                 unsafe { dot_similarity_sse(pair) },
                 dot_scalar,
                 dot_scale(&left_values, &right_values),
@@ -256,6 +263,7 @@ mod tests {
         use crate::search::vector::kernel::agreement::assert_squared_norm_kernel;
 
         assert_squared_norm_kernel(
+            // SAFETY: SSE2 is part of the x86_64 baseline this test is compiled for.
             |vector| unsafe { super::squared_norm_sse2(vector) },
             "sse2 squared norm",
         );

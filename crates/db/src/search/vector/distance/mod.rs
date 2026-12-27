@@ -13,7 +13,6 @@ pub mod euclidean;
 pub mod manhattan;
 mod semantics;
 
-// Re-export main types
 pub(crate) use any_distance::{AnyDistance, DistanceFamily};
 pub use cosine::Cosine;
 pub use euclidean::Euclidean;
