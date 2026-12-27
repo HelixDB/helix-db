@@ -24,6 +24,7 @@
 //! through stale metadata, one per guard.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rand::rngs::StdRng;
@@ -38,8 +39,11 @@ use crate::encoding::v2::values::indexes::vector::decode_layer0_neighbors;
 use crate::encoding::v2::values::indexes::vector::neighbors::decode_upper_neighbors;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean};
+use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::test_support;
-use crate::search::vector::{SearchParams, ValidatedVectorGenerationHandle, VectorIndexConfig};
+use crate::search::vector::{
+    SearchParams, ValidatedVectorGenerationHandle, VectorGenerationIdentity, VectorIndexConfig,
+};
 
 /// A node ID no vector takes.
 const GHOST: NodeId = 10_000;

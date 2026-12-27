@@ -3,12 +3,14 @@ use std::num::NonZeroU64;
 
 use proptest::prelude::*;
 
-use super::super::NeighborSet;
-use super::super::{free_in_background, SessionGraph, VECTOR_BUILD_SESSION_BACKGROUND_DROP_BYTES};
+use super::super::session::{
+    free_in_background, SessionGraph, VECTOR_BUILD_SESSION_BACKGROUND_DROP_BYTES,
+};
 use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Euclidean;
+use crate::search::vector::hnsw::neighbor_set::NeighborSet;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::VectorDimension;
 use crate::search::vector::{Connections, Layer0Connections, VectorGenerationIdentity};
@@ -855,7 +857,7 @@ fn prefetch_skips_rows_the_graph_serves() {
         changed_rows: BTreeSet::new(),
     };
     let (mut ranked, mut targets) = (Vec::new(), Vec::new());
-    super::super::select_layer0_neighbor_prefetch_targets(
+    super::super::insert::select_layer0_neighbor_prefetch_targets(
         &[(1, 0.1), (2, 0.2), (3, 0.3)],
         &planner,
         8,

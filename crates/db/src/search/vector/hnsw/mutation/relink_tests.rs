@@ -7,6 +7,7 @@
 //! neighbor IDs, and itemless sources must stage identical rows through both.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -16,10 +17,13 @@ use rand::{RngExt, SeedableRng};
 use slatedb::object_store::memory::InMemory;
 use slatedb::{DbReadOps, IsolationLevel};
 
+use super::super::session::VectorBuildSession;
 use super::*;
 use crate::search::vector::distance::{Cosine, Euclidean};
+use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::test_support;
-use crate::search::vector::VectorIndexConfig;
+use crate::search::vector::{select_diverse, VectorIndexConfig};
 
 /// First ID of nodes that appear in rows but have no vector.
 const GHOST: NodeId = 1_000;

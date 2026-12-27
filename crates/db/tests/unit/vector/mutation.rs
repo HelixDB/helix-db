@@ -6,19 +6,29 @@
 //! keys and codecs in isolated databases, so no alternate format is introduced.
 
 use std::collections;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel};
 
+use super::cache::{CachedSimHash, MUTATION_SCRATCH_RETAINED_CAPACITY};
+use super::insert::select_layer0_neighbor_prefetch_targets;
+use super::neighbor_row::{CachedNeighbor, HnswLayer, NeighborRowId};
+use super::recency::{CacheSequence, RecencyMap};
+use super::session::{flush_build_session_neighbor, session_keyspace};
 use super::*;
 use crate::encoding::v2::keys::indexes::vector::{
     VectorEntryCandidateNodeKey, VectorKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use crate::search::vector::{self, test_support, VectorIndexConfig};
+use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::hnsw::neighbor_set::{NeighborDegreeLimit, NeighborSet};
+use crate::search::vector::result::VectorEntityId;
+use crate::search::vector::storage::{VectorRows, VectorWriteRows};
+use crate::search::vector::{self, test_support, VectorGenerationIdentity, VectorIndexConfig};
 use crate::transaction::recording;
 
 /// Builds one canonical present row for concise transition fixtures.
