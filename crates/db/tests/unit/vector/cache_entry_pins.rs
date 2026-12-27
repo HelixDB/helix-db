@@ -19,6 +19,7 @@ use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind};
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::error::Result;
+use crate::index_lifecycle::vector::hydrate_active_generations;
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexGenerationId, IndexId, IndexOperationId, IndexRecordV2, IndexRevision,
     IndexStateTransition, PhysicalGeneration, ValidatedDynamicIndexDefinition,
@@ -26,8 +27,7 @@ use crate::index_lifecycle::{
 };
 use crate::search::vector::cache::commit::VectorCacheWriteSet;
 use crate::search::vector::cache::hydration::{
-    hydrate_active_generations, VectorCacheHydrationBudget, VectorCacheHydrationOutcome,
-    VectorCacheSnapshotSource,
+    VectorCacheHydrationBudget, VectorCacheHydrationOutcome, VectorCacheSnapshotSource,
 };
 use crate::search::vector::cache::registry::{
     VectorCacheCommitOutcome, VectorCacheLifecycle, VectorCacheReadGuardError, VectorCacheRegistry,

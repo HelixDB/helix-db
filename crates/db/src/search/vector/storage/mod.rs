@@ -45,7 +45,6 @@ use crate::encoding::v2::values::indexes::vector::{
 };
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
 // Legacy item validation delegates metric semantics to the central decoder.
@@ -601,15 +600,9 @@ fn validate_legacy_row<D: Distance>(
 }
 
 impl VectorCleanupScan {
-    /// Narrows the scan to the lanes whose rows no compaction filter may
-    /// discard: the ones a drop that leaves a dropped-generation entry still
-    /// deletes itself.
-    pub(crate) fn never_filtered(mut self) -> Self {
-        self.lanes
-            .retain(|(lane, _)| match RowOwner::of_vector_lane(*lane) {
-                RowOwner::Never => true,
-                RowOwner::PhysicalIndex | RowOwner::Generation => false,
-            });
+    /// Narrows the scan to the lanes `keep` accepts.
+    pub(crate) fn retain_lanes(mut self, keep: impl Fn(VectorStorageLane) -> bool) -> Self {
+        self.lanes.retain(|(lane, _)| keep(*lane));
         self
     }
 

@@ -4650,7 +4650,7 @@ impl HelixDB {
             Err(error) => return Err(error),
         }
         let active = self.active_index_handles_loaded(scope);
-        search::vector::hydrate_active_generations(
+        index_lifecycle::vector::hydrate_active_generations(
             self.storage().vector_cache_source(),
             scope,
             active,
@@ -4844,8 +4844,12 @@ impl HelixDB {
             Ok(inventory) => {
                 for scope in scopes {
                     let active = self.active_index_handles_loaded(scope);
-                    match search::vector::active_vector_targets(inventory.as_ref(), scope, active)
-                        .await
+                    match index_lifecycle::vector::active_vector_targets(
+                        inventory.as_ref(),
+                        scope,
+                        active,
+                    )
+                    .await
                     {
                         Ok(scope_targets) => targets.extend(scope_targets),
                         Err(error) => {
