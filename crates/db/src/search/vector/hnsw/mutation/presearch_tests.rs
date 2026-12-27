@@ -27,9 +27,7 @@ fn item(value: f32) -> Arc<Item<'static, Euclidean>> {
 }
 
 fn overlay() -> Overlay {
-    Overlay::with_degree_limits(8, 4)
-        .expect("fixture degree limits are valid")
-        .into_build_session_cache()
+    Overlay::with_degree_limits(8, 4).expect("fixture degree limits are valid")
 }
 
 fn row(layer: u16, node_id: NodeId) -> NeighborRowId {

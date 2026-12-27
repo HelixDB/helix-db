@@ -1858,7 +1858,10 @@ pub(super) async fn a_physical_id_allocated_before_planning_conflicts_and_a_stal
     .unwrap();
     assert_eq!(allocated, peeked);
     let (index, config) = other_namespace(allocated);
-    index.create(&concurrent, config).await.unwrap();
+    index
+        .stage_create(&MeasuredVectorTransaction::new(&concurrent), config)
+        .await
+        .unwrap();
     concurrent.commit().await.unwrap();
     assert!(matches!(
         plan_new_partition(&db, &transaction, &operation, &record, vector_definition, 7).await,
@@ -1878,7 +1881,10 @@ pub(super) async fn a_physical_id_allocated_before_planning_conflicts_and_a_stal
     let stale = peek_vector_physical_id(&db).await.unwrap();
     let (index, config) = other_namespace(stale);
     let create = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.create(&create, config).await.unwrap();
+    index
+        .stage_create(&MeasuredVectorTransaction::new(&create), config)
+        .await
+        .unwrap();
     create.commit().await.unwrap();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
     assert!(matches!(

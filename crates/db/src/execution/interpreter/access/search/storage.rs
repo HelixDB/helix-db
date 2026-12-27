@@ -1096,8 +1096,8 @@ mod tests {
             .begin(slatedb::IsolationLevel::Snapshot)
             .unwrap();
         index
-            .create(
-                &txn,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&txn),
                 crate::search::vector::VectorIndexConfig::new("managed-vector", "embedding", 2),
             )
             .await
@@ -1141,21 +1141,31 @@ mod tests {
             .await
             .unwrap();
         let physical_name = "direct-vector-physical";
-        let index = VectorIndex::<crate::search::vector::distance::Cosine>::new(physical_name)
-            .with_scripted_layers(vec![1])
-            .unwrap();
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >(physical_name, 2)
+        .with_scripted_layers(vec![1])
+        .unwrap();
         let transaction = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
             .unwrap();
         index
-            .create(
-                &transaction,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
                 crate::search::vector::VectorIndexConfig::new(physical_name, "embedding", 2),
             )
             .await
             .unwrap();
-        index.insert(&transaction, 7, &[1.0, 0.0]).await.unwrap();
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+            7,
+            &[1.0, 0.0],
+            None,
+        )
+        .await
+        .unwrap();
         transaction.commit().await.unwrap();
 
         let identity = VectorGenerationIdentity::try_new(
@@ -1213,21 +1223,31 @@ mod tests {
         .await
         .unwrap();
         let physical_name = "managed-cache-physical";
-        let index = VectorIndex::<crate::search::vector::distance::Cosine>::new(physical_name)
-            .with_scripted_layers(vec![1])
-            .unwrap();
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >(physical_name, 2)
+        .with_scripted_layers(vec![1])
+        .unwrap();
         let txn = writer
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
             .unwrap();
         index
-            .create(
-                &txn,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&txn),
                 crate::search::vector::VectorIndexConfig::new(physical_name, "embedding", 2),
             )
             .await
             .unwrap();
-        index.insert(&txn, 7, &[1.0, 0.0]).await.unwrap();
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&txn),
+            7,
+            &[1.0, 0.0],
+            None,
+        )
+        .await
+        .unwrap();
         txn.commit().await.unwrap();
 
         let identity = VectorGenerationIdentity::try_new(
@@ -1281,14 +1301,16 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = VectorIndex::<crate::search::vector::distance::Cosine>::new("request-vector");
+        let index = crate::search::vector::test_support::index::<
+            crate::search::vector::distance::Cosine,
+        >("request-vector", 2);
         let create = database
             .inner_db()
             .begin(slatedb::IsolationLevel::Snapshot)
             .unwrap();
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 crate::search::vector::VectorIndexConfig::new("request-vector", "embedding", 2),
             )
             .await
@@ -1300,7 +1322,15 @@ mod tests {
         let active = context
             .active_write_tx()
             .expect("write scope starts its transaction eagerly");
-        index.insert(&active.txn, 7, &[1.0, 0.0]).await.unwrap();
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&active.txn),
+            7,
+            &[1.0, 0.0],
+            None,
+        )
+        .await
+        .unwrap();
 
         let identity = VectorGenerationIdentity::try_new(
             DataScope::LegacyUnscoped,

@@ -182,13 +182,10 @@ pub(crate) fn record_cache_stats(stats: VectorBuildSessionStats) {
     COUNTERS
         .simhash_evictions
         .fetch_add(stats.simhash_evictions(), Ordering::Relaxed);
-    observe_retained_payload(stats.max_retained_payload_bytes());
-}
-
-pub(crate) fn record_dirty_neighbor_flush() {
     COUNTERS
         .dirty_neighbor_flushes
-        .fetch_add(1, Ordering::Relaxed);
+        .fetch_add(stats.dirty_neighbor_flushes(), Ordering::Relaxed);
+    observe_retained_payload(stats.max_retained_payload_bytes());
 }
 
 pub(crate) fn observe_retained_payload(bytes: u64) {

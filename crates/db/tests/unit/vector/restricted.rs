@@ -30,7 +30,10 @@ use crate::encoding::v2::values::indexes::vector::markers::encode_simhash_direct
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
 use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
-use crate::search::vector::{encode_item, encode_metadata, VectorIndexConfig, VectorIndexMetadata};
+use crate::search::vector::test_support;
+use crate::search::vector::{
+    encode_item, encode_metadata, MeasuredVectorTransaction, VectorIndexConfig, VectorIndexMetadata,
+};
 
 /// Distance type without an active persisted semantic binding.
 #[derive(Debug, Clone)]
@@ -765,7 +768,10 @@ async fn unbound_metric_rejects_after_metadata_without_vector_reads() {
     let bound = VectorIndex::<Cosine>::new(index_name);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     bound
-        .create(&txn, VectorIndexConfig::new(index_name, "embedding", 2))
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
+            VectorIndexConfig::new(index_name, "embedding", 2),
+        )
         .await
         .unwrap();
     txn.commit().await.unwrap();
@@ -1126,13 +1132,24 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
             .unwrap(),
     );
     let index =
-        VectorIndex::<Cosine>::new("restricted-directory-lifecycle").with_simhash_directory();
+        test_support::index::<Cosine>("restricted-directory-lifecycle", 2).with_simhash_directory();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2))
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
+            VectorIndexConfig::new(index.name(), "embedding", 2),
+        )
         .await
         .unwrap();
-    index.insert(&txn, 7, &[1.0, 0.0]).await.unwrap();
+    test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&txn),
+        7,
+        &[1.0, 0.0],
+        None,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1149,7 +1166,15 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.insert(&txn, 8, &[0.5, 0.5]).await.unwrap();
+    test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&txn),
+        8,
+        &[0.5, 0.5],
+        None,
+    )
+    .await
+    .unwrap();
     txn.rollback();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
@@ -1165,7 +1190,9 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.delete(&txn, 7).await.unwrap();
+    test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 7)
+        .await
+        .unwrap();
     txn.rollback();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
@@ -1179,7 +1206,15 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.insert(&txn, 7, &[0.0, 1.0]).await.unwrap();
+    test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&txn),
+        7,
+        &[0.0, 1.0],
+        None,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
@@ -1193,7 +1228,9 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.delete(&txn, 7).await.unwrap();
+    test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 7)
+        .await
+        .unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(VectorRows::new(&txn, index.row_keyspace())
@@ -2385,8 +2422,8 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
     let empty_index = VectorIndex::<Cosine>::new("restricted-production-empty-index");
     let empty_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty_index
-        .create(
-            &empty_txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&empty_txn),
             VectorIndexConfig::new(empty_index.name(), "embedding", 2),
         )
         .await
@@ -2927,10 +2964,10 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
             .await
             .unwrap(),
     );
-    let legacy_index = VectorIndex::<Cosine>::new("restricted-mutation-legacy")
+    let legacy_index = test_support::index::<Cosine>("restricted-mutation-legacy", 8)
         .with_scripted_layers(vec![0; entity_count as usize])
         .unwrap();
-    let directory_index = VectorIndex::<Cosine>::new("restricted-mutation-directory")
+    let directory_index = test_support::index::<Cosine>("restricted-mutation-directory", 8)
         .with_simhash_directory()
         .with_scripted_layers(vec![0; entity_count as usize])
         .unwrap();
@@ -2940,7 +2977,10 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 8))
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(index.name(), "embedding", 8),
+            )
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -2953,31 +2993,57 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
         if entity_id % 2 == 0 {
             let txn = legacy_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            legacy_index.insert(&txn, entity_id, &vector).await.unwrap();
+            test_support::upsert(
+                &legacy_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             legacy_elapsed += started.elapsed();
 
             let txn = directory_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            directory_index
-                .insert(&txn, entity_id, &vector)
-                .await
-                .unwrap();
+            test_support::upsert(
+                &directory_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             directory_elapsed += started.elapsed();
         } else {
             let txn = directory_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            directory_index
-                .insert(&txn, entity_id, &vector)
-                .await
-                .unwrap();
+            test_support::upsert(
+                &directory_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             directory_elapsed += started.elapsed();
 
             let txn = legacy_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            legacy_index.insert(&txn, entity_id, &vector).await.unwrap();
+            test_support::upsert(
+                &legacy_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             legacy_elapsed += started.elapsed();
         }

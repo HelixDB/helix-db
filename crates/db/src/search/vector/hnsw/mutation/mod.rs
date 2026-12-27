@@ -49,9 +49,6 @@ use crate::search::vector::{
 const LAYER0_NEIGHBOR_PREFETCH_MAX_PER_STEP: usize = 2;
 const LAYER0_NEIGHBOR_PREFETCH_MIN_TARGETS: usize = 2;
 const LAYER0_NEIGHBOR_PREFETCH_MAX_PER_MUTATION: usize = 8;
-pub(in crate::search::vector) const VECTOR_BUILD_ITEM_CACHE_LIMIT: usize = 4_096;
-pub(in crate::search::vector) const VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT: usize = 2_048;
-pub(in crate::search::vector) const VECTOR_BUILD_SIMHASH_CACHE_LIMIT: usize = 4_096;
 /// Entries any one scratch buffer may hold capacity for between mutations.
 ///
 /// [`MutationScratch`] is not charged to a session's byte budget: a session
@@ -613,76 +610,6 @@ impl<D: Distance> VectorIndex<D> {
         Ok(None)
     }
 
-    /// Stages one validated insert or upsert in a caller-owned measured write set.
-    ///
-    /// This is the mutation module's coarse insertion boundary. It validates the
-    /// logical vector before staging rows, preserves the deployed item/SimHash
-    /// codecs, and keeps graph repair, entry-candidate updates, metadata changes,
-    /// and cache fencing inside the same caller-owned transaction. A supplied
-    /// layer makes planning deterministic; otherwise the façade's configured
-    /// selector chooses it exactly once.
-    #[allow(
-        dead_code,
-        reason = "retained behind direct legacy and measured lifecycle mutation contracts"
-    )]
-    pub(in crate::search::vector) async fn insert_with_measured_transaction(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-        vector: &[f32],
-        contract: VectorInsertContract,
-        selected_layer: Option<u16>,
-    ) -> Result<(), HelixDbError> {
-        let Some(mut metadata) = self.get_metadata(txn).await? else {
-            return Err(HelixDbError::IndexNotFound(self.name().to_string()));
-        };
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
-        let dimension = VectorDimension::try_new(metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::from_slice(vector),
-            semantics.distance_metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
-        let upper_connections = metadata.config.m;
-        let connections = match Connections::try_new(upper_connections) {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let layer0_connections = match Layer0Connections::try_new(metadata.config.m0, connections) {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let doubled_connections = match connections.checked_double() {
-            Ok(connections) => connections,
-            Err(error) => return Err(HelixDbError::InvalidVectorConfig(error.into())),
-        };
-        let layer0_connections = layer0_connections.get().max(doubled_connections.get());
-        let mut mutation_cache =
-            MutationOpCache::with_degree_limits(layer0_connections, upper_connections)?;
-        let result = self
-            .insert_with_mutation_cache(
-                txn,
-                node_id,
-                &vector,
-                contract,
-                selected_layer,
-                &mut metadata,
-                &mut mutation_cache,
-                true,
-            )
-            .await;
-        #[cfg(feature = "bench-internals")]
-        crate::search::vector::record_benchmark_cache_stats(mutation_cache.stats);
-        result
-    }
-
     /// Reuses one generation-qualified build cache across successive entities.
     pub(in crate::search::vector) async fn insert_with_build_session(
         &self,
@@ -745,7 +672,6 @@ impl<D: Distance> VectorIndex<D> {
                 selected_layer,
                 &mut metadata,
                 &mut mutation_cache,
-                false,
             )
             .await;
         let changed = mutation_cache.finish_entity_changes();
@@ -777,7 +703,6 @@ impl<D: Distance> VectorIndex<D> {
         selected_layer: Option<u16>,
         metadata: &mut VectorIndexMetadata,
         mutation_cache: &mut MutationOpCache<D>,
-        flush_after: bool,
     ) -> Result<(), HelixDbError> {
         if matches!(contract, VectorInsertContract::Upsert)
             && let Some(existing) = self
@@ -848,8 +773,7 @@ impl<D: Distance> VectorIndex<D> {
             metadata.count = 1;
 
             for layer in 0..=node_layer {
-                self.stage_new_neighbors_for_mutation(txn, layer, node_id, &[], mutation_cache)
-                    .await?;
+                self.stage_new_neighbors_for_mutation(layer, node_id, &[], mutation_cache)?;
             }
             match contract {
                 VectorInsertContract::Upsert => {
@@ -861,9 +785,6 @@ impl<D: Distance> VectorIndex<D> {
                 }
             }
             self.update_metadata(txn, metadata).await?;
-            if flush_after {
-                self.flush_mutation_cache(txn, mutation_cache).await?;
-            }
             return Ok(());
         };
 
@@ -900,10 +821,6 @@ impl<D: Distance> VectorIndex<D> {
             metadata.max_layer = node_layer;
         }
         self.update_metadata(txn, metadata).await?;
-
-        if flush_after {
-            self.flush_mutation_cache(txn, mutation_cache).await?;
-        }
 
         Ok(())
     }
@@ -1008,8 +925,7 @@ impl<D: Distance> VectorIndex<D> {
                 )
                 .await?;
 
-            self.stage_new_neighbors_for_mutation(txn, layer, node_id, &neighbors, mutation_cache)
-                .await?;
+            self.stage_new_neighbors_for_mutation(layer, node_id, &neighbors, mutation_cache)?;
             for neighbor_id in neighbors {
                 self.add_bidirectional_link(
                     txn,
@@ -1027,8 +943,7 @@ impl<D: Distance> VectorIndex<D> {
 
         if node_layer > old_max_layer {
             for layer in old_max_layer + 1..=node_layer {
-                self.stage_new_neighbors_for_mutation(txn, layer, node_id, &[], mutation_cache)
-                    .await?;
+                self.stage_new_neighbors_for_mutation(layer, node_id, &[], mutation_cache)?;
             }
         }
 
@@ -1490,15 +1405,13 @@ impl<D: Distance> VectorIndex<D> {
             None => NeighborRowValue::KnownAbsent,
         };
         mutation_cache.install_loaded_neighbor(row, value);
-        self.enforce_mutation_cache_bounds(txn, mutation_cache)
-            .await?;
         Ok(mutation_cache.current_neighbors(row))
     }
 
     /// Prefetches unique unloaded layer-0 rows without overwriting cached state.
     ///
     /// Both clean and dirty entries are protected. Returned rows are validated
-    /// and installed as explicit present/absent states before bounded eviction.
+    /// and installed as explicit present/absent states.
     pub(in crate::search::vector) async fn prefetch_layer0_neighbors_for_mutation(
         &self,
         txn: &MeasuredVectorTransaction<'_>,
@@ -1544,8 +1457,6 @@ impl<D: Distance> VectorIndex<D> {
             mutation_cache.install_loaded_neighbor(row, value);
             loaded_count = loaded_count.saturating_add(1);
         }
-        self.enforce_mutation_cache_bounds(txn, mutation_cache)
-            .await?;
         Ok(loaded_count)
     }
 
@@ -1554,9 +1465,8 @@ impl<D: Distance> VectorIndex<D> {
     /// Distance-ranked output is copied into the row's one exactly sized
     /// allocation and sorted into stable node-ID order there. Duplicate,
     /// self-neighbor, or excessive-degree states fail before cache or DB writes.
-    pub(in crate::search::vector) async fn stage_neighbors_for_mutation(
+    pub(in crate::search::vector) fn stage_neighbors_for_mutation(
         &self,
-        txn: &MeasuredVectorTransaction<'_>,
         layer: u16,
         node_id: NodeId,
         neighbors: &[NodeId],
@@ -1568,9 +1478,7 @@ impl<D: Distance> VectorIndex<D> {
         let neighbors =
             NeighborSet::try_from_canonical(node_id, mutation_cache.degree_limit(layer), nodes)
                 .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        mutation_cache.stage_loaded_neighbor(row, NeighborRowValue::Present(neighbors))?;
-        self.enforce_mutation_cache_bounds(txn, mutation_cache)
-            .await
+        mutation_cache.stage_loaded_neighbor(row, NeighborRowValue::Present(neighbors))
     }
 
     /// Stages the row an insertion gives the inserting node at one layer.
@@ -1580,9 +1488,8 @@ impl<D: Distance> VectorIndex<D> {
     /// residue the transaction still holds. An unloaded row is new by the
     /// insertion contract and staged through the cache’s private absent-row
     /// proof. Canonical validation occurs before the cache is mutated.
-    pub(in crate::search::vector) async fn stage_new_neighbors_for_mutation(
+    pub(in crate::search::vector) fn stage_new_neighbors_for_mutation(
         &self,
-        txn: &MeasuredVectorTransaction<'_>,
         layer: u16,
         node_id: NodeId,
         neighbors: &[NodeId],
@@ -1601,115 +1508,6 @@ impl<D: Distance> VectorIndex<D> {
             let proof = mutation_cache.prove_new_neighbor_row(row)?;
             mutation_cache.stage_new_neighbor(proof, value);
         }
-        self.enforce_mutation_cache_bounds(txn, mutation_cache)
-            .await
-    }
-
-    /// Flushes every dirty neighbor row while retaining clean cache entries.
-    ///
-    /// Rows are processed oldest-first. A failed storage write returns before
-    /// the authoritative cache state changes, allowing an exact retry.
-    pub(in crate::search::vector) async fn flush_mutation_cache(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        mutation_cache: &mut MutationOpCache<D>,
-    ) -> Result<(), HelixDbError> {
-        while let Some(row) = mutation_cache.oldest_dirty_neighbor() {
-            self.flush_one_cached_neighbor(txn, mutation_cache, row, false)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Flushes or evicts oldest entries until the operation cache is bounded.
-    ///
-    /// Dirty entries are durably staged before eviction; clean entries require
-    /// no write. The bounded scan order is deterministic under equal recency.
-    pub(in crate::search::vector) async fn enforce_mutation_cache_bounds(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        mutation_cache: &mut MutationOpCache<D>,
-    ) -> Result<(), HelixDbError> {
-        if !mutation_cache.enforces_local_limits() {
-            return Ok(());
-        }
-        while mutation_cache.neighbor_count() > mutation_cache.neighbor_limit() {
-            if self
-                .flush_and_evict_oldest_dirty_neighbor(txn, mutation_cache)
-                .await?
-            {
-                continue;
-            }
-            if self.evict_oldest_clean_neighbor(mutation_cache) {
-                continue;
-            }
-            break;
-        }
-        Ok(())
-    }
-
-    /// Flushes and removes the oldest dirty entry, if one exists.
-    async fn flush_and_evict_oldest_dirty_neighbor(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        mutation_cache: &mut MutationOpCache<D>,
-    ) -> Result<bool, HelixDbError> {
-        let Some(row) = mutation_cache.oldest_dirty_neighbor() else {
-            return Ok(false);
-        };
-        self.flush_one_cached_neighbor(txn, mutation_cache, row, true)
-            .await?;
-        Ok(true)
-    }
-
-    /// Removes the oldest clean neighbor and its same-row item entry without I/O.
-    pub(in crate::search::vector) fn evict_oldest_clean_neighbor(
-        &self,
-        mutation_cache: &mut MutationOpCache<D>,
-    ) -> bool {
-        let Some(row) = mutation_cache.oldest_clean_neighbor() else {
-            return false;
-        };
-        mutation_cache.remove_neighbor(row);
-        let (layer, node_id) = row.storage_parts();
-        mutation_cache.remove_item(layer, node_id);
-        true
-    }
-
-    /// Flushes one dirty row and transitions it only after all writes succeed.
-    ///
-    /// [`Self::stage_neighbor_row_transition`] stages the row and its locators.
-    /// Successful callers may retain the row as clean or evict it atomically
-    /// from the operation cache; any error preserves the exact dirty state.
-    pub(in crate::search::vector) async fn flush_one_cached_neighbor(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        mutation_cache: &mut MutationOpCache<D>,
-        row: NeighborRowId,
-        evict_after_flush: bool,
-    ) -> Result<(), HelixDbError> {
-        let Some(cached) = mutation_cache
-            .neighbor(row)
-            .filter(|cached| cached.is_dirty())
-        else {
-            return Ok(());
-        };
-        let (layer, node_id) = row.storage_parts();
-        Self::stage_neighbor_row_transition(
-            &VectorWriteRows::new(txn, self.row_keyspace()),
-            row,
-            cached,
-            mutation_cache.degree_limit(layer),
-        )?;
-
-        if evict_after_flush {
-            mutation_cache.remove_neighbor(row);
-            mutation_cache.remove_item(layer, node_id);
-        } else {
-            mutation_cache.mark_neighbor_flushed(row);
-        }
-        #[cfg(feature = "bench-internals")]
-        crate::search::vector::record_benchmark_dirty_neighbor_flush();
         Ok(())
     }
 
@@ -1800,13 +1598,11 @@ impl<D: Distance> VectorIndex<D> {
         }
 
         self.stage_neighbors_for_mutation(
-            txn,
             layer,
             to_node,
             selected.as_deref().unwrap_or(to_neighbors.as_slice()),
             mutation_cache,
-        )
-        .await?;
+        )?;
         let retained_row = MutationOpCache::<D>::node_row_id(layer, to_node);
         let NeighborRowValue::Present(retained_neighbors) = mutation_cache
             .neighbor(retained_row)
@@ -1829,44 +1625,6 @@ impl<D: Distance> VectorIndex<D> {
                 .await?;
         }
         Ok(())
-    }
-
-    /// Stages one complete HNSW deletion in a caller-owned measured write set.
-    ///
-    /// Lifecycle catch-up uses this boundary to measure deletion, optional
-    /// replacement insertion, additive applied proof, and delta consumption as
-    /// one indivisible transaction. The method preserves the deployed vector
-    /// keys and row codecs; only ownership of measurement moves to the caller.
-    /// A missing canonical item is treated as corrupt residue, not proof that
-    /// deletion is complete: reverse locators, neighbor references, hot rows,
-    /// SimHash, and entry-candidate state are still removed exhaustively.
-    #[allow(
-        dead_code,
-        reason = "retained behind direct legacy and measured lifecycle mutation contracts"
-    )]
-    pub(crate) async fn stage_delete(
-        &self,
-        txn: &MeasuredVectorTransaction<'_>,
-        node_id: NodeId,
-    ) -> Result<(), HelixDbError> {
-        let Some(mut metadata) = self.get_metadata(txn).await? else {
-            return Err(HelixDbError::IndexNotFound(self.name().to_string()));
-        };
-        let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
-        let mut mutation_cache = MutationOpCache::<D>::with_degree_limits(
-            degree_limits.layer0.get(),
-            degree_limits.upper.get(),
-        )?;
-        let result = match self
-            .stage_delete_with_metadata(txn, node_id, &mut metadata, &mut mutation_cache)
-            .await
-        {
-            Ok(_) => self.flush_mutation_cache(txn, &mut mutation_cache).await,
-            Err(error) => Err(error),
-        };
-        #[cfg(feature = "bench-internals")]
-        crate::search::vector::record_benchmark_cache_stats(mutation_cache.stats);
-        result
     }
 
     /// Reuses generation-qualified cache state for one builder-owned deletion.
@@ -1964,22 +1722,19 @@ impl<D: Distance> VectorIndex<D> {
                 &mut scratch,
             )
             .await?;
-            // Loading again restores the row should bounded eviction have
-            // flushed it since `delete_from_layer` read it.
+            // Staging needs the row loaded. `delete_from_layer` read it, so
+            // this is a cache hit.
             self.load_neighbors_for_mutation(txn, layer, node_id, mutation_cache)
                 .await?;
             mutation_cache.stage_loaded_neighbor(
                 MutationOpCache::<D>::node_row_id(layer, node_id),
                 NeighborRowValue::KnownAbsent,
             )?;
-            self.enforce_mutation_cache_bounds(txn, mutation_cache)
-                .await?;
         }
         // `delete_from_layer` removed the node from every source row, so a
         // source whose baseline still links it owns that locator until its
         // flush. Every other locator naming the node is residue no flush
-        // owns: its source never linked the node, or an evicting flush
-        // already wrote the source without it.
+        // owns: its source never linked the node.
         rows.delete_reverse_sources(&reverse_sources, |layer, source| {
             mutation_cache.baseline_links(MutationOpCache::<D>::node_row_id(layer, source), node_id)
         })?;
@@ -2235,8 +1990,6 @@ impl<D: Distance> VectorIndex<D> {
             return Ok(false);
         };
         mutation_cache.stage_loaded_neighbor(row, NeighborRowValue::Present(remaining))?;
-        self.enforce_mutation_cache_bounds(txn, mutation_cache)
-            .await?;
         Ok(true)
     }
 
@@ -2329,14 +2082,7 @@ impl<D: Distance> VectorIndex<D> {
         }
         let current_neighbors = selected.as_deref().unwrap_or(current_neighbors.as_slice());
 
-        self.stage_neighbors_for_mutation(
-            txn,
-            layer,
-            neighbor_id,
-            current_neighbors,
-            mutation_cache,
-        )
-        .await?;
+        self.stage_neighbors_for_mutation(layer, neighbor_id, current_neighbors, mutation_cache)?;
         for &new_neighbor_id in current_neighbors {
             if old_neighbors.contains(&new_neighbor_id) {
                 continue;
@@ -2383,15 +2129,13 @@ impl<D: Distance> VectorIndex<D> {
                 )?);
             }
             self.stage_neighbors_for_mutation(
-                txn,
                 layer,
                 new_neighbor_id,
                 reverse_selected
                     .as_deref()
                     .unwrap_or(reverse_neighbors.as_slice()),
                 mutation_cache,
-            )
-            .await?;
+            )?;
         }
         Ok(())
     }
@@ -2677,7 +2421,7 @@ pub(in crate::search::vector) enum NeighborCacheState {
     },
 }
 
-/// One neighbor row with authoritative state and bounded-scan recency.
+/// One neighbor row with authoritative state and its recency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::search::vector) struct CachedNeighbor {
     state: NeighborCacheState,
@@ -2781,7 +2525,7 @@ impl CachedNeighbor {
         };
     }
 
-    /// Returns the recency used by bounded oldest-clean selection.
+    /// Returns the touch that last used this row.
     pub(in crate::search::vector) const fn last_touch(&self) -> CacheSequence {
         self.last_touch
     }
@@ -2890,33 +2634,6 @@ impl<K: Copy + Ord + core::hash::Hash, V: Touched> RecencyMap<K, V> {
     /// Returns the least recently used key and its touch.
     fn oldest(&self) -> Option<(CacheSequence, K)> {
         self.order.front().copied()
-    }
-
-    /// Returns every cached value from least to most recently used.
-    ///
-    /// Values used past the horizon are sorted only once the iteration gets
-    /// to them, so reading the least recently used ones costs no sort.
-    fn oldest_first(&self) -> impl Iterator<Item = (K, &V)> {
-        let settled = self.order.iter().filter_map(|&(touch, key)| {
-            self.values
-                .get(&key)
-                .filter(|value| value.last_touch() == touch)
-                .map(|value| (key, value))
-        });
-        let unsettled = core::iter::once(()).flat_map(|()| {
-            let mut unsettled = self
-                .values
-                .iter()
-                .filter(|(key, value)| {
-                    self.horizon
-                        .is_none_or(|horizon| (value.last_touch(), **key) > horizon)
-                })
-                .map(|(key, value)| (*key, value))
-                .collect::<Vec<_>>();
-            unsettled.sort_unstable_by_key(|&(key, value)| (value.last_touch(), key));
-            unsettled
-        });
-        settled.chain(unsettled)
     }
 
     /// Stamps the cached value of `key` with `touch` and returns it.
@@ -3099,12 +2816,6 @@ pub(in crate::search::vector) struct MutationOpCache<D: Distance> {
     degree_limits: NeighborDegreeLimits,
     next_touch: CacheSequence,
     stats: VectorBuildSessionStats,
-    enforce_local_limits: bool,
-    /// Neighbor rows past which a one-off cache evicts: lowered by tests to
-    /// reach the bound with a small graph; every other build evicts past
-    /// [`VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT`] and carries no field.
-    #[cfg(test)]
-    neighbor_limit: usize,
     /// Rows whose logical value changed during the current entity.
     entity_changed_neighbors: BTreeSet<NeighborRowId>,
     /// Highest layer ever installed in `items`; bounds targeted invalidation.
@@ -3142,47 +2853,12 @@ impl<D: Distance> MutationOpCache<D> {
                 .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?,
             next_touch: CacheSequence::initial(),
             stats: VectorBuildSessionStats::default(),
-            enforce_local_limits: true,
-            #[cfg(test)]
-            neighbor_limit: VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT,
             entity_changed_neighbors: BTreeSet::new(),
             max_item_layer: 0,
             max_neighbor_layer: 0,
             scratch: MutationScratch::default(),
             shared: SharedGraphAccess::None,
         })
-    }
-
-    /// Transfers limit ownership to the complete reusable build session.
-    fn into_build_session_cache(mut self) -> Self {
-        self.enforce_local_limits = false;
-        self
-    }
-
-    /// Returns whether one-operation eviction remains authoritative.
-    pub(in crate::search::vector) const fn enforces_local_limits(&self) -> bool {
-        self.enforce_local_limits
-    }
-
-    /// Lowers the neighbor rows a one-off cache holds before it evicts, so a
-    /// test fills it to its bound with a small graph.
-    #[cfg(test)]
-    pub(in crate::search::vector) const fn with_neighbor_limit_for_tests(
-        mut self,
-        rows: usize,
-    ) -> Self {
-        self.neighbor_limit = rows;
-        self
-    }
-
-    /// Returns the neighbor rows a one-off cache holds before it evicts:
-    /// [`VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT`] outside tests that lowered it.
-    pub(in crate::search::vector) const fn neighbor_limit(&self) -> usize {
-        #[cfg(test)]
-        let rows = self.neighbor_limit;
-        #[cfg(not(test))]
-        let rows = VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT;
-        rows
     }
 
     /// Starts one entity boundary for explicit Serializable Snapshot read intent.
@@ -3318,8 +2994,7 @@ impl<D: Distance> MutationOpCache<D> {
     /// Creates a worker's private overlay of `graph`.
     fn shared_overlay(limits: MutationDegreeLimits, graph: Arc<SharedGraph<D>>) -> Self {
         let mut overlay = Self::with_degree_limits(limits.layer0.get(), limits.upper.get())
-            .expect("validated degree limits build a cache")
-            .into_build_session_cache();
+            .expect("validated degree limits build a cache");
         overlay.shared = SharedGraphAccess::Worker(graph);
         overlay
     }
@@ -3630,7 +3305,7 @@ impl<D: Distance> MutationOpCache<D> {
         }
     }
 
-    /// Removes the item entry paired with one evicted neighbor row.
+    /// Removes one layer-specific item state.
     pub(in crate::search::vector) fn remove_item(&mut self, layer: u16, node_id: NodeId) {
         let Some(removed) = self.items.remove(&(layer, node_id)) else {
             return;
@@ -3719,16 +3394,6 @@ impl<D: Distance> MutationOpCache<D> {
         self.simhashes.len()
     }
 
-    /// Evicts the deterministic least-recently-used SimHash in this namespace.
-    pub(in crate::search::vector) fn evict_oldest_simhash(&mut self) -> bool {
-        let Some((_, node_id)) = self.simhashes.oldest() else {
-            return false;
-        };
-        self.invalidate_simhash(node_id);
-        self.stats.simhash_evictions = self.stats.simhash_evictions.saturating_add(1);
-        true
-    }
-
     /// Returns retained decoded payload bytes for this namespace.
     #[cfg(test)]
     fn retained_payload_bytes(&self) -> Result<usize, HelixDbError> {
@@ -3738,17 +3403,6 @@ impl<D: Distance> MutationOpCache<D> {
     /// Returns the least recently used dirty row.
     pub(in crate::search::vector) fn oldest_dirty_neighbor(&self) -> Option<NeighborRowId> {
         self.dirty_neighbor_recency.first().map(|(_, row)| *row)
-    }
-
-    /// Returns the least recently used clean row.
-    ///
-    /// Dirty rows used before it are skipped, so this costs `O(1)` whenever no
-    /// row is dirty, as when bounded eviction has flushed every dirty row.
-    pub(in crate::search::vector) fn oldest_clean_neighbor(&self) -> Option<NeighborRowId> {
-        self.neighbor_rows
-            .oldest_first()
-            .find(|(_, cached)| !cached.is_dirty())
-            .map(|(row, _)| row)
     }
 
     /// Allocates the next recency value, renumbering the bounded cache on overflow.
@@ -4165,8 +3819,7 @@ impl<D: Distance> VectorBuildSession<D> {
                 cache
             }
             None => {
-                let cache = MutationOpCache::with_degree_limits(layer0_degree, upper_degree)?
-                    .into_build_session_cache();
+                let cache = MutationOpCache::with_degree_limits(layer0_degree, upper_degree)?;
                 self.entity_changes
                     .entry(identity.clone())
                     .or_default()
@@ -4795,6 +4448,7 @@ mod tests {
     use super::*;
     use crate::encoding::v2::keys::indexes::vector::{VectorEntryCandidateNodeKey, VectorKey};
     use crate::search::vector::distance::Euclidean;
+    use crate::search::vector::test_support;
 
     fn session_identity(
         scope: crate::encoding::v2::keys::scope::DataScope,
@@ -4873,14 +4527,6 @@ mod tests {
         neighbors(owner, vec![NodeId::from(token) + 100])
     }
 
-    /// Selects the oldest reference row of the requested state.
-    fn reference_oldest(rows: &HashMap<NodeId, ReferenceNeighbor>, dirty: bool) -> Option<NodeId> {
-        rows.iter()
-            .filter(|(_, cached)| cached.is_dirty() == dirty)
-            .min_by_key(|(node_id, cached)| (cached.last_touch, **node_id))
-            .map(|(node_id, _)| *node_id)
-    }
-
     /// Compares every observable production row and eviction choice with the model.
     fn assert_matches_reference(
         cache: &MutationOpCache<crate::search::vector::distance::Cosine>,
@@ -4917,16 +4563,15 @@ mod tests {
             }
         }
         assert_eq!(
-            cache.oldest_clean_neighbor(),
-            reference_oldest(rows, false).map(|node_id| {
-                MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, node_id)
-            })
-        );
-        assert_eq!(
             cache.oldest_dirty_neighbor(),
-            reference_oldest(rows, true).map(|node_id| {
-                MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, node_id)
-            })
+            rows.iter()
+                .filter(|(_, cached)| cached.is_dirty())
+                .min_by_key(|(node_id, cached)| (cached.last_touch, **node_id))
+                .map(|(node_id, _)| {
+                    MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(
+                        0, *node_id,
+                    )
+                })
         );
         assert_eq!(
             cache.neighbor_rows.oldest().map(|(_, row)| row),
@@ -4941,38 +4586,45 @@ mod tests {
         );
     }
 
-    /// Asserts that every recency order of `cache` agrees with its values.
+    /// Returns every value of `map` at its touch, least recently used first,
+    /// after asserting that the order agrees with them.
     ///
-    /// Each order sorts, starts current, lists every value exactly once among
+    /// The order sorts, starts current, lists every value exactly once among
     /// its current entries and the values past its horizon, and stays within
-    /// its compaction and allocation bounds; the dirty set holds exactly the
+    /// its compaction and allocation bounds.
+    fn lru_entries<K: Copy + Ord + core::hash::Hash + core::fmt::Debug, V: Touched>(
+        map: &RecencyMap<K, V>,
+    ) -> Vec<(CacheSequence, K)> {
+        assert!(map
+            .order
+            .iter()
+            .zip(map.order.iter().skip(1))
+            .all(|(older, newer)| older < newer));
+        assert!(map.order.len() <= 2 * map.len());
+        assert!(map.order.capacity() <= 4 * map.len().max(1));
+        let mut entries = map
+            .iter()
+            .map(|(key, value)| (value.last_touch(), *key))
+            .collect::<Vec<_>>();
+        entries.sort_unstable();
+        for entry in &entries {
+            assert_ne!(
+                map.order.binary_search(entry).is_ok(),
+                map.horizon.is_none_or(|horizon| *entry > horizon),
+                "{entry:?} is listed or past the horizon, never both"
+            );
+        }
+        assert_eq!(map.oldest(), entries.first().copied());
+        entries
+    }
+
+    /// Asserts that every recency order of `cache` agrees with its values,
+    /// as [`lru_entries`] checks it, and that the dirty set holds exactly the
     /// dirty rows at their recency.
     fn assert_recency_is_consistent<D: Distance>(cache: &MutationOpCache<D>) {
-        fn check<K: Copy + Ord + core::hash::Hash + core::fmt::Debug, V: Touched>(
-            map: &RecencyMap<K, V>,
-        ) {
-            assert!(map
-                .order
-                .iter()
-                .zip(map.order.iter().skip(1))
-                .all(|(older, newer)| older < newer));
-            assert!(map.order.len() <= 2 * map.len());
-            assert!(map.order.capacity() <= 4 * map.len().max(1));
-            let current = map
-                .oldest_first()
-                .map(|(key, value)| (value.last_touch(), key))
-                .collect::<Vec<_>>();
-            let mut expected = map
-                .iter()
-                .map(|(key, value)| (value.last_touch(), *key))
-                .collect::<Vec<_>>();
-            expected.sort_unstable();
-            assert_eq!(current, expected);
-            assert_eq!(map.oldest(), expected.first().copied());
-        }
-        check(&cache.items);
-        check(&cache.neighbor_rows);
-        check(&cache.simhashes);
+        lru_entries(&cache.items);
+        lru_entries(&cache.neighbor_rows);
+        lru_entries(&cache.simhashes);
         let dirty = cache
             .neighbor_rows
             .iter()
@@ -5023,7 +4675,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_oldest_selection_uses_recency_and_state() {
+    fn oldest_selection_uses_recency_and_state() {
         let mut cache = MutationOpCache::<crate::search::vector::distance::Cosine>::default();
         let first = MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, 1);
         let second = MutationOpCache::<crate::search::vector::distance::Cosine>::node_row_id(0, 2);
@@ -5038,7 +4690,10 @@ mod tests {
             .stage_loaded_neighbor(third, neighbors(3, vec![5]))
             .unwrap();
 
-        assert_eq!(cache.oldest_clean_neighbor(), Some(second));
+        assert_eq!(
+            cache.neighbor_rows.oldest().map(|(_, row)| row),
+            Some(second)
+        );
         assert_eq!(cache.oldest_dirty_neighbor(), Some(first));
     }
 
@@ -5379,7 +5034,7 @@ mod tests {
     }
 
     /// Replaying every node's exact vector at its layer, through the session
-    /// that built the graph, a cold session, and a one-off cache, attempts no
+    /// that built the graph, a cold session, and a session per upsert, attempts no
     /// write and leaves the building session's entries as they were.
     #[tokio::test]
     async fn replayed_upserts_stage_no_row_and_leave_the_session_untouched() {
@@ -5416,8 +5071,7 @@ mod tests {
                 .stage_upsert_at_layer_with_session(&measured, node_id, &vector, layer, &mut cold)
                 .await
                 .unwrap();
-            index
-                .stage_upsert_at_layer(&measured, node_id, &vector, layer)
+            test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
                 .await
                 .unwrap();
         }
@@ -5518,14 +5172,7 @@ mod tests {
         let (db, index) = replay_graph("vector-replay-random-layer", &mut session).await;
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                9,
-                &replay_vector(9),
-                VectorInsertContract::Upsert,
-                None,
-            )
+        test_support::upsert(&index, &measured, 9, &replay_vector(9), None)
             .await
             .unwrap();
         assert!(measured.measurement().unwrap().operations() > 0);
@@ -5763,9 +5410,9 @@ mod tests {
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
         let identity = session_identity(DataScope::LegacyUnscoped, 82);
-        let entries = VECTOR_BUILD_SIMHASH_CACHE_LIMIT + VECTOR_BUILD_ITEM_CACHE_LIMIT;
-        // 16 MiB keeps more SimHashes than the old per-step class cap. 1 MiB
-        // holds their bytes too, but caps the class at one entry per KiB.
+        let entries = 8_192;
+        // 16 MiB keeps every SimHash. 1 MiB holds their bytes too, but caps
+        // the class at one entry per KiB.
         for (budget, kept) in [(16 << 20, entries), (1 << 20, 1 << 10)] {
             let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(budget).unwrap());
             let mut cache = session.take_cache(&identity, 8, 4).unwrap();
@@ -6676,16 +6323,8 @@ mod tests {
                     .iter()
                     .map(|(key, touch)| (*touch, *key))
                     .collect::<BTreeSet<_>>();
-                prop_assert_eq!(map.oldest(), expected.first().copied());
-                prop_assert_eq!(
-                    map.oldest_first()
-                        .map(|(key, cached)| (cached.last_touch, key))
-                        .collect::<Vec<_>>(),
-                    expected.into_iter().collect::<Vec<_>>()
-                );
+                prop_assert_eq!(lru_entries(&map), expected.into_iter().collect::<Vec<_>>());
                 prop_assert_eq!(map.len(), model.len());
-                prop_assert!(map.order.len() <= 2 * map.len());
-                prop_assert!(map.order.capacity() <= 4 * map.len().max(1));
             }
         }
     }
@@ -6701,11 +6340,7 @@ mod tests {
             value: None,
             last_touch: CacheSequence(touch),
         };
-        let entries = |map: &RecencyMap<NodeId, CachedSimHash>| {
-            map.oldest_first()
-                .map(|(key, cached)| (cached.last_touch, key))
-                .collect::<VecDeque<_>>()
-        };
+        let entries = |map: &RecencyMap<NodeId, CachedSimHash>| VecDeque::from(lru_entries(map));
         let settled = |entries: &[(u64, NodeId)]| {
             entries
                 .iter()
@@ -6755,8 +6390,9 @@ mod tests {
     #[test]
     fn recency_order_lists_a_touch_at_its_horizon() {
         let entries = |map: &RecencyMap<NodeId, CachedSimHash>| {
-            map.oldest_first()
-                .map(|(key, cached)| (cached.last_touch.0, key))
+            lru_entries(map)
+                .into_iter()
+                .map(|(touch, key)| (touch.0, key))
                 .collect::<Vec<_>>()
         };
         let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
@@ -6799,8 +6435,7 @@ mod tests {
     fn recency_order_allocation_follows_its_values() {
         let within_bound =
             |map: &RecencyMap<NodeId, CachedSimHash>| map.order.capacity() <= 4 * map.len().max(1);
-        let simhash_limit = u64::try_from(VECTOR_BUILD_SIMHASH_CACHE_LIMIT).unwrap();
-        for values in [1, 3, 512, simhash_limit] {
+        for values in [1, 3, 512, 4_096] {
             let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
             let mut model = BTreeMap::<NodeId, CacheSequence>::new();
             let mut sequence = 0_u64;
@@ -6856,19 +6491,14 @@ mod tests {
                     .map(|(node_id, touch)| (*touch, *node_id))
                     .collect::<Vec<_>>();
                 expected.sort_unstable();
-                assert_eq!(
-                    map.oldest_first()
-                        .map(|(node_id, cached)| (cached.last_touch, node_id))
-                        .collect::<Vec<_>>(),
-                    expected
-                );
+                assert_eq!(lru_entries(&map), expected);
             }
             assert!(map.order.is_empty());
         }
     }
 
     #[test]
-    fn hits_and_replacements_defer_local_eviction() {
+    fn hits_and_replacements_defer_eviction() {
         let mut cache = MutationOpCache::<crate::search::vector::distance::Cosine>::default();
         for node_id in 1..=3 {
             cache.put_item(0, node_id, None, 1);
@@ -6887,20 +6517,17 @@ mod tests {
         })
         .collect::<Vec<_>>();
         assert_eq!(evicted_items, [3, 1, 2]);
+        // A session evicts a SimHash by invalidating its oldest.
         let evicted_simhashes = std::iter::from_fn(|| {
             let (_, node_id) = cache.simhashes.oldest()?;
-            assert!(cache.evict_oldest_simhash());
+            cache.invalidate_simhash(node_id);
             Some(node_id)
         })
         .collect::<Vec<_>>();
         assert_eq!(evicted_simhashes, [3, 2, 1]);
         assert!(!cache.evict_oldest_item());
-        assert!(!cache.evict_oldest_simhash());
         assert_eq!(cache.retained_payload_bytes().unwrap(), 0);
-        assert_eq!(
-            (cache.stats.item_evictions, cache.stats.simhash_evictions),
-            (3, 3)
-        );
+        assert_eq!(cache.stats.item_evictions, 3);
         assert!(cache.items.order.is_empty() && cache.simhashes.order.is_empty());
     }
 

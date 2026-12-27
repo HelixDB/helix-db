@@ -497,9 +497,9 @@ async fn populate_named_legacy_vector<D: crate::search::vector::Distance>(
         )),
     }
     .to_bytes();
-    let index = crate::search::vector::VectorIndex::<D>::for_legacy_migration(
+    let index = crate::search::vector::test_support::index::<D>(
         physical_name,
-        DataScope::LegacyUnscoped,
+        definition.dimension() as usize,
     );
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
@@ -526,10 +526,15 @@ async fn populate_named_legacy_vector<D: crate::search::vector::Distance>(
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
         .expect("legacy vector population transaction opens");
-    index
-        .insert(&transaction, entity_id, vector)
-        .await
-        .expect("legacy vector inserts");
+    crate::search::vector::test_support::upsert(
+        &index,
+        &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+        entity_id,
+        vector,
+        None,
+    )
+    .await
+    .expect("legacy vector inserts");
     transaction
         .commit()
         .await
@@ -2976,10 +2981,15 @@ async fn prepare_vector_recovery(recovery_stage: VectorRecoveryStage) -> Prepare
                 .inner_db()
                 .begin(IsolationLevel::SerializableSnapshot)
                 .expect("retained current vector transaction opens");
-            crate::search::vector::VectorIndex::<
-                crate::search::vector::distance::Cosine,
-            >::from_generation(&current_generation)
-            .insert(&transaction, 77, &[1.0, 0.0, 0.0])
+            crate::search::vector::test_support::upsert(
+                &crate::search::vector::VectorIndex::<
+                    crate::search::vector::distance::Cosine,
+                >::from_generation(&current_generation),
+                &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+                77,
+                &[1.0, 0.0, 0.0],
+                None,
+            )
             .await
             .expect("retained current vector inserts");
             transaction

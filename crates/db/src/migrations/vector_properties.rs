@@ -486,18 +486,26 @@ mod tests {
         }
         .to_bytes();
         let index =
-            VectorIndex::<D>::for_legacy_migration(physical_name, DataScope::LegacyUnscoped);
+            vector::test_support::index::<D>(physical_name, definition.dimension() as usize);
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(definition, index.name()),
             )
             .await
             .unwrap();
         create.commit().await.unwrap();
         let insert = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.insert(&insert, entity_id, value).await.unwrap();
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&insert),
+            entity_id,
+            value,
+            None,
+        )
+        .await
+        .unwrap();
         insert.commit().await.unwrap();
         let current = index.get_metadata(db).await.unwrap().unwrap();
         db.put(

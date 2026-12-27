@@ -18,9 +18,9 @@ use crate::encoding::v2::keys::indexes::vector::{
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::search::vector::distance::{Cosine, Distance};
-use crate::search::vector::hnsw::mutation::VectorInsertContract;
 use crate::search::vector::read_fault::{FaultingRead, ReadFault};
 use crate::search::vector::storage::{VectorRows, VectorWriteRows};
+use crate::search::vector::test_support;
 use crate::search::vector::{
     encode_item, Item, MeasuredVectorTransaction, SimHashMode, VectorIndexConfig,
 };
@@ -144,11 +144,11 @@ async fn session_contracts() {
     ));
     txn.rollback();
 
-    let index = VectorIndex::<Cosine>::new("production-vector-search-contract-index");
+    let index = test_support::index::<Cosine>("production-vector-search-contract-index", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(4)
                 .with_m0(16)
@@ -218,14 +218,7 @@ async fn session_contracts() {
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -783,7 +776,10 @@ async fn run_recovery_contracts(db: &Db, index: &VectorIndex<Cosine>) {
     let empty = VectorIndex::<Cosine>::new("production-vector-search-unrecoverable-entry");
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty
-        .create(&txn, VectorIndexConfig::new(empty.name(), "embedding", 3))
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
+            VectorIndexConfig::new(empty.name(), "embedding", 3),
+        )
         .await
         .unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
@@ -1136,11 +1132,11 @@ fn policy_fixture_vector(seed: u64) -> Vec<f32> {
 /// Layers come from the vector seed rather than the random layer selector,
 /// so the graph, and therefore every search over it, is reproducible.
 async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> VectorIndex<D> {
-    let index = VectorIndex::<D>::new(name);
+    let index = test_support::index::<D>(name, POLICY_FIXTURE_DIMENSION);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", POLICY_FIXTURE_DIMENSION)
                 .with_ef_construction(48),
         )
@@ -1159,18 +1155,17 @@ async fn policy_fixture_index<D: Distance + 'static>(db: &Db, name: &str) -> Vec
                 .next()
                 .map(|state| (state >> 40) as f32 / (1_u64 << 24) as f32)
                 .unwrap();
-            index
-                .insert_with_measured_transaction(
-                    &measured,
-                    node_id,
-                    &policy_fixture_vector(node_id),
-                    VectorInsertContract::Upsert,
-                    Some(crate::search::vector::select_layer_from_uniform(
-                        ml, uniform,
-                    )),
-                )
-                .await
-                .unwrap();
+            test_support::upsert(
+                &index,
+                &measured,
+                node_id,
+                &policy_fixture_vector(node_id),
+                Some(crate::search::vector::select_layer_from_uniform(
+                    ml, uniform,
+                )),
+            )
+            .await
+            .unwrap();
         }
         txn.commit().await.unwrap();
     }
