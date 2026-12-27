@@ -34,7 +34,8 @@ pub(crate) struct VectorIndexConfig {
     pub(crate) ef_construction: usize,
     /// Maximum-layer multiplier.
     pub(crate) ml: f32,
-    /// SimHash collision threshold.
+    /// SimHash collision threshold. This field and the three below are part of
+    /// the stored contract; search reads none of them.
     pub(crate) simhash_threshold: usize,
     /// Layer-0 sampling ratio.
     pub(crate) sampling_ratio: f32,

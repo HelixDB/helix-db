@@ -44,7 +44,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
@@ -204,8 +203,6 @@ pub(in crate::search::vector) struct SimHashReadStats {
     pub(in crate::search::vector) reads: usize,
     /// Number of physical batch calls used by those reads.
     pub(in crate::search::vector) multi_get_calls: usize,
-    /// Time spent fetching SimHash rows from the stable read view.
-    pub(in crate::search::vector) fetch_ns: u64,
 }
 
 /// Complete resident-memory capability attached to one vector-index handle.
@@ -353,7 +350,7 @@ impl VectorMemoryAccess {
     ///
     /// The method reports exact stable-view reads. Corrupt deployed rows fail
     /// closed with index and operation context before entering either cache.
-    pub(in crate::search::vector) async fn fill_simhash_cache<const COLLECT_TIMING: bool, R>(
+    pub(in crate::search::vector) async fn fill_simhash_cache<R>(
         &self,
         read: &R,
         keyspace: &VectorRowKeyspace,
@@ -384,7 +381,6 @@ impl VectorMemoryAccess {
             return Ok(stats);
         }
 
-        let fetch_start = COLLECT_TIMING.then(Instant::now);
         let fetched = VectorRows::new(read, keyspace)
             .simhash_rows(&fetch_ids)
             .await?;
@@ -407,17 +403,11 @@ impl VectorMemoryAccess {
                 }
             }
         }
-        if let Some(fetch_start) = fetch_start {
-            stats.fetch_ns = fetch_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        }
         Ok(stats)
     }
 
     /// Reads caller-ordered SimHash rows without allocating an operation-local map.
-    pub(in crate::search::vector) async fn read_simhash_rows_counted<
-        const COLLECT_TIMING: bool,
-        R,
-    >(
+    pub(in crate::search::vector) async fn read_simhash_rows_counted<R>(
         &self,
         read: &R,
         keyspace: &VectorRowKeyspace,
@@ -446,7 +436,6 @@ impl VectorMemoryAccess {
             return Ok((values, stats));
         }
 
-        let fetch_start = COLLECT_TIMING.then(Instant::now);
         let fetched = VectorRows::new(read, keyspace)
             .simhash_rows(&fetch_ids)
             .await?;
@@ -463,9 +452,6 @@ impl VectorMemoryAccess {
                     )));
                 }
             };
-        }
-        if let Some(fetch_start) = fetch_start {
-            stats.fetch_ns = fetch_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         }
         Ok((values, stats))
     }

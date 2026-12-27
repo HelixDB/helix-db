@@ -176,12 +176,8 @@ fn test_f32_simhash_similar_vectors() {
     let hash1 = unaligned1.compute_simhash(&hasher).unwrap();
     let hash2 = unaligned2.compute_simhash(&hasher).unwrap();
 
-    let collisions = hash1.collision_count(&hash2);
-    assert!(
-        collisions > 50,
-        "Similar vectors should have >50 bit collisions, got {}",
-        collisions
-    );
+    let differing = hash1.hamming_distance(&hash2);
+    assert!(differing < 14, "{differing} bits differ");
 }
 
 #[test]
@@ -197,45 +193,8 @@ fn test_f32_simhash_dissimilar_vectors() {
     let hash1 = unaligned1.compute_simhash(&hasher).unwrap();
     let hash2 = unaligned2.compute_simhash(&hasher).unwrap();
 
-    let collisions = hash1.collision_count(&hash2);
-    assert!(
-        collisions < 20,
-        "Dissimilar vectors should have <20 bit collisions, got {}",
-        collisions
-    );
-}
-
-#[test]
-fn test_simhash_filtering_performance() {
-    let hasher = SimHasher::new(128);
-    let threshold = crate::search::vector::simhash::DEFAULT_SIMHASH_COLLISION_THRESHOLD;
-
-    let query = vec![1.0; 128];
-    let query_unaligned = UnalignedVector::from_slice(&query);
-    let query_hash = query_unaligned.compute_simhash(&hasher).unwrap();
-
-    let mut similar = vec![1.0; 128];
-    for value in similar.iter_mut().take(5) {
-        *value = 0.9; // Slightly different
-    }
-
-    let dissimilar = vec![-1.0; 128];
-
-    let similar_unaligned = UnalignedVector::from_slice(&similar);
-    let dissimilar_unaligned = UnalignedVector::from_slice(&dissimilar);
-
-    let similar_hash = similar_unaligned.compute_simhash(&hasher).unwrap();
-    let dissimilar_hash = dissimilar_unaligned.compute_simhash(&hasher).unwrap();
-
-    assert!(
-        similar_hash.passes_threshold(&query_hash, threshold),
-        "Similar vector should pass SimHash threshold"
-    );
-
-    assert!(
-        !dissimilar_hash.passes_threshold(&query_hash, threshold),
-        "Dissimilar vector should NOT pass SimHash threshold"
-    );
+    let differing = hash1.hamming_distance(&hash2);
+    assert!(differing > 44, "{differing} bits differ");
 }
 
 #[test]
@@ -271,23 +230,6 @@ fn test_zero_vector_simhash() {
 }
 
 #[test]
-fn test_simhash_collision_count() {
-    let hash1 = SimHash::from_bits(0xAAAA_AAAA_AAAA_AAAAu64);
-    let hash2 = SimHash::from_bits(0xAAAA_AAAA_AAAA_AAAAu64);
-    assert_eq!(hash1.collision_count(&hash2), 64);
-
-    let hash3 = SimHash::from_bits(0x5555_5555_5555_5555u64); // Inverted pattern
-    assert_eq!(hash1.collision_count(&hash3), 0);
-
-    let hash4 = SimHash::from_bits(0xAAAA_AAAA_0000_0000u64); // Upper 32 match, lower 32 differ
-    let collision_count = hash1.collision_count(&hash4);
-    // Upper 32 bits match completely (32 matches)
-    // Lower 32 bits: 0xAAAA_AAAA has 16 bits set, so 16 differ + 16 match
-    // Total: 32 + 16 = 48 matches
-    assert_eq!(collision_count, 48);
-}
-
-#[test]
 fn test_simhash_hamming_distance() {
     let hash1 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFFu64);
     let hash2 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFFu64);
@@ -298,19 +240,6 @@ fn test_simhash_hamming_distance() {
 
     let hash4 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFEu64);
     assert_eq!(hash1.hamming_distance(&hash4), 1);
-}
-
-#[test]
-fn test_simhash_threshold() {
-    // All bits set
-    let hash1 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFFFu64);
-    // Lower 4 bits cleared (60 bits match)
-    let hash2 = SimHash::from_bits(0xFFFF_FFFF_FFFF_FFF0u64);
-
-    assert!(hash1.passes_threshold(&hash2, 60));
-    assert!(!hash1.passes_threshold(&hash2, 61));
-
-    assert!(hash1.passes_threshold(&hash2, 50));
 }
 
 #[test]
@@ -368,12 +297,8 @@ fn test_simhasher_similar_vectors() {
     let hash1 = hasher.hash_from_slice(&vector1).unwrap();
     let hash2 = hasher.hash_from_slice(&vector2).unwrap();
 
-    let collisions = hash1.collision_count(&hash2);
-    assert!(
-        collisions > 40,
-        "Expected >40 collisions, got {}",
-        collisions
-    );
+    let differing = hash1.hamming_distance(&hash2);
+    assert!(differing < 24, "{differing} bits differ");
 }
 
 #[test]
@@ -386,10 +311,6 @@ fn test_simhasher_dissimilar_vectors() {
     let hash1 = hasher.hash_from_slice(&vector1).unwrap();
     let hash2 = hasher.hash_from_slice(&vector2).unwrap();
 
-    let collisions = hash1.collision_count(&hash2);
-    assert!(
-        collisions < 20,
-        "Expected <20 collisions, got {}",
-        collisions
-    );
+    let differing = hash1.hamming_distance(&hash2);
+    assert!(differing > 44, "{differing} bits differ");
 }

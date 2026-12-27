@@ -138,7 +138,7 @@ pub use result::{
 };
 pub(crate) use result::{SearchResult, TypedVectorSearchResult};
 pub(crate) use seam::{MeasuredVectorTransaction, VectorWriteRecorder};
-pub use search_params::{SearchParams, SimHashMode};
+pub use search_params::SearchParams;
 pub use simhash::SimHasher;
 pub(crate) use simhash::SimHasherRegistry;
 pub(crate) use storage::migration::{

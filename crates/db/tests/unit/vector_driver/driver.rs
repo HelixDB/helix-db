@@ -22,8 +22,7 @@ use crate::index_lifecycle::{
     PhysicalGeneration, VectorPhysicalLayout,
 };
 use crate::search::vector::{
-    DistanceScore, SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorCleanupFrom,
-    VectorIndex,
+    DistanceScore, SearchParams, ValidatedVectorGenerationHandle, VectorCleanupFrom, VectorIndex,
 };
 
 #[tokio::test]
@@ -282,9 +281,6 @@ async fn active_unpartitioned_search_matches_deterministic_brute_force_oracle() 
     let params = SearchParams::new(VECTORS.len())
         .unwrap()
         .with_ef(VECTORS.len())
-        .unwrap()
-        .with_simhash_mode(SimHashMode::Off)
-        .with_pre_simhash_sampling_ratio(1.0)
         .unwrap();
     let actual = index.search(&db, &QUERY, &params).await.unwrap();
 

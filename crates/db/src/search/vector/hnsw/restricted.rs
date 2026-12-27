@@ -802,7 +802,7 @@ impl<D: Distance> VectorIndex<D> {
         stats: &mut RestrictedSearchStats,
     ) -> Result<Vec<(NodeId, CanonicalVectorRowKey)>, HelixDbError> {
         let (keys, reads) = self
-            .resolve_canonical_vector_keys_batch_counted::<false>(read, ids, simhash_cache, context)
+            .resolve_canonical_vector_keys_batch_counted(read, ids, simhash_cache, context)
             .await?;
         stats.simhash_row_requests = stats.simhash_row_requests.saturating_add(reads.reads);
         stats.simhash_multi_get_calls = stats
@@ -898,7 +898,7 @@ impl<D: Distance> VectorIndex<D> {
         stats: &mut RestrictedSearchStats,
     ) -> Result<(), HelixDbError> {
         let reads = self
-            .fill_simhash_cache_for_nodes_counted::<false>(
+            .fill_simhash_cache_for_nodes_counted(
                 read,
                 &node_ids,
                 &mut bridge_state.simhash_cache,

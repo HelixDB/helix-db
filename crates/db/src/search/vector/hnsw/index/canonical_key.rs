@@ -45,11 +45,7 @@ impl<D: Distance> VectorIndex<D> {
     ///
     /// Shared memory is consulted only when the row is not transaction-dirty;
     /// typed storage distinguishes missing, valid, and corrupt deployed rows.
-    /// `COLLECT_TIMING` controls only wall-clock diagnostics; logical read counts
-    /// and all cache behavior are identical in both specializations.
-    pub(in crate::search::vector) async fn fill_simhash_cache_for_nodes_counted<
-        const COLLECT_TIMING: bool,
-    >(
+    pub(in crate::search::vector) async fn fill_simhash_cache_for_nodes_counted(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
@@ -57,25 +53,15 @@ impl<D: Distance> VectorIndex<D> {
         context: &'static str,
     ) -> Result<SimHashReadStats, HelixDbError> {
         self.memory_access
-            .fill_simhash_cache::<COLLECT_TIMING, _>(
-                txn,
-                &self.rows,
-                node_ids,
-                simhash_local_cache,
-                context,
-            )
+            .fill_simhash_cache(txn, &self.rows, node_ids, simhash_local_cache, context)
             .await
     }
 
     /// Resolves a caller-ordered node batch to optional canonical payload tokens.
     ///
     /// Mutation cleanup uses absence to represent a node with neither SimHash nor
-    /// layer-zero state. Search uses
-    /// [`Self::resolve_required_canonical_vector_keys_batch_counted`] so an
-    /// unresolved key cannot cross its boundary.
-    pub(in crate::search::vector) async fn resolve_canonical_vector_keys_batch_counted<
-        const COLLECT_TIMING: bool,
-    >(
+    /// layer-zero state.
+    pub(in crate::search::vector) async fn resolve_canonical_vector_keys_batch_counted(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_ids: &[NodeId],
@@ -83,12 +69,7 @@ impl<D: Distance> VectorIndex<D> {
         context: &'static str,
     ) -> Result<(Vec<Option<CanonicalVectorRowKey>>, SimHashReadStats), HelixDbError> {
         let stats = self
-            .fill_simhash_cache_for_nodes_counted::<COLLECT_TIMING>(
-                txn,
-                node_ids,
-                simhash_local_cache,
-                context,
-            )
+            .fill_simhash_cache_for_nodes_counted(txn, node_ids, simhash_local_cache, context)
             .await?;
 
         let keys = node_ids
@@ -105,47 +86,11 @@ impl<D: Distance> VectorIndex<D> {
         Ok((keys, stats))
     }
 
-    /// Resolves a caller-ordered node batch to complete canonical payload tokens.
-    ///
-    /// The non-optional result is the search boundary: a missing SimHash fails
-    /// before vector-row I/O, so callers cannot accidentally handle a strict
-    /// resolution as though absence were permitted.
-    pub(in crate::search::vector) async fn resolve_required_canonical_vector_keys_batch_counted<
-        const COLLECT_TIMING: bool,
-    >(
-        &self,
-        txn: &(impl DbReadOps + Send + Sync),
-        node_ids: &[NodeId],
-        simhash_local_cache: &mut HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
-        context: &'static str,
-    ) -> Result<(Vec<CanonicalVectorRowKey>, SimHashReadStats), HelixDbError> {
-        let stats = self
-            .fill_simhash_cache_for_nodes_counted::<COLLECT_TIMING>(
-                txn,
-                node_ids,
-                simhash_local_cache,
-                context,
-            )
-            .await?;
-        let keys = node_ids
-            .iter()
-            .map(|&node_id| {
-                let Some(hash) = simhash_local_cache.get(&node_id).copied().flatten() else {
-                    return Err(self.missing_simhash_error(node_id, context));
-                };
-                Ok(self.canonical_vector_key_from_simhash(node_id, hash))
-            })
-            .collect::<Result<Vec<_>, HelixDbError>>()?;
-        Ok((keys, stats))
-    }
-
     /// Resolves one canonical payload token and returns its exact SimHash reads.
     ///
     /// Mutation deletion permits absence only when both the SimHash and
-    /// layer-zero row are absent. Strict callers use the required batch boundary.
-    pub(in crate::search::vector) async fn resolve_canonical_vector_key_counted<
-        const COLLECT_TIMING: bool,
-    >(
+    /// layer-zero row are absent.
+    pub(in crate::search::vector) async fn resolve_canonical_vector_key_counted(
         &self,
         txn: &(impl DbReadOps + Send + Sync),
         node_id: NodeId,
@@ -153,7 +98,7 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<(Option<CanonicalVectorRowKey>, SimHashReadStats), HelixDbError> {
         let mut simhash_local_cache = HashMap::new();
         let (mut keys, mut stats) = self
-            .resolve_canonical_vector_keys_batch_counted::<COLLECT_TIMING>(
+            .resolve_canonical_vector_keys_batch_counted(
                 txn,
                 &[node_id],
                 &mut simhash_local_cache,
@@ -188,7 +133,7 @@ impl<D: Distance> VectorIndex<D> {
     ) -> Result<(CanonicalVectorRowKey, SimHashReadStats), HelixDbError> {
         let mut simhash_local_cache = HashMap::new();
         let stats = self
-            .fill_simhash_cache_for_nodes_counted::<true>(
+            .fill_simhash_cache_for_nodes_counted(
                 txn,
                 &[node_id],
                 &mut simhash_local_cache,

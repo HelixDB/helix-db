@@ -16,6 +16,8 @@ pub(crate) enum ReadFault {
     Point,
     /// Reject ordered batch reads.
     MultiGet,
+    /// Never answer ordered batch reads.
+    StalledMultiGet,
     /// Reject range and prefix scans.
     Scan,
 }
@@ -65,8 +67,10 @@ where
     where
         K: AsRef<[u8]> + Send + Sync,
     {
-        if self.fault == ReadFault::MultiGet {
-            return Err(self.error());
+        match self.fault {
+            ReadFault::MultiGet => return Err(self.error()),
+            ReadFault::StalledMultiGet => std::future::pending().await,
+            ReadFault::Point | ReadFault::Scan => {}
         }
         self.inner.multi_get_with_options(keys, options).await
     }

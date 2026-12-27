@@ -17,9 +17,8 @@
 //!
 //! Hooks sit at entity, step, search and storage-call boundaries. None runs
 //! per scored candidate: a distance memo counts its own lookups and hands the
-//! totals over once per entity ([`VectorSeam::replayed`]), and a search asks
-//! once whether its counters are wanted ([`VectorSeam::observes_searches`]),
-//! keeping none in the traversal it runs when they are not.
+//! totals over once per entity ([`VectorSeam::replayed`]), and a search hands
+//! its counters over once when it ends ([`VectorSeam::searched`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,7 +26,7 @@ use std::thread::ThreadId;
 
 use parking_lot::Mutex;
 
-use crate::search::vector::hnsw::search::SearchStats;
+use crate::search::vector::hnsw::layer0::SearchStats;
 
 /// Storage calls a fault position leaves alone: no fault is set.
 const NO_FAULT: usize = usize::MAX;
@@ -70,11 +69,8 @@ struct Hooks {
     /// The non-empty cycle of insertion layers the index handle picks
     /// instead of drawing them, and the position of its next pick.
     layers: OnceLock<(Box<[u16]>, AtomicUsize)>,
-    /// The seed every search of the index handle starts from instead of its
-    /// query-derived one.
-    search_seed: OnceLock<u64>,
     /// The counters of the index handle's last search, once a test asks for
-    /// them; until then searches keep none.
+    /// them.
     search_stats: Mutex<Option<SearchStats>>,
 }
 
@@ -90,7 +86,6 @@ impl Default for Hooks {
             reads_until_failure: AtomicUsize::new(NO_FAULT),
             reads: AtomicU64::new(0),
             layers: OnceLock::new(),
-            search_seed: OnceLock::new(),
             search_stats: Mutex::new(None),
         }
     }
@@ -185,20 +180,6 @@ impl VectorSeam {
     pub(crate) fn scripted_layer(&self) -> Option<u16> {
         let (layers, next) = self.live()?.layers.get()?;
         Some(layers[next.fetch_add(1, Ordering::Relaxed) % layers.len()])
-    }
-
-    /// The seed a test fixed for every search, or `None` when each search
-    /// derives its own from the query.
-    #[inline]
-    pub(crate) fn search_seed(&self) -> Option<u64> {
-        self.live()?.search_seed.get().copied()
-    }
-
-    /// Whether a test asked for the counters of the index handle's searches.
-    #[inline]
-    pub(crate) fn observes_searches(&self) -> bool {
-        self.live()
-            .is_some_and(|hooks| hooks.search_stats.lock().is_some())
     }
 
     /// Keeps the counters of one completed search, if a test asked for them.
@@ -362,14 +343,6 @@ impl VectorSeam {
             .lock()
             .take()
             .expect("searches are observed")
-    }
-
-    /// Makes every search start from `seed` instead of its query.
-    pub(crate) fn seed_searches(&self, seed: u64) {
-        self.hooks()
-            .search_seed
-            .set(seed)
-            .expect("searches are seeded once");
     }
 
     /// Makes later upserts handle an exact replay as `replay` says.
