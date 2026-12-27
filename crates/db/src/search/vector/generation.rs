@@ -17,7 +17,7 @@ use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
     VectorPhysicalLayout, VectorRoutingLayoutV2,
 };
-use crate::search::vector::distance::Distance;
+use crate::search::vector::distance::{with_distance, Distance};
 use crate::search::vector::simhash::SimHashIdentity;
 use crate::search::vector::{VectorDimension, VectorDimensionError, VectorDistanceMetric};
 
@@ -324,17 +324,10 @@ impl ValidatedVectorGenerationHandle {
         let ActiveIndexHandle::Vector { descriptor, .. } = active else {
             return Err(VectorGenerationValidationError::NotVectorHandle);
         };
-        match descriptor.metric() {
-            VectorDistanceMetric::Cosine => Self::try_from_active::<
-                crate::search::vector::distance::Cosine,
-            >(active, physical_index_id),
-            VectorDistanceMetric::Euclidean => Self::try_from_active::<
-                crate::search::vector::distance::Euclidean,
-            >(active, physical_index_id),
-            VectorDistanceMetric::Manhattan => Self::try_from_active::<
-                crate::search::vector::distance::Manhattan,
-            >(active, physical_index_id),
-        }
+        with_distance!(
+            descriptor.metric(),
+            D => Self::try_from_active::<D>(active, physical_index_id)
+        )
     }
 
     /// Projects a generation capability from canonical active state.

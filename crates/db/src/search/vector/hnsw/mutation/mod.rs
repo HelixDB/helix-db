@@ -3434,6 +3434,10 @@ pub(crate) struct VectorBuildSession<D: Distance> {
     graph: SessionGraph<D>,
     /// A worker's distances for the entity planned next.
     next_memo: Option<DistanceMemo>,
+    /// Receives the thread of every [`Self::shrink_to`], for the contracts on
+    /// where a lifecycle driver shrinks its sessions.
+    #[cfg(test)]
+    shrink_threads: Option<Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>>,
 }
 
 /// Graph state a session retains for pre-search workers, in one namespace.
@@ -3545,9 +3549,20 @@ impl<D: Distance> VectorBuildSession<D> {
             scratch: MutationScratch::default(),
             graph: SessionGraph::None,
             next_memo: None,
+            #[cfg(test)]
+            shrink_threads: None,
         };
         session.set_max_retained_bytes(max_retained_bytes);
         session
+    }
+
+    /// Records the thread of every later [`Self::shrink_to`] in `threads`.
+    #[cfg(test)]
+    pub(crate) fn record_shrink_threads(
+        &mut self,
+        threads: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
+    ) {
+        self.shrink_threads = Some(threads);
     }
 
     /// Rebinds the retained byte budget and the class caps that scale with it.
@@ -4002,6 +4017,10 @@ impl<D: Distance> VectorBuildSession<D> {
     /// flush is needed; selecting one is an invariant violation. The session's
     /// own budget and class caps keep applying.
     pub(crate) fn shrink_to(&mut self, max_bytes: usize) -> Result<(), HelixDbError> {
+        #[cfg(test)]
+        self.shrink_threads
+            .iter()
+            .for_each(|threads| threads.lock().push(std::thread::current().id()));
         self.evict_until(max_bytes.min(self.max_payload_bytes), None)
     }
 

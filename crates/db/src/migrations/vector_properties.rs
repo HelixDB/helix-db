@@ -343,29 +343,12 @@ async fn materialize_properties(
                 )
             }
         };
-        let read = match definition.metric() {
-            vector::VectorDistanceMetric::Cosine => {
-                VectorIndex::<vector::distance::Cosine>::for_legacy_migration(physical_name, scope)
-                    .legacy_vector_for_migration(transaction, entity_id, definition)
-                    .await
-            }
-            vector::VectorDistanceMetric::Euclidean => {
-                VectorIndex::<vector::distance::Euclidean>::for_legacy_migration(
-                    physical_name,
-                    scope,
-                )
+        let read = vector::distance::with_distance!(
+            definition.metric(),
+            D => VectorIndex::<D>::for_legacy_migration(physical_name, scope)
                 .legacy_vector_for_migration(transaction, entity_id, definition)
                 .await
-            }
-            vector::VectorDistanceMetric::Manhattan => {
-                VectorIndex::<vector::distance::Manhattan>::for_legacy_migration(
-                    physical_name,
-                    scope,
-                )
-                .legacy_vector_for_migration(transaction, entity_id, definition)
-                .await
-            }
-        };
+        );
         let read = match read {
             Err(HelixDbError::InvalidVectorItem(
                 vector::VectorItemDecodeError::ZeroNormCosineVector,

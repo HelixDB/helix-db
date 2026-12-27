@@ -354,24 +354,10 @@ async fn process_once(
             };
             let metric = definition.metric();
             transaction.rollback();
-            match metric {
-                vector::VectorDistanceMetric::Cosine => {
-                    process_vector_stage::<vector::distance::Cosine>(db, scope, limits, job, target)
-                        .await
-                }
-                vector::VectorDistanceMetric::Euclidean => {
-                    process_vector_stage::<vector::distance::Euclidean>(
-                        db, scope, limits, job, target,
-                    )
-                    .await
-                }
-                vector::VectorDistanceMetric::Manhattan => {
-                    process_vector_stage::<vector::distance::Manhattan>(
-                        db, scope, limits, job, target,
-                    )
-                    .await
-                }
-            }
+            vector::distance::with_distance!(
+                metric,
+                D => process_vector_stage::<D>(db, scope, limits, job, target).await
+            )
         }
         MigrationState::Publish { .. } => publish(db, scope, job).await,
         MigrationState::Completed => Ok(()),

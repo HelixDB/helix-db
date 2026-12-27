@@ -2111,33 +2111,12 @@ pub(crate) async fn preflight_legacy_vector_reservations(db: &Db) -> Result<()> 
             {
                 continue;
             }
-            let legacy = match definition.metric() {
-                vector::VectorDistanceMetric::Cosine => {
-                    VectorIndex::<vector::distance::Cosine>::for_legacy_migration(
-                        &physical_name,
-                        scope,
-                    )
+            vector::distance::with_distance!(
+                definition.metric(),
+                D => VectorIndex::<D>::for_legacy_migration(&physical_name, scope)
                     .validate_legacy_metadata_contract(&transaction, &definition)
-                    .await
-                }
-                vector::VectorDistanceMetric::Euclidean => {
-                    VectorIndex::<vector::distance::Euclidean>::for_legacy_migration(
-                        &physical_name,
-                        scope,
-                    )
-                    .validate_legacy_metadata_contract(&transaction, &definition)
-                    .await
-                }
-                vector::VectorDistanceMetric::Manhattan => {
-                    VectorIndex::<vector::distance::Manhattan>::for_legacy_migration(
-                        &physical_name,
-                        scope,
-                    )
-                    .validate_legacy_metadata_contract(&transaction, &definition)
-                    .await
-                }
-            };
-            legacy?;
+                    .await?
+            );
             let physical_id = legacy_metadata_names
                 .get(&physical_name)
                 .copied()

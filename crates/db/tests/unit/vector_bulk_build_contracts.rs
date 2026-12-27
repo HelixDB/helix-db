@@ -32,7 +32,7 @@ use crate::index_lifecycle::{
     IndexOperationExecutionState, IndexStateV2, WriterEpoch,
 };
 use crate::search::vector::distance::Euclidean;
-use crate::search::vector::{SearchParams, SimHashMode};
+use crate::search::vector::{SearchParams, SimHashMode, VectorDistanceMetric};
 
 const SCOPE: DataScope = DataScope::LegacyUnscoped;
 /// Entity ids of the standard source are `0..SOURCE`.

@@ -54,7 +54,7 @@ use crate::encoding::v2::values::indexes::operation_queue::QueuedVectorReplaceme
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, ValidatedVectorGenerationHandle,
-    VectorCacheWriteSet, VectorDistanceMetric, VectorIndexConfig, VectorWriteRecorder,
+    VectorCacheWriteSet, VectorIndexConfig, VectorWriteRecorder,
 };
 
 use super::super::queue::publication::VectorPublicationResources;
@@ -159,56 +159,23 @@ pub(crate) async fn stage_active_effects(
     let reuse = latest_commit.map(checkpoint);
     let retain = checkpoint(commit);
     let target = VectorPlanTarget::publication(handle, cache_writes)?;
-    match definition.metric() {
-        VectorDistanceMetric::Cosine => {
-            stage_with_distance::<vector::distance::Cosine>(
-                db,
-                transaction,
-                &target,
-                definition,
-                effects,
-                limits,
-                reserved,
-                resources,
-                permit,
-                reuse,
-                retain,
-            )
-            .await
-        }
-        VectorDistanceMetric::Euclidean => {
-            stage_with_distance::<vector::distance::Euclidean>(
-                db,
-                transaction,
-                &target,
-                definition,
-                effects,
-                limits,
-                reserved,
-                resources,
-                permit,
-                reuse,
-                retain,
-            )
-            .await
-        }
-        VectorDistanceMetric::Manhattan => {
-            stage_with_distance::<vector::distance::Manhattan>(
-                db,
-                transaction,
-                &target,
-                definition,
-                effects,
-                limits,
-                reserved,
-                resources,
-                permit,
-                reuse,
-                retain,
-            )
-            .await
-        }
-    }
+    vector::distance::with_distance!(
+        definition.metric(),
+        D => stage_with_distance::<D>(
+            db,
+            transaction,
+            &target,
+            definition,
+            effects,
+            limits,
+            reserved,
+            resources,
+            permit,
+            reuse,
+            retain,
+        )
+        .await
+    )
 }
 
 #[allow(
