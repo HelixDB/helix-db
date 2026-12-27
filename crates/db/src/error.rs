@@ -2,7 +2,7 @@
 
 use crate::config::ConfigError;
 use crate::encoding::error::EncodingError;
-use crate::search::vector::{VectorConfigError, VectorItemDecodeError, VectorValidationError};
+use crate::vector_model::{VectorConfigError, VectorItemDecodeError, VectorValidationError};
 use helix_ast::error_code;
 /// Whether a unique-index error names a node or an edge.
 pub use helix_planner::catalog::ElementKind;
@@ -1112,7 +1112,7 @@ pub type Result<T> = std::result::Result<T, HelixDbError>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::vector::{VectorDimensionMismatch, VectorDistanceMetric};
+    use crate::vector_model::{VectorDimensionMismatch, VectorDistanceMetric};
     use helix_ast::error_code::QueryErrorCode as Code;
     use helix_planner::catalog::{ElementKind, SearchIndexKind};
     use helix_planner::error::PlannerError;

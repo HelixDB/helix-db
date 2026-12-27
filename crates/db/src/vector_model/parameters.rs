@@ -238,6 +238,13 @@ impl CollisionThreshold {
     }
 }
 
+/// Frozen deployed default for the 64-bit SimHash collision threshold.
+///
+/// New configuration uses the exact value previously produced by the retired
+/// heuristic for 64 bits and a 5% failure tolerance. Freezing it prevents a
+/// floating-point formula change from silently changing persisted defaults.
+pub const DEFAULT_SIMHASH_COLLISION_THRESHOLD: usize = 43;
+
 /// A finite, nonnegative score safe to use in total ordering.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DistanceScore(f32);

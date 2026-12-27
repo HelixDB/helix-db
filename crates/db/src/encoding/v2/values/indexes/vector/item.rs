@@ -225,7 +225,8 @@ mod tests {
     #[test]
     fn item_rows_have_frozen_bytes_for_every_metric() {
         use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-        use crate::search::vector::{decode_item, encode_item, Distance, Item, VectorDimension};
+        use crate::search::vector::{decode_item, encode_item, Distance, Item};
+        use crate::vector_model::VectorDimension;
 
         const THREE: [u8; 4] = [0x00, 0x00, 0x40, 0x40];
         const FOUR: [u8; 4] = [0x00, 0x00, 0x80, 0x40];
@@ -262,9 +263,8 @@ mod tests {
     #[test]
     fn malformed_item_rows_are_rejected_for_every_metric() {
         use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-        use crate::search::vector::{
-            decode_item, Distance, VectorDimension, VectorItemDecodeError,
-        };
+        use crate::search::vector::{decode_item, Distance};
+        use crate::vector_model::{VectorDimension, VectorItemDecodeError};
 
         const THREE: [u8; 4] = [0x00, 0x00, 0x40, 0x40];
         const FOUR: [u8; 4] = [0x00, 0x00, 0x80, 0x40];
