@@ -9,9 +9,8 @@ use std::sync::{
 };
 
 const NODES: usize = 12_000;
-/// Rows a query may work through between two turns: twice what one budget of
-/// batched rows holds.
-const ROWS_PER_TURN: usize = 4_096;
+/// Batched rows one budget holds, so rows a pass works through between two turns.
+const ROWS_PER_TURN: usize = 128 * crate::cooperate::ITEMS_PER_UNIT;
 
 /// The query's rows, and the turns another task of this one-thread runtime
 /// got while a run with everything cached was under way.
@@ -59,11 +58,46 @@ async fn run(
     (response.rows, turns)
 }
 
-/// Every pass a query makes over its rows gives another task a turn at least
-/// once for every [`ROWS_PER_TURN`] of them, so no pass can run uninterrupted
-/// behind one that yields.
+/// Every pass over rows in memory gives another task its turns. These queries
+/// read nothing, so all their turns come from those passes: with any one of
+/// them silent, the rest fall short of the count.
 #[tokio::test(flavor = "current_thread")]
-async fn queries_that_never_wait_give_other_tasks_a_turn() {
+async fn every_pass_over_rows_in_memory_gives_other_tasks_turns() {
+    let db = crate::execution::interpreter::test_support::open_db("cypher-yielding-passes").await;
+    for (query, passes) in [
+        // Unwinding, then counting.
+        ("UNWIND range(1,12000) AS a RETURN count(a)", 2),
+        // Unwinding, projecting, filtering, clearing the scope, then counting.
+        (
+            "UNWIND range(1,12000) AS a WITH a WHERE a > 0 RETURN count(a)",
+            5,
+        ),
+        // Unwinding, projecting, sort keys, clearing the scope, then counting.
+        (
+            "UNWIND range(1,12000) AS a WITH a ORDER BY a RETURN count(a)",
+            5,
+        ),
+        // Unwinding, grouping, projecting, clearing the scope and counting, and
+        // making the groups, which costs a unit each.
+        (
+            "UNWIND range(1,12000) AS a WITH a, count(*) AS c RETURN count(a)",
+            5 + crate::cooperate::ITEMS_PER_UNIT,
+        ),
+    ] {
+        let (rows, turns) = run(&db, query, 64).await;
+        assert_eq!(rows, vec![vec![serde_json::json!(NODES)]], "{query}");
+        assert!(
+            turns >= passes * NODES / ROWS_PER_TURN,
+            "{query}: another task ran {turns} times"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+/// Queries whose reads are all cached give another task turns too, at least as
+/// many as one pass over their rows would.
+#[tokio::test(flavor = "current_thread")]
+async fn cached_reads_give_other_tasks_turns() {
     let db = crate::execution::interpreter::test_support::open_db("cypher-yielding").await;
     db.cypher(crate::cypher::Request::new("CREATE (:Hub)"))
         .await
@@ -77,48 +111,25 @@ async fn queries_that_never_wait_give_other_tasks_a_turn() {
         .await
         .unwrap();
     }
-    for (query, expected, passes) in [
-        (
-            "MATCH ()-[e:LINK]->() WHERE e.i > 0 RETURN count(e)",
-            NODES,
-            1,
-        ),
+    for (query, expected) in [
+        ("MATCH ()-[e:LINK]->() WHERE e.i > 0 RETURN count(e)", NODES),
         (
             "MATCH (n:To) WHERE n.text CONTAINS 't' RETURN count(n)",
             NODES,
-            1,
         ),
-        ("MATCH (a:From)-[:LINK]->(b:To) RETURN count(b.i)", NODES, 2),
-        ("MATCH (n) RETURN count(n.i)", 2 * NODES, 2),
-        // Projection, sort keys, then the aggregation.
-        (
-            "MATCH (n:To) WITH n ORDER BY n.text RETURN count(n)",
-            NODES,
-            3,
-        ),
-        (
-            "UNWIND range(1,12000) AS a WITH a WHERE a > 0 RETURN count(a)",
-            NODES,
-            2,
-        ),
-        ("UNWIND range(1,12000) AS a RETURN count(a)", NODES, 2),
-        // As above, after the rows are unwound.
-        (
-            "UNWIND range(1,12000) AS a WITH a ORDER BY a RETURN count(a)",
-            NODES,
-            4,
-        ),
+        ("MATCH (a:From)-[:LINK]->(b:To) RETURN count(b.i)", NODES),
+        ("MATCH (n) RETURN count(n.i)", 2 * NODES),
+        ("MATCH (n:To) WITH n ORDER BY n.text RETURN count(n)", NODES),
         (
             "MATCH (n:To) WITH n.i AS i, count(*) AS c RETURN count(i)",
             NODES,
-            2,
         ),
-        ("MATCH (a:Hub), (b:To) RETURN count(b)", NODES, 1),
+        ("MATCH (a:Hub), (b:To) RETURN count(b)", NODES),
     ] {
         let (rows, turns) = run(&db, query, 64).await;
         assert_eq!(rows, vec![vec![serde_json::json!(expected)]], "{query}");
         assert!(
-            turns >= passes * NODES / ROWS_PER_TURN,
+            turns >= expected / ROWS_PER_TURN,
             "{query}: another task ran {turns} times"
         );
     }

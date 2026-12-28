@@ -8,7 +8,9 @@
 //! So long work spends the task's cooperative budget (128 units a poll) as it
 //! goes, and hands the thread back only once that runs out: loops spend one
 //! unit per row with [`tokio::task::consume_budget`], and work done a batch at
-//! a time spends for the whole batch with [`spend`]. The views requests read
+//! a time spends for the whole batch with [`spend`]. So a batch is the most a
+//! query computes without a chance to pause, and [`crate::cypher::Limits`]
+//! sets how wide one is (512 rows on the server). The views requests read
 //! through (transactions and the request read view) spend for every read. A
 //! small query stays within one budget and never gives up its thread.
 
