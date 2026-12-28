@@ -413,7 +413,10 @@ impl ExecutionContext<'_> {
         let discarded = skip.min(projected.len());
         drop(projected.drain(..discarded));
         // Projection is the scope boundary: release unreachable values/paths.
-        for row in &mut projected {
+        for (position, row) in projected.iter_mut().enumerate() {
+            if position.is_multiple_of(crate::cooperate::ITEMS_PER_UNIT) {
+                tokio::task::consume_budget().await;
+            }
             for (index, value) in row.iter_mut().enumerate() {
                 if !items.outputs().contains(&r::Slot(index as u32)) {
                     *value = r::Value::Null;

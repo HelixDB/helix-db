@@ -154,6 +154,7 @@ impl ExecutionContext<'_> {
         } in groups.groups.by_ref()
         {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             let group_bytes = accumulators.iter().fold(row_bytes(&base), |bytes, state| {
                 bytes.saturating_add(state.allocated_bytes())
             });

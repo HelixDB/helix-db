@@ -343,6 +343,9 @@ impl ExecutionContext<'_> {
                                 if out.len().is_multiple_of(limits.batch_rows) {
                                     self.check_execution_deadline()?;
                                 }
+                                if out.len().is_multiple_of(crate::cooperate::ITEMS_PER_UNIT) {
+                                    tokio::task::consume_budget().await;
+                                }
                                 out.push_replacing(row, *slot, value)?;
                             }
                         }
