@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
+import pickle
 import sys
 import types
 import unittest
@@ -469,6 +471,18 @@ class ClientTests(unittest.TestCase):
 
                 self.assertEqual(ctx.exception.code, expected_code)
                 self.assertEqual(ctx.exception.details, expected_details)
+
+    def test_helix_error_survives_pickling_and_copying(self) -> None:
+        error = remote_error(
+            b'{"error":"transaction_conflict","msg":"conflict","retryable":true,"details":{"a":1}}',
+            "Conflict",
+            status_code=409,
+        )
+
+        for restored in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+            self.assertIsInstance(restored, HelixError)
+            self.assertEqual(str(restored), str(error))
+            self.assertEqual(vars(restored), vars(error))
 
     def test_embedded_error_preserves_uniffi_code_and_message_fields(self) -> None:
         request = QueryRequest.read(read_batch())
