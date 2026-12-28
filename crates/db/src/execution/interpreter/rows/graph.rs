@@ -161,6 +161,9 @@ impl ExecutionContext<'_> {
         rows: &[r::Row],
         demand: &BTreeMap<r::Slot, r::PropertyDemand>,
     ) -> Result<GraphBatch> {
+        // Every loop over rows hydrates its batches here, even rows that hold
+        // no entity and so read nothing.
+        crate::cooperate::spend(rows.len()).await;
         self.check_execution_deadline()?;
         let mut entities = BTreeMap::<r::Entity, r::PropertyDemand>::new();
         let mut entity_memory = self.row_budget().reserve(0)?;

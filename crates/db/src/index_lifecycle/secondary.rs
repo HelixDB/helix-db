@@ -631,6 +631,7 @@ impl SecondaryMutationRuntime {
 
         let mut unique_keys = Vec::new();
         for change in &unique {
+            tokio::task::consume_budget().await;
             let target = target_of(change)?;
             for value in [change.old_value.as_ref(), change.new_value.as_ref()]
                 .into_iter()
@@ -665,6 +666,7 @@ impl SecondaryMutationRuntime {
 
         let mut bitmap_changes = BTreeMap::<Bytes, BTreeMap<u64, bool>>::new();
         for change in ordered {
+            tokio::task::consume_budget().await;
             let target = target_of(&change)?;
             match target.mode {
                 SecondaryMutationMode::RecordBuildDelta => {
@@ -725,6 +727,7 @@ impl SecondaryMutationRuntime {
         stage_bitmap_changes(transaction, &bitmap_changes)?;
 
         for change in &unique {
+            tokio::task::consume_budget().await;
             let target = target_of(change)?;
             match target.mode {
                 SecondaryMutationMode::RecordBuildDelta => {
@@ -752,6 +755,7 @@ impl SecondaryMutationRuntime {
             }
         }
         for change in unique {
+            tokio::task::consume_budget().await;
             let target = target_of(&change)?;
             match target.mode {
                 SecondaryMutationMode::RecordBuildDelta => {

@@ -246,6 +246,8 @@ impl crate::index_lifecycle::repository::LayoutView for StableRequestReadView {
     }
 }
 
+/// Point and batched reads spend cooperative budget, as [`crate::cooperate`]
+/// explains; a scan's iterator does so itself.
 #[async_trait::async_trait]
 impl DbReadOps for StableRequestReadView {
     async fn get_with_options<K: AsRef<[u8]> + Send>(
@@ -253,6 +255,7 @@ impl DbReadOps for StableRequestReadView {
         key: K,
         options: &slatedb::config::ReadOptions,
     ) -> std::result::Result<Option<bytes::Bytes>, slatedb::Error> {
+        tokio::task::consume_budget().await;
         match self {
             Self::ReaderSnapshot { snapshot, .. } | Self::WriterSnapshot { snapshot, .. } => {
                 snapshot.get_with_options(key, options).await
@@ -265,6 +268,7 @@ impl DbReadOps for StableRequestReadView {
         key: K,
         options: &slatedb::config::ReadOptions,
     ) -> std::result::Result<Option<slatedb::KeyValue>, slatedb::Error> {
+        tokio::task::consume_budget().await;
         match self {
             Self::ReaderSnapshot { snapshot, .. } | Self::WriterSnapshot { snapshot, .. } => {
                 snapshot.get_key_value_with_options(key, options).await
@@ -280,6 +284,7 @@ impl DbReadOps for StableRequestReadView {
     where
         K: AsRef<[u8]> + Send + Sync,
     {
+        crate::cooperate::spend(keys.len()).await;
         match self {
             Self::ReaderSnapshot { snapshot, .. } | Self::WriterSnapshot { snapshot, .. } => {
                 snapshot.multi_get_with_options(keys, options).await

@@ -33,6 +33,7 @@ pub mod bench_internals;
 pub mod benchmark;
 mod commit_completion;
 pub mod config;
+mod cooperate;
 pub mod cypher;
 pub mod encoding;
 pub mod error;

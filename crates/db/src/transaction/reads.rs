@@ -1,6 +1,9 @@
 //! Synchronous admission at the backend boxed-read trait boundary.
 //! Every entry point creates exactly one admitted future; defaults are overridden
 //! so they cannot allocate an extra frame before reaching this boundary.
+//!
+//! Every point and batched read also spends cooperative budget, as
+//! [`crate::cooperate`] explains.
 
 use super::{call, storage_error, Owned, ReadKind, ReadSource, View};
 use bytes::Bytes;
@@ -23,6 +26,7 @@ macro_rules! read_ops {
             {
                 let view = self.read_context().0;
                 call::admit(view.tracking.map(|tracker| &tracker.budget), async move {
+                    tokio::task::consume_budget().await;
                     self.before_read(ReadKind::Point)?;
                     let _memory = view
                         .tracking
@@ -46,6 +50,7 @@ macro_rules! read_ops {
             {
                 let view = self.read_context().0;
                 call::admit(view.tracking.map(|tracker| &tracker.budget), async move {
+                    tokio::task::consume_budget().await;
                     self.before_read(ReadKind::Point)?;
                     let _memory = view
                         .tracking
@@ -67,6 +72,7 @@ macro_rules! read_ops {
             {
                 let view = self.read_context().0;
                 call::admit(view.tracking.map(|tracker| &tracker.budget), async move {
+                    tokio::task::consume_budget().await;
                     self.before_read(ReadKind::Point)?;
                     let _memory = view
                         .tracking
@@ -90,6 +96,7 @@ macro_rules! read_ops {
             {
                 let view = self.read_context().0;
                 call::admit(view.tracking.map(|tracker| &tracker.budget), async move {
+                    tokio::task::consume_budget().await;
                     self.before_read(ReadKind::Point)?;
                     let _memory = view
                         .tracking
@@ -112,6 +119,7 @@ macro_rules! read_ops {
             {
                 let view = self.read_context().0;
                 call::admit(view.tracking.map(|tracker| &tracker.budget), async move {
+                    crate::cooperate::spend(keys.len()).await;
                     self.before_read(ReadKind::MultiGet { keys: keys.len() })?;
                     let _memory = view
                         .tracking
@@ -136,6 +144,7 @@ macro_rules! read_ops {
             {
                 let view = self.read_context().0;
                 call::admit(view.tracking.map(|tracker| &tracker.budget), async move {
+                    crate::cooperate::spend(keys.len()).await;
                     self.before_read(ReadKind::MultiGet { keys: keys.len() })?;
                     let _memory = view
                         .tracking
