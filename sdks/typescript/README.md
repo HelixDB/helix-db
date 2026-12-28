@@ -107,6 +107,11 @@ remains supported as a deprecated compatibility alias.
 `details`. See the canonical
 [query error-code reference](../../docs/database/helix-db/query-guides/error-handling.mdx).
 
+For a `Network` failure, `HelixError.cause` is the original `fetch` error. In
+Node.js its own `cause` carries the system error code, which separates a request
+that was never sent (`ECONNREFUSED`, `ENOTFOUND`) from one with an unknown
+outcome (`ECONNRESET`).
+
 Remote errors expose `statusCode`, `code`, `serverMessage`, `serverDetails`, and
 the decoded response `rawBody`. Retry idempotent reads after rate limits or
 temporary server failures with backoff:
