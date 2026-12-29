@@ -85,6 +85,7 @@ impl<'db> ExecutionContext<'db> {
         let mut rows_and_properties = Vec::with_capacity(rows.len());
         for row in rows {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             let properties = self
                 .node_create_properties(&row, label, assignments)
                 .await?;
@@ -95,6 +96,7 @@ impl<'db> ExecutionContext<'db> {
 
         for ((row, properties), id) in rows_and_properties.into_iter().zip(ids) {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             self.store_node(&scope.txn, id, properties, &mut scope.index_context)
                 .await?;
 
@@ -146,6 +148,7 @@ impl<'db> ExecutionContext<'db> {
         let mut source_rows_and_properties = Vec::with_capacity(source_rows.len());
         for (row, from) in source_rows {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             let properties = self
                 .edge_create_properties(&row, label, assignments)
                 .await?;
@@ -179,9 +182,11 @@ impl<'db> ExecutionContext<'db> {
 
         for (row, from, properties) in source_rows_and_properties {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             endpoint_existence.require(from)?;
             for to in &targets {
                 self.check_execution_deadline()?;
+                tokio::task::consume_budget().await;
                 endpoint_existence.require(*to)?;
                 let edge_id = next_edge_id;
                 next_edge_id += 1;
@@ -215,6 +220,7 @@ impl<'db> ExecutionContext<'db> {
         let mut values = Vec::with_capacity(rows.len());
         for row in &rows {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             values.push(self.property_input_value(row, value).await?);
         }
         let mut scope = self.take_or_begin_write_scope().await?;
@@ -239,6 +245,7 @@ impl<'db> ExecutionContext<'db> {
 
         for (row, value) in rows.iter().zip(values) {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             let property = Property::new(name.as_ref(), value);
             match row.current.as_ref() {
                 Some(ElementRef::Node(node_id)) => {
@@ -308,6 +315,7 @@ impl<'db> ExecutionContext<'db> {
 
         for row in &rows {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             match row.current.as_ref() {
                 Some(ElementRef::Node(node_id)) => {
                     let final_row = self
@@ -423,6 +431,7 @@ impl<'db> ExecutionContext<'db> {
             .collect::<Vec<_>>();
         for edge_id in edge_ids {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             self.delete_edge_observed(
                 &scope.txn,
                 edge_id,
@@ -466,6 +475,7 @@ impl<'db> ExecutionContext<'db> {
             .await?;
         for edge_id in edge_ids {
             self.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             self.delete_edge_observed(
                 &scope.txn,
                 edge_id,

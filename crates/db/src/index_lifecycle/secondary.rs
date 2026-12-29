@@ -55,9 +55,9 @@ use crate::encoding::v2::values::{
 };
 use crate::error::{HelixDbError, Result, SecondaryIndexValueError};
 use crate::index_lifecycle::outbox::{
-    CleanupEnd, CommittedOperationStep, CommittedStepState, IndexOperationDriver,
-    IndexOperationStepExecution, IndexOperationStepPermit, IndexOperationStepResult,
-    PreparedIndexOperationStep,
+    CleanupEnd, CommittedOperationStep, CommittedStepState, DriverPreparation,
+    IndexOperationDriver, IndexOperationStepExecution, IndexOperationStepPermit,
+    IndexOperationStepResult, PreparedIndexOperationStep,
 };
 use crate::index_lifecycle::repository::ReaderStorageCompatibility;
 use crate::index_lifecycle::work::{
@@ -631,6 +631,7 @@ impl SecondaryMutationRuntime {
 
         let mut unique_keys = Vec::new();
         for change in &unique {
+            tokio::task::consume_budget().await;
             let target = target_of(change)?;
             for value in [change.old_value.as_ref(), change.new_value.as_ref()]
                 .into_iter()
@@ -665,6 +666,7 @@ impl SecondaryMutationRuntime {
 
         let mut bitmap_changes = BTreeMap::<Bytes, BTreeMap<u64, bool>>::new();
         for change in ordered {
+            tokio::task::consume_budget().await;
             let target = target_of(&change)?;
             match target.mode {
                 SecondaryMutationMode::RecordBuildDelta => {
@@ -725,6 +727,7 @@ impl SecondaryMutationRuntime {
         stage_bitmap_changes(transaction, &bitmap_changes)?;
 
         for change in &unique {
+            tokio::task::consume_budget().await;
             let target = target_of(change)?;
             match target.mode {
                 SecondaryMutationMode::RecordBuildDelta => {
@@ -752,6 +755,7 @@ impl SecondaryMutationRuntime {
             }
         }
         for change in unique {
+            tokio::task::consume_budget().await;
             let target = target_of(&change)?;
             match target.mode {
                 SecondaryMutationMode::RecordBuildDelta => {
@@ -1567,6 +1571,7 @@ impl IndexOperationDriver for SecondaryIndexDriver {
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        _preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
         let record = load_operation_index(transaction, scope, operation).await?;
@@ -5858,7 +5863,7 @@ mod tests {
                 "User",
                 "embedding",
                 2,
-                crate::search::vector::VectorDistanceMetric::Cosine,
+                crate::vector_model::VectorDistanceMetric::Cosine,
             )
             .expect("vector fixture validates"),
         )
@@ -9742,10 +9747,10 @@ mod tests {
     /// the build until it activates equal to its source.
     #[tokio::test]
     async fn sustained_writes_converge_across_a_crash_inside_every_gated_step() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
         for element in [IndexElementKind::Node, IndexElementKind::Edge] {
-            let mut store = Arc::new(GatedWalStore::new());
+            let mut store = Arc::new(GatedWalStore::default());
             let path = "secondary-sustained-writes-crash";
             let open = |store: &Arc<GatedWalStore>| {
                 Db::builder(
@@ -9852,7 +9857,7 @@ mod tests {
                     .await
                     .expect("operation is readable");
                 if tail_lost {
-                    store.uploads.send_replace(WalUploads::Held);
+                    store.hold();
                 }
                 let lifecycle_rows = {
                     let crashing = execute_claimed_step(
@@ -9962,9 +9967,9 @@ mod tests {
     /// permits, and the activation completes once the upload lands.
     #[tokio::test]
     async fn activation_fences_nobody_while_earlier_commits_upload() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = Db::builder(
             "secondary-activation-tail-upload",
             Arc::clone(&store) as Arc<dyn slatedb::object_store::ObjectStore>,
@@ -9995,7 +10000,7 @@ mod tests {
         })
         .await;
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         let activation = drive_one(&db, &driver, operation_id, &mut claim_sequence);
         tokio::pin!(activation);
         // Long enough for the step to reach the upload it waits for.
@@ -10015,7 +10020,7 @@ mod tests {
                 .await
                 .expect("planning runs while the tail uploads"),
         );
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(10), activation)
                 .await
@@ -10462,6 +10467,7 @@ mod tests {
                 &transaction,
                 DataScope::LegacyUnscoped,
                 &operation,
+                DriverPreparation::Nothing,
                 limits,
             )
             .await
@@ -10753,6 +10759,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
+                    DriverPreparation::Nothing,
                     SearchIndexBackfillLimits::default().batch(),
                 )
                 .await
@@ -11907,6 +11914,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
+                    DriverPreparation::Nothing,
                     SearchIndexBackfillLimits::default().batch(),
                 )
                 .await
@@ -13687,7 +13695,14 @@ mod tests {
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("driver-owned catch-up transaction begins");
         driver
-            .step(&db, &transaction, scope, &operation, one_entity_limits())
+            .step(
+                &db,
+                &transaction,
+                scope,
+                &operation,
+                DriverPreparation::Nothing,
+                one_entity_limits(),
+            )
             .await
             .expect("driver-owned catch-up executes");
         transaction
@@ -13761,7 +13776,14 @@ mod tests {
         )
         .expect("one-update limits are internally consistent");
         let execution = driver
-            .step(&db, &transaction, scope, &operation, one_update_limits)
+            .step(
+                &db,
+                &transaction,
+                scope,
+                &operation,
+                DriverPreparation::Nothing,
+                one_update_limits,
+            )
             .await
             .expect("bounded driver-owned catch-up executes");
         assert!(
@@ -14564,6 +14586,7 @@ mod tests {
                     &transaction,
                     scope,
                     &operation,
+                    DriverPreparation::Nothing,
                     SearchIndexBackfillLimits::default().batch(),
                 )
                 .await

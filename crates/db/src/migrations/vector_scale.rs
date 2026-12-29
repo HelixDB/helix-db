@@ -35,6 +35,7 @@ use crate::encoding::v1::keys::vectors::{
 };
 use crate::encoding::v1::keys::{DataKeyKind, Key, NodePropertyKey};
 use crate::encoding::v1::values::vectors::simhash;
+use crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits;
 use crate::encoding::v2::keys::{GlobalKey, ManagedIndexKey as IndexKey, ScopedKey};
 use crate::encoding::v2::legacy::vector::metadata as legacy_metadata;
 use crate::encoding::v2::values::indexes::vector::metadata;
@@ -53,7 +54,6 @@ use crate::index_lifecycle::{
 };
 use crate::search::vector::distance::Cosine;
 use crate::search::vector::item::Item;
-use crate::search::vector::simhash::order_code_from_simhash_bits;
 use crate::search::vector::{self, VectorDistanceMetric, VectorIndexConfig, VectorIndexMetadata};
 
 use super::{
@@ -314,12 +314,14 @@ async fn run_inner(entity_count: u64) -> Result<VectorMigrationScaleReport> {
         unreachable!("vector runtime definition validates as vector")
     };
     let runtime = vector_definition.to_runtime();
-    let legacy_name = crate::search::vector_index_name(
+    let legacy_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    let legacy_physical_id = VectorPhysicalIndexId::new(vector::index_id_from_name(&legacy_name))?;
+    let legacy_physical_id = VectorPhysicalIndexId::new(
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&legacy_name),
+    )?;
     let current_physical_id =
         VectorPhysicalIndexId::new(legacy_physical_id.get().checked_add(1).ok_or_else(|| {
             HelixDbError::InvariantViolation("scale physical index id cannot advance".to_string())

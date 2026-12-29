@@ -14,6 +14,7 @@ use helix_ast::{
     value::PropertyInput,
     value::PropertyValue,
 };
+use helix_db_testkit::gated_wal::GatedWalStore;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use tokio::sync::oneshot;
@@ -44,12 +45,12 @@ use crate::encoding::v2::keys::{
 use crate::encoding::v2::values::indexes::operation_queue::{
     QueueFamily, QueueOperand, QueuedOperation, QueuedOperationId, QueuedPayload, QueuedTextPayload,
 };
+use crate::encoding::v2::values::indexes::vector::metadata::{decode_metadata, encode_metadata};
 use crate::index_lifecycle::work::{TextPartition, TextStatisticsContribution};
 use crate::index_lifecycle::{
     ActiveIndexHandle, IndexElementKind, IndexEntityId, ValidatedDynamicIndexDefinition,
     VectorPhysicalLayout,
 };
-use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::search::vector::{
     ValidatedVectorGenerationHandle, VectorDistanceMetric, VectorMemoryStore,
 };
@@ -1627,13 +1628,10 @@ async fn contradict_metadata(db: &HelixDB, physical_index_id: u64) {
         .await
         .unwrap()
         .expect("the namespace has metadata");
-    let mut metadata = crate::search::vector::decode_metadata(&stored).unwrap();
+    let mut metadata = decode_metadata(&stored).unwrap();
     metadata.config.property_name = "contradicting_embedding".to_string();
     db.inner_db()
-        .put(
-            &key,
-            crate::search::vector::encode_metadata(&metadata).as_slice(),
-        )
+        .put(&key, encode_metadata(&metadata).as_slice())
         .await
         .unwrap();
 }
@@ -2009,7 +2007,7 @@ struct FencedPublication {
 impl FencedPublication {
     /// Publishes both entities, hydrates the cache, then queues the move.
     async fn open(name: &str) -> Self {
-        let gate = Arc::new(GatedWalStore::new());
+        let gate = Arc::new(GatedWalStore::default());
         let db = open(
             name,
             Arc::clone(&gate) as Arc<dyn ObjectStore>,
@@ -2017,16 +2015,12 @@ impl FencedPublication {
         )
         .await;
         // Only the explicit refresh below publishes a resident store.
-        db.inner
-            .caches
-            .vector_memory
-            .refresh_task
-            .lock()
-            .await
-            .take()
-            .expect("the writer owns a vector refresh task")
-            .stop()
-            .await;
+        assert_ne!(
+            db.inner.caches.vector_memory.started_tasks().await,
+            crate::search::vector::StartedTasks::None,
+            "the writer owns a vector refresh task"
+        );
+        db.inner.caches.vector_memory.stop().await;
         install_vector(&db, None).await;
         let moved = add_doc(&db, vec![0.0, 0.0], "moved").await.unwrap();
         let untouched = add_doc(&db, vec![9.0, 9.0], "untouched").await.unwrap();
@@ -2122,7 +2116,7 @@ impl FencedPublication {
 #[tokio::test]
 async fn publication_fences_resolve_once_applied_before_the_wal_is_durable() {
     let fixture = FencedPublication::open("publish-fence-durable").await;
-    fixture.gate.uploads.send_replace(WalUploads::Held);
+    fixture.gate.hold();
     let mut publishing = Box::pin(publisher(&fixture.db).publish_once(fixture.target));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2147,7 +2141,7 @@ async fn publication_fences_resolve_once_applied_before_the_wal_is_durable() {
         "the attempt still waits for its acknowledgement to become durable"
     );
 
-    fixture.gate.uploads.send_replace(WalUploads::Open);
+    fixture.gate.release();
     assert_eq!(
         publishing.await.unwrap(),
         PublicationOutcome::Published {
@@ -2156,6 +2150,91 @@ async fn publication_fences_resolve_once_applied_before_the_wal_is_durable() {
         }
     );
     assert_eq!(fixture.nearest_to_move().await, (fixture.moved, 0.0));
+    fixture.db.close().await.unwrap();
+}
+
+/// The publisher records its acknowledgement in the shared search views
+/// only once its cache fences resolved, so a search that sees the
+/// acknowledgement can no longer be served the rows it replaced.
+#[tokio::test]
+async fn publication_records_its_acknowledgement_only_after_its_fences_resolve() {
+    let fixture = FencedPublication::open("publish-fence-before-queue").await;
+    let shared = Arc::clone(fixture.db.index_queue_store().shared());
+    let fence = Arc::clone(
+        fixture
+            .db
+            .vector_cache_registry()
+            .resident_guard_for(&fixture.handle)
+            .expect("the Active generation is hydrated")
+            .pending_dirty(),
+    );
+    // Resolving a fence that may have applied takes the publication lock,
+    // so holding it stops the commit right after its fences start resolving.
+    let publication = fence.lock_publish().await;
+    let before = fixture.db.inner_db().snapshot().unwrap().seq();
+    fixture.gate.hold();
+    let mut publishing = Box::pin(publisher(&fixture.db).publish_once(fixture.target));
+    let applied = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut publishing => panic!("a held WAL upload cannot finish: {outcome:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            let applied = fixture.db.inner_db().snapshot().unwrap().seq();
+            if applied > before {
+                break applied;
+            }
+        }
+    })
+    .await
+    .expect("the publication batch applies while its WAL upload is held");
+    // Lets the commit task run as far as it can.
+    for _ in 0..20 {
+        assert!(
+            futures::poll!(publishing.as_mut()).is_pending(),
+            "a held WAL upload cannot finish"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        fixture.commit_pending(),
+        "the held publication lock keeps the fence pending"
+    );
+    assert!(
+        futures::FutureExt::now_or_never(shared.plan(fixture.target, applied)).is_none(),
+        "a search still waits for the acknowledgement while the fence is pending"
+    );
+
+    drop(publication);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut publishing => panic!("a held WAL upload cannot finish: {outcome:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            if futures::FutureExt::now_or_never(shared.plan(fixture.target, applied)).is_some() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the acknowledgement is recorded while the WAL upload is still held");
+    assert!(
+        !fixture.commit_pending(),
+        "the fence resolved before the acknowledgement was recorded"
+    );
+    fixture.assert_only_moved_evicted().await;
+
+    fixture.gate.release();
+    assert_eq!(
+        publishing.await.unwrap(),
+        PublicationOutcome::Published {
+            operations: 1,
+            entities: 1
+        }
+    );
     fixture.db.close().await.unwrap();
 }
 
@@ -2250,7 +2329,7 @@ async fn a_failure_after_the_batch_applies_evicts_its_rows_and_leaves_the_acknow
         .planning_cache()
         .retained_publication(fixture.target)
         .is_some());
-    fixture.gate.uploads.send_replace(WalUploads::Failing);
+    fixture.gate.fail();
     assert_eq!(
         publisher(&fixture.db)
             .publish_once(fixture.target)
@@ -2302,7 +2381,7 @@ async fn a_failure_after_the_batch_applies_evicts_its_rows_and_leaves_the_acknow
 #[tokio::test]
 async fn a_dropped_publication_still_resolves_its_fence() {
     let fixture = FencedPublication::open("publish-fence-dropped").await;
-    fixture.gate.uploads.send_replace(WalUploads::Held);
+    fixture.gate.hold();
     let mut publishing = Box::pin(publisher(&fixture.db).publish_once(fixture.target));
     // The attempt spawns its commit in the poll that takes the fence. This
     // current-thread test does not yield between that poll and the drop, so
@@ -2332,7 +2411,7 @@ async fn a_dropped_publication_still_resolves_its_fence() {
     .expect("the detached commit resolves its fence after the attempt is gone");
     // A fence dropped unresolved would leave the store unattachable instead.
     fixture.assert_only_moved_evicted().await;
-    fixture.gate.uploads.send_replace(WalUploads::Open);
+    fixture.gate.release();
     fixture.db.inner_db().flush().await.unwrap();
     assert_eq!(
         queued_operations(&fixture.db).await,
@@ -3132,7 +3211,7 @@ async fn edge_vector_and_text_indexes_publish_every_edge_mutation() {
                     named.insert(item.source_node_id());
                 }
                 VectorKey::IndexMetadata(item) => {
-                    let metadata = crate::search::vector::decode_metadata(&value).unwrap();
+                    let metadata = decode_metadata(&value).unwrap();
                     counts.insert(item.index_id(), metadata.count);
                     named.extend(metadata.entry_point);
                 }

@@ -498,11 +498,11 @@ fn vector_definition(
     }
 }
 
-fn db_vector_metric(metric: ir::VectorIndexMetric) -> crate::search::vector::VectorDistanceMetric {
+fn db_vector_metric(metric: ir::VectorIndexMetric) -> crate::vector_model::VectorDistanceMetric {
     match metric {
-        ir::VectorIndexMetric::Cosine => crate::search::vector::VectorDistanceMetric::Cosine,
-        ir::VectorIndexMetric::Euclidean => crate::search::vector::VectorDistanceMetric::Euclidean,
-        ir::VectorIndexMetric::Manhattan => crate::search::vector::VectorDistanceMetric::Manhattan,
+        ir::VectorIndexMetric::Cosine => crate::vector_model::VectorDistanceMetric::Cosine,
+        ir::VectorIndexMetric::Euclidean => crate::vector_model::VectorDistanceMetric::Euclidean,
+        ir::VectorIndexMetric::Manhattan => crate::vector_model::VectorDistanceMetric::Manhattan,
     }
 }
 

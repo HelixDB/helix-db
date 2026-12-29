@@ -19,7 +19,7 @@ use crate::encoding::v1::keys::{DataKeyKind, EdgePropertyByIdKey, Key, KeyPrefix
 use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::{IndexElementKind, ValidatedDynamicIndexDefinition};
 use crate::search;
-use crate::search::vector::{self, VectorIndex};
+use crate::search::vector;
 use crate::transaction::Mutation;
 
 use super::{
@@ -320,7 +320,7 @@ async fn materialize_properties(
         properties.retain(|property| property.name != definition.property().as_str());
         let runtime = definition.to_runtime();
         let physical_name = match runtime.tenant_property() {
-            None => search::vector_index_name(
+            None => crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
                 runtime.element_type(),
                 runtime.label(),
                 runtime.property(),
@@ -334,7 +334,7 @@ async fn materialize_properties(
                 else {
                     continue;
                 };
-                search::vector_tenant_index_name(
+                crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name(
                     runtime.element_type(),
                     runtime.label(),
                     runtime.property(),
@@ -343,33 +343,19 @@ async fn materialize_properties(
                 )
             }
         };
-        let read = match definition.metric() {
-            vector::VectorDistanceMetric::Cosine => {
-                VectorIndex::<vector::distance::Cosine>::for_legacy_migration(physical_name, scope)
-                    .legacy_vector_for_migration(transaction, entity_id, definition)
-                    .await
-            }
-            vector::VectorDistanceMetric::Euclidean => {
-                VectorIndex::<vector::distance::Euclidean>::for_legacy_migration(
-                    physical_name,
-                    scope,
-                )
-                .legacy_vector_for_migration(transaction, entity_id, definition)
-                .await
-            }
-            vector::VectorDistanceMetric::Manhattan => {
-                VectorIndex::<vector::distance::Manhattan>::for_legacy_migration(
-                    physical_name,
-                    scope,
-                )
-                .legacy_vector_for_migration(transaction, entity_id, definition)
-                .await
-            }
-        };
+        let read = vector::distance::with_distance!(
+            definition.metric(),
+            D => vector::VectorRows::new(
+                transaction,
+                &vector::VectorRowKeyspace::from_legacy_name(physical_name, scope),
+            )
+            .legacy_vector_for_migration::<D>(entity_id, definition)
+            .await
+        );
         let read = match read {
-            Err(HelixDbError::InvalidVectorItem(
-                vector::VectorItemDecodeError::ZeroNormCosineVector,
-            )) => {
+            Err(HelixDbError::InvalidVectorItem(vector::VectorItemDecodeError::InvalidVector(
+                vector::VectorValidationError::ZeroNormCosineVector,
+            ))) => {
                 return Err(HelixDbError::LegacyZeroNormCosineVector {
                     element_kind,
                     label: definition.label().as_str().to_string(),
@@ -465,8 +451,11 @@ mod tests {
         value: &[f32],
     ) {
         let runtime = definition.to_runtime();
-        let physical_name =
-            search::vector_index_name(runtime.element_type(), runtime.label(), runtime.property());
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+            runtime.element_type(),
+            runtime.label(),
+            runtime.property(),
+        );
         populate_legacy_vector_named::<D>(db, definition, physical_name, entity_id, value).await;
     }
 
@@ -477,7 +466,8 @@ mod tests {
         entity_id: u64,
         value: &[f32],
     ) {
-        let physical_id = vector::index_id_from_name(&physical_name);
+        let physical_id =
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let metadata_key = Key::Data {
             scope: DataScope::LegacyUnscoped,
             kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -486,18 +476,26 @@ mod tests {
         }
         .to_bytes();
         let index =
-            VectorIndex::<D>::for_legacy_migration(physical_name, DataScope::LegacyUnscoped);
+            vector::test_support::index::<D>(physical_name, definition.dimension() as usize);
         let create = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(definition, index.name()),
             )
             .await
             .unwrap();
         create.commit().await.unwrap();
         let insert = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.insert(&insert, entity_id, value).await.unwrap();
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&insert),
+            entity_id,
+            value,
+            None,
+        )
+        .await
+        .unwrap();
         insert.commit().await.unwrap();
         let current = index.get_metadata(db).await.unwrap().unwrap();
         db.put(
@@ -707,15 +705,16 @@ mod tests {
             .await;
         let tenant = Property::string("tenant", "alpha");
         let tenant_runtime = euclidean.to_runtime();
-        let tenant_name = search::vector_tenant_index_name(
-            tenant_runtime.element_type(),
-            tenant_runtime.label(),
-            tenant_runtime.property(),
-            tenant_runtime
-                .tenant_property()
-                .expect("fixture is tenant partitioned"),
-            &tenant.value,
-        );
+        let tenant_name =
+            crate::encoding::v2::keys::indexes::vector::names::vector_tenant_index_name(
+                tenant_runtime.element_type(),
+                tenant_runtime.label(),
+                tenant_runtime.property(),
+                tenant_runtime
+                    .tenant_property()
+                    .expect("fixture is tenant partitioned"),
+                &tenant.value,
+            );
         populate_legacy_vector_named::<vector::distance::Euclidean>(
             &db,
             &euclidean,
@@ -862,9 +861,13 @@ mod tests {
         let db = database("materialize-zero-cosine").await;
         let definition = definition(VectorDistanceMetric::Cosine);
         let runtime = definition.to_runtime();
-        let physical_name =
-            search::vector_index_name(runtime.element_type(), runtime.label(), runtime.property());
-        let physical_id = vector::index_id_from_name(&physical_name);
+        let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+            runtime.element_type(),
+            runtime.label(),
+            runtime.property(),
+        );
+        let physical_id =
+            crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
         let entity_id = 73;
         let config = VectorIndexConfig::from_v2_definition(&definition, &physical_name);
         let bits = 0;
@@ -902,7 +905,9 @@ mod tests {
                     scope: DataScope::LegacyUnscoped,
                     kind: DataKeyKind::Vector(VectorKey::Vector(VectorItemKey::new(
                         physical_id,
-                        vector::simhash::order_code_from_simhash_bits(bits),
+                        crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                            bits,
+                        ),
                         entity_id,
                     ))),
                 }

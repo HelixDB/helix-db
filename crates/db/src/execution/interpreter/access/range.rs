@@ -39,22 +39,25 @@ impl<'db> ExecutionContext<'db> {
         if let Some(active) = self.active_write_tx() {
             let handle =
                 active_range_handle_in_view(self, &active.txn, &identity, direction).await?;
-            return Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+            return crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                 &active.txn,
                 handle,
                 query,
                 iteration,
+                residual_in_view(self, &active.txn, residual).await?,
             )
-            .await?
-            .with_residual(residual_in_view(self, &active.txn, residual).await?));
+            .await;
         }
         if let Some(view) = self.request_read_view() {
             let handle = active_range_handle_in_view(self, view, &identity, direction).await?;
-            return Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
-                view, handle, query, iteration,
+            return crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                view,
+                handle,
+                query,
+                iteration,
+                residual_in_view(self, view, residual).await?,
             )
-            .await?
-            .with_residual(residual_in_view(self, view, residual).await?));
+            .await;
         }
         outside_request_view!(
             relaxed: {
@@ -63,27 +66,27 @@ impl<'db> ExecutionContext<'db> {
                         let handle =
                             active_range_handle_in_view(self, reader.as_ref(), &identity, direction)
                                 .await?;
-                        Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                        crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                             reader.as_ref(),
                             handle,
                             query,
                             iteration,
+                            residual_in_view(self, reader.as_ref(), residual).await?,
                         )
-                        .await?
-                        .with_residual(residual_in_view(self, reader.as_ref(), residual).await?))
+                        .await
                     }
                     HelixStorage::Writer(writer) => {
                         let handle =
                             active_range_handle_in_view(self, writer.db(), &identity, direction)
                                 .await?;
-                        Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                        crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                             writer.db(),
                             handle,
                             query,
                             iteration,
+                            residual_in_view(self, writer.db(), residual).await?,
                         )
-                        .await?
-                        .with_residual(residual_in_view(self, writer.db(), residual).await?))
+                        .await
                     }
                 }
             },

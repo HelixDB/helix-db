@@ -483,6 +483,17 @@ pub(crate) trait IndexOperationStepPermit: Send + Sync {}
 
 impl<T: Send + Sync> IndexOperationStepPermit for T {}
 
+/// What a driver's own [`IndexOperationDriver::prepare_step`] read before
+/// the step's transaction opened, handed to [`IndexOperationDriver::step`]
+/// for that step alone.
+#[derive(Clone, Copy)]
+pub(crate) enum DriverPreparation<'a> {
+    /// Nothing: the step reads what it needs in its transaction.
+    Nothing,
+    /// What a vector step's preparation read.
+    Vector(&'a super::vector::PreparedVectorStep),
+}
+
 /// Complete runtime preparation retained across one operation commit.
 ///
 /// Ordinary family work carries only its execution permit. Text partition
@@ -494,6 +505,12 @@ pub(crate) enum PreparedIndexOperationStep {
     DriverOwned {
         family: IndexOperationFamily,
         _permit: Box<dyn IndexOperationStepPermit>,
+    },
+    /// A vector step and what its preparation read, which its driver's
+    /// [`IndexOperationDriver::step`] receives.
+    Vector {
+        _permit: Box<dyn IndexOperationStepPermit>,
+        prepared: super::vector::PreparedVectorStep,
     },
     Secondary {
         _permit: Box<dyn IndexOperationStepPermit>,
@@ -511,6 +528,17 @@ impl PreparedIndexOperationStep {
         Self::DriverOwned {
             family,
             _permit: permit,
+        }
+    }
+
+    /// Retains what a vector step's preparation read through its transaction.
+    pub(crate) fn vector(
+        permit: Box<dyn IndexOperationStepPermit>,
+        prepared: super::vector::PreparedVectorStep,
+    ) -> Self {
+        Self::Vector {
+            _permit: permit,
+            prepared,
         }
     }
 
@@ -534,13 +562,14 @@ impl PreparedIndexOperationStep {
     pub(crate) fn family(&self) -> IndexOperationFamily {
         match self {
             Self::DriverOwned { family, .. } => *family,
+            Self::Vector { .. } => IndexOperationFamily::Vector,
             Self::Secondary { .. } => IndexOperationFamily::Secondary,
             Self::Text(_) => IndexOperationFamily::Text,
         }
     }
 
     /// Stages the prepared family step into the repository-owned transaction.
-    async fn stage(
+    pub(crate) async fn stage(
         &self,
         driver: &dyn IndexOperationDriver,
         db: &Db,
@@ -551,7 +580,28 @@ impl PreparedIndexOperationStep {
     ) -> Result<IndexOperationStepExecution> {
         match self {
             Self::DriverOwned { .. } => {
-                driver.step(db, transaction, scope, operation, limits).await
+                driver
+                    .step(
+                        db,
+                        transaction,
+                        scope,
+                        operation,
+                        DriverPreparation::Nothing,
+                        limits,
+                    )
+                    .await
+            }
+            Self::Vector { prepared, .. } => {
+                driver
+                    .step(
+                        db,
+                        transaction,
+                        scope,
+                        operation,
+                        DriverPreparation::Vector(prepared),
+                        limits,
+                    )
+                    .await
             }
             Self::Secondary { prepared, .. } => {
                 prepared.stage(transaction, scope, operation, limits).await
@@ -569,7 +619,7 @@ impl PreparedIndexOperationStep {
     /// Releases external preparation after proving no operation commit occurred.
     async fn discard(self) -> Result<()> {
         match self {
-            Self::DriverOwned { .. } | Self::Secondary { .. } => Ok(()),
+            Self::DriverOwned { .. } | Self::Vector { .. } | Self::Secondary { .. } => Ok(()),
             Self::Text(step) => (*step).discard().await,
         }
     }
@@ -640,12 +690,17 @@ pub(crate) trait IndexOperationDriver: Send + Sync {
     }
 
     /// Stages at most one bounded step into the repository-owned transaction.
+    ///
+    /// `preparation` is what this driver's [`Self::prepare_step`] read for
+    /// this step, or [`DriverPreparation::Nothing`] for a step prepared with
+    /// its permit alone.
     async fn step(
         &self,
         db: &Db,
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution>;
 
@@ -2463,11 +2518,12 @@ impl IndexOperationDriver for WriteDuringStepDriver<'_> {
         transaction: &DbTransaction,
         scope: DataScope,
         operation: &IndexOperationRecord,
+        preparation: DriverPreparation<'_>,
         limits: SearchIndexBatchLimits,
     ) -> Result<IndexOperationStepExecution> {
         let execution = self
             .inner
-            .step(db, transaction, scope, operation, limits)
+            .step(db, transaction, scope, operation, preparation, limits)
             .await?;
         for (key, value) in &self.writes {
             db.put(key, value).await?;
@@ -2517,6 +2573,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             Ok(IndexOperationStepExecution::new(self.0.clone()))
@@ -2547,6 +2604,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             panic!("a superseded claim must not stage a step");
@@ -2626,6 +2684,7 @@ mod tests {
             transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             transaction.delete(self.probe_key.clone())?;
@@ -3149,6 +3208,7 @@ mod tests {
                 _transaction: &DbTransaction,
                 _scope: DataScope,
                 _operation: &IndexOperationRecord,
+                _preparation: DriverPreparation<'_>,
                 _limits: SearchIndexBatchLimits,
             ) -> Result<IndexOperationStepExecution> {
                 Ok(IndexOperationStepExecution::new(
@@ -3916,6 +3976,7 @@ mod tests {
             transaction: &DbTransaction,
             _scope: DataScope,
             operation: &IndexOperationRecord,
+            _preparation: DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             transaction.get(&self.probe).await?;
@@ -4336,10 +4397,7 @@ mod tests {
         ))
     }
 
-    async fn gated_db(
-        name: &str,
-        store: &Arc<crate::search::vector::gated_wal::GatedWalStore>,
-    ) -> Db {
+    async fn gated_db(name: &str, store: &Arc<helix_db_testkit::gated_wal::GatedWalStore>) -> Db {
         Db::builder(
             name,
             Arc::clone(store) as Arc<dyn slatedb::object_store::ObjectStore>,
@@ -4399,7 +4457,7 @@ mod tests {
     /// blocked and completed steps return only once their commit is durable.
     #[tokio::test]
     async fn progress_skips_the_wal_wait_and_fate_waits_for_it() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
         const RETURNS: std::time::Duration = std::time::Duration::from_secs(10);
         const WAITS: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -4417,7 +4475,7 @@ mod tests {
                 IndexOperationStepResult::Blocked(IndexOperationBlocker::InvariantViolation),
             ),
         ] {
-            let store = Arc::new(GatedWalStore::new());
+            let store = Arc::new(GatedWalStore::default());
             let db = gated_db(name, &store).await;
             let (index, operation) = fixture(id_byte);
             enqueue_operation(
@@ -4429,7 +4487,7 @@ mod tests {
             )
             .await
             .unwrap();
-            store.uploads.send_replace(WalUploads::Held);
+            store.hold();
             let epoch = WriterEpoch::from_bytes([id_byte; 16]).unwrap();
 
             let claimed = tokio::time::timeout(RETURNS, claim(&db, &operation, epoch, 1))
@@ -4466,7 +4524,7 @@ mod tests {
                 tokio::time::timeout(WAITS, &mut deciding).await.is_err(),
                 "a step that decides the operation's fate waits for its WAL upload"
             );
-            store.uploads.send_replace(WalUploads::Open);
+            store.release();
             let decided = tokio::time::timeout(RETURNS, deciding)
                 .await
                 .expect("the step returns once its upload lands");
@@ -4674,10 +4732,10 @@ mod tests {
     /// new writer resumes from the last durable checkpoint.
     #[tokio::test]
     async fn a_crash_loses_only_the_steps_after_the_last_durable_commit() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+        use helix_db_testkit::gated_wal::GatedWalStore;
 
         let name = "outbox-durability-crash";
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = gated_db(name, &store).await;
         let scope = DataScope::LegacyUnscoped;
         let (index, operation) = fixture(92);
@@ -4717,7 +4775,7 @@ mod tests {
             .unwrap();
         assert_eq!(durable.progress(), &activate_progress(2));
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         let lost = claim(&db, &durable, crashed, 2).await;
         let lost = step(
             &db,
@@ -4921,6 +4979,7 @@ mod tests {
                 _transaction: &DbTransaction,
                 _scope: DataScope,
                 _operation: &IndexOperationRecord,
+                _preparation: DriverPreparation<'_>,
                 _limits: SearchIndexBatchLimits,
             ) -> Result<IndexOperationStepExecution> {
                 panic!("a superseded claim must not stage a step");

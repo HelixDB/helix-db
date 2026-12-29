@@ -1,64 +1,82 @@
-//! Distance-kernel contracts for current and reserved vector codecs.
+//! Distance-kernel contracts for `f32` vectors.
 //!
-//! The active durable descriptor surface binds only the reviewed `f32` cosine,
-//! Euclidean, and Manhattan implementations. Additional codec-specific kernels
-//! remain feature-gated until their persistence and semantic contracts are
-//! introduced deliberately.
+//! The durable descriptor surface binds only the reviewed `f32` cosine,
+//! Euclidean, and Manhattan implementations.
 
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
+use crate::search::vector::{item::Item, unaligned_vector::UnalignedVector};
 
-use crate::search::vector::{
-    item::Item,
-    unaligned_vector::{UnalignedVector, UnalignedVectorCodec},
-};
-
-#[cfg(any(test, feature = "future-vector-codecs"))]
-mod binary_quantized_cosine;
-#[cfg(any(test, feature = "future-vector-codecs"))]
-mod binary_quantized_euclidean;
-#[cfg(any(test, feature = "future-vector-codecs"))]
-mod binary_quantized_manhattan;
+mod any_distance;
 pub mod cosine;
 pub mod euclidean;
-#[cfg(any(test, feature = "future-vector-codecs"))]
-mod hamming;
 pub mod manhattan;
 mod semantics;
 
-// Re-export main types
-#[cfg(feature = "future-vector-codecs")]
-pub use binary_quantized_cosine::BinaryQuantizedCosine;
-#[cfg(feature = "future-vector-codecs")]
-pub use binary_quantized_euclidean::BinaryQuantizedEuclidean;
-#[cfg(feature = "future-vector-codecs")]
-pub use binary_quantized_manhattan::BinaryQuantizedManhattan;
+pub(crate) use any_distance::{AnyDistance, DistanceFamily};
 pub use cosine::Cosine;
 pub use euclidean::Euclidean;
-#[cfg(feature = "future-vector-codecs")]
-pub use hamming::Hamming;
 pub use manhattan::Manhattan;
 pub(crate) use semantics::ActiveVectorSemantics;
 
-/// Prevents external distance implementations from bypassing the durable
-/// metric, score, and numeric-safety contracts.
-pub(crate) mod sealed {
-    /// Marker implemented only for kernels reviewed by this crate.
-    pub trait Sealed {}
+/// Prevents distance implementations outside this module from bypassing the
+/// durable metric, score, and numeric-safety contracts.
+mod sealed {
+    use super::{AnyDistance, Distance, DistanceFamily};
+
+    /// Implemented only for kernels reviewed by this crate, each naming its
+    /// own variant of [`AnyDistance`].
+    pub trait Sealed: Sized {
+        /// Holds `value` in this kernel's variant.
+        fn into_any<F: DistanceFamily>(value: F::Of<Self>) -> AnyDistance<F>
+        where
+            Self: Distance;
+
+        /// Takes the value out of this kernel's variant; another kernel's is `None`.
+        fn from_any<F: DistanceFamily>(any: AnyDistance<F>) -> Option<F::Of<Self>>
+        where
+            Self: Distance;
+    }
 }
 
-impl sealed::Sealed for Cosine {}
-impl sealed::Sealed for Euclidean {}
-impl sealed::Sealed for Manhattan {}
-#[cfg(any(test, feature = "future-vector-codecs"))]
-impl sealed::Sealed for binary_quantized_cosine::BinaryQuantizedCosine {}
-#[cfg(any(test, feature = "future-vector-codecs"))]
-impl sealed::Sealed for binary_quantized_euclidean::BinaryQuantizedEuclidean {}
-#[cfg(any(test, feature = "future-vector-codecs"))]
-impl sealed::Sealed for binary_quantized_manhattan::BinaryQuantizedManhattan {}
-#[cfg(any(test, feature = "future-vector-codecs"))]
-impl sealed::Sealed for hamming::Hamming {}
+impl sealed::Sealed for Cosine {
+    fn into_any<F: DistanceFamily>(value: F::Of<Self>) -> AnyDistance<F> {
+        AnyDistance::Cosine(value)
+    }
+
+    fn from_any<F: DistanceFamily>(any: AnyDistance<F>) -> Option<F::Of<Self>> {
+        match any {
+            AnyDistance::Cosine(value) => Some(value),
+            AnyDistance::Euclidean(_) | AnyDistance::Manhattan(_) => None,
+        }
+    }
+}
+
+impl sealed::Sealed for Euclidean {
+    fn into_any<F: DistanceFamily>(value: F::Of<Self>) -> AnyDistance<F> {
+        AnyDistance::Euclidean(value)
+    }
+
+    fn from_any<F: DistanceFamily>(any: AnyDistance<F>) -> Option<F::Of<Self>> {
+        match any {
+            AnyDistance::Euclidean(value) => Some(value),
+            AnyDistance::Cosine(_) | AnyDistance::Manhattan(_) => None,
+        }
+    }
+}
+
+impl sealed::Sealed for Manhattan {
+    fn into_any<F: DistanceFamily>(value: F::Of<Self>) -> AnyDistance<F> {
+        AnyDistance::Manhattan(value)
+    }
+
+    fn from_any<F: DistanceFamily>(any: AnyDistance<F>) -> Option<F::Of<Self>> {
+        match any {
+            AnyDistance::Manhattan(value) => Some(value),
+            AnyDistance::Cosine(_) | AnyDistance::Euclidean(_) => None,
+        }
+    }
+}
 
 /// A reviewed vector distance kernel with stable durable semantics.
 ///
@@ -67,18 +85,19 @@ impl sealed::Sealed for hamming::Hamming {}
 /// and numeric-safety contracts inside this crate.
 #[allow(private_bounds)]
 pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 'static {
-    /// A header structure with informations related to the
-    type Header: Pod + Zeroable + fmt::Debug + Send + Sync;
-    type VectorCodec: UnalignedVectorCodec;
+    /// What this kernel keeps in memory beside a vector: the norm for cosine,
+    /// a zero bias the other kernels never read.
+    type Header: Copy + fmt::Debug + Send + Sync;
 
-    /// The name of the distance.
-    ///
-    /// Note that the name is used to identify the distance and will help some performance improvements.
-    /// For example, the "cosine" distance is matched against the "binary quantized cosine" to avoid
-    /// recomputing links when moving from the former to the latter distance.
-    fn name() -> &'static str;
+    /// The durable metric, payload codec, score semantic, and cosine norm
+    /// policy this kernel is persisted under.
+    const SEMANTICS: ActiveVectorSemantics;
 
-    fn new_header(vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header;
+    fn new_header(vector: &UnalignedVector) -> Self::Header;
+
+    /// The value an item row stores in its header for `header`. Where and how
+    /// it is stored is defined by the item row in `encoding`, not here.
+    fn stored_header(header: &Self::Header) -> f32;
 
     /// Returns a non-normalized distance.
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32;
@@ -87,19 +106,61 @@ pub trait Distance: sealed::Sealed + Send + Sync + Sized + Clone + fmt::Debug + 
         Self::norm_no_header(&item.vector)
     }
 
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32;
+    fn norm_no_header(v: &UnalignedVector) -> f32;
 }
+
+/// Evaluates `$body` with `$kernel` naming the [`Distance`] type of a
+/// runtime [`VectorDistanceMetric`](crate::search::vector::VectorDistanceMetric).
+///
+/// This is the only place a metric value selects a kernel type. `$body` is
+/// compiled once per kernel, each time with `$kernel` as an alias of that
+/// kernel, so a generic call in it is monomorphised and statically dispatched
+/// exactly as in a hand-written three-arm `match`. `$body` is expanded inline:
+/// `.await`, `?`, and `return` act on the enclosing function.
+///
+/// ```text
+/// let metric = with_distance!(definition.metric(), D => D::SEMANTICS.metric());
+/// ```
+///
+/// `with_distance_names_the_kernel_of_each_metric` compiles and runs that
+/// example for every metric.
+macro_rules! with_distance {
+    ($metric:expr, $kernel:ident => $body:expr) => {
+        match $metric {
+            $crate::search::vector::VectorDistanceMetric::Cosine => {
+                type $kernel = $crate::search::vector::distance::Cosine;
+                $body
+            }
+            $crate::search::vector::VectorDistanceMetric::Euclidean => {
+                type $kernel = $crate::search::vector::distance::Euclidean;
+                $body
+            }
+            $crate::search::vector::VectorDistanceMetric::Manhattan => {
+                type $kernel = $crate::search::vector::distance::Manhattan;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_distance;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        binary_quantized_cosine::BinaryQuantizedCosine,
-        binary_quantized_euclidean::BinaryQuantizedEuclidean,
-        binary_quantized_manhattan::BinaryQuantizedManhattan,
-        hamming::{hamming_bitwise_fast, Hamming},
-        *,
-    };
+    use super::*;
     use crate::search::vector::item::Item;
+
+    #[test]
+    fn with_distance_names_the_kernel_of_each_metric() {
+        use crate::search::vector::VectorDistanceMetric;
+
+        for metric in [
+            VectorDistanceMetric::Cosine,
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Manhattan,
+        ] {
+            assert_eq!(with_distance!(metric, D => D::SEMANTICS.metric()), metric);
+        }
+    }
 
     fn assert_f32_eq(actual: f32, expected: f32) {
         assert!(
@@ -109,8 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn float_distances_cover_headers_names_norms_and_invalid_zero_cosine() {
-        assert_eq!(Cosine::name(), "cosine");
+    fn float_distances_cover_headers_norms_and_invalid_zero_cosine() {
         let cosine_left = Item::<Cosine>::new(vec![1.0, 0.0]);
         let cosine_right = Item::<Cosine>::new(vec![0.0, 1.0]);
         let cosine_zero = Item::<Cosine>::new(vec![0.0, 0.0]);
@@ -119,7 +179,6 @@ mod tests {
         assert!(Cosine::distance(&cosine_left, &cosine_zero).is_nan());
         assert_f32_eq(Cosine::norm(&cosine_left), 1.0);
 
-        assert_eq!(Euclidean::name(), "euclidean");
         let euclidean_left = Item::<Euclidean>::new(vec![1.0, 2.0]);
         let euclidean_right = Item::<Euclidean>::new(vec![4.0, 6.0]);
         let euclidean_norm = Item::<Euclidean>::new(vec![3.0, 4.0]);
@@ -127,7 +186,6 @@ mod tests {
         assert_f32_eq(Euclidean::distance(&euclidean_left, &euclidean_right), 25.0);
         assert_f32_eq(Euclidean::norm(&euclidean_norm), 5.0);
 
-        assert_eq!(Manhattan::name(), "manhattan");
         let manhattan_left = Item::<Manhattan>::new(vec![1.0, -2.0, 3.0]);
         let manhattan_right = Item::<Manhattan>::new(vec![-1.0, 2.0, 1.0]);
         let manhattan_norm = Item::<Manhattan>::new(vec![3.0, 4.0]);
@@ -157,78 +215,5 @@ mod tests {
             Manhattan::distance(&manhattan_left, &manhattan_right)
         })
         .is_err());
-    }
-
-    #[test]
-    fn hamming_distance_covers_word_and_remainder_paths() {
-        assert_eq!(Hamming::name(), "hamming");
-        assert_f32_eq(hamming_bitwise_fast(&[0xff; 8], &[0x00; 8]), 64.0);
-        assert_f32_eq(hamming_bitwise_fast(&[0xff; 10], &[0x00; 10]), 80.0);
-
-        let left = Item::<Hamming>::new(vec![1.0; 64]);
-        let mut right_values = vec![1.0; 64];
-        right_values[0] = -1.0;
-        right_values[63] = -1.0;
-        let right = Item::<Hamming>::new(right_values);
-        assert!(format!("{:?}", left.header).contains("idx"));
-        assert_f32_eq(Hamming::distance(&left, &right), 2.0 / 64.0);
-        assert_f32_eq(Hamming::norm(&left), 64.0);
-    }
-
-    #[test]
-    fn binary_quantized_distances_cover_headers_names_norms_and_zero_cosine() {
-        let positive_values = vec![1.0; 64];
-        let mut left_values = vec![1.0; 64];
-        let mut right_values = vec![1.0; 64];
-        left_values
-            .iter_mut()
-            .enumerate()
-            .filter(|(idx, _)| idx.is_multiple_of(2))
-            .for_each(|(_, value)| *value = -1.0);
-        right_values.clone_from(&left_values);
-        right_values[1] = -1.0;
-        right_values[2] = 1.0;
-
-        assert_eq!(BinaryQuantizedCosine::name(), "binary quantized cosine");
-        let cosine_left = Item::<BinaryQuantizedCosine>::new(left_values.clone());
-        let cosine_right = Item::<BinaryQuantizedCosine>::new(right_values.clone());
-        let cosine_zero = Item::<BinaryQuantizedCosine>::new(vec![0.0; 64]);
-        assert!(format!("{:?}", cosine_left.header).contains("norm"));
-        assert_f32_eq(
-            BinaryQuantizedCosine::distance(&cosine_left, &cosine_right),
-            2.0 / 64.0,
-        );
-        assert_f32_eq(
-            BinaryQuantizedCosine::distance(&cosine_zero, &cosine_zero),
-            0.0,
-        );
-        assert_f32_eq(BinaryQuantizedCosine::norm(&cosine_left), 8.0);
-
-        assert_eq!(
-            BinaryQuantizedEuclidean::name(),
-            "binary quantized euclidean"
-        );
-        let euclidean_left = Item::<BinaryQuantizedEuclidean>::new(left_values.clone());
-        let euclidean_right = Item::<BinaryQuantizedEuclidean>::new(right_values.clone());
-        assert!(format!("{:?}", euclidean_left.header).contains("bias"));
-        assert_f32_eq(
-            BinaryQuantizedEuclidean::distance(&euclidean_left, &euclidean_right),
-            8.0,
-        );
-        assert_f32_eq(BinaryQuantizedEuclidean::norm(&euclidean_left), 8.0);
-
-        assert_eq!(
-            BinaryQuantizedManhattan::name(),
-            "binary quantized manhattan"
-        );
-        let manhattan_left = Item::<BinaryQuantizedManhattan>::new(left_values);
-        let manhattan_right = Item::<BinaryQuantizedManhattan>::new(right_values);
-        let manhattan_norm = Item::<BinaryQuantizedManhattan>::new(positive_values);
-        assert!(format!("{:?}", manhattan_left.header).contains("bias"));
-        assert_f32_eq(
-            BinaryQuantizedManhattan::distance(&manhattan_left, &manhattan_right),
-            4.0,
-        );
-        assert_f32_eq(BinaryQuantizedManhattan::norm(&manhattan_norm), 8.0);
     }
 }

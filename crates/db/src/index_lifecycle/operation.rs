@@ -4,6 +4,8 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroU8};
 
 use bytes::Bytes;
 
+pub use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
+
 use super::{
     IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, IndexIdentity,
     IndexIdentityFamily, IndexOperationId, IndexOperationRevision, IndexRevision,
@@ -391,33 +393,11 @@ pub struct NoCursorProgress {
     pub counters: OperationCounters,
 }
 
-/// Stable physical-lane order for validating one adopted legacy vector namespace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LegacyVectorValidationLane {
-    /// Default vector index keyspace containing metadata and the transaction guard.
-    Core,
-    /// Vector-hot keyspace containing upper rows, layer-0 neighbors, and SimHash.
-    Hot,
-    /// Layer-0 keyspace containing payloads, candidates, and reverse locators.
-    Layer0,
-}
-
-impl LegacyVectorValidationLane {
-    /// Returns the next physical lane, or `None` after layer zero.
-    pub const fn next(self) -> Option<Self> {
-        match self {
-            Self::Core => Some(Self::Hot),
-            Self::Hot => Some(Self::Layer0),
-            Self::Layer0 => None,
-        }
-    }
-}
-
 /// Typed checkpoint for bounded validation of legacy vector rows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LegacyVectorValidationProgress {
     /// Physical lane currently being validated.
-    pub lane: LegacyVectorValidationLane,
+    pub lane: VectorStorageLane,
     /// Last complete physical key validated in this lane.
     pub cursor: Option<IndexCursor>,
     /// Cumulative validation and directory-write counters.
@@ -428,7 +408,7 @@ impl LegacyVectorValidationProgress {
     /// Starts validation at the core lane without a cursor.
     pub const fn initial() -> Self {
         Self {
-            lane: LegacyVectorValidationLane::Core,
+            lane: VectorStorageLane::Core,
             cursor: None,
             counters: OperationCounters {
                 entities: 0,
@@ -1870,7 +1850,7 @@ mod tests {
         )
         .unwrap();
         let legacy = LegacyVectorValidationProgress {
-            lane: LegacyVectorValidationLane::Hot,
+            lane: VectorStorageLane::Hot,
             cursor: Some(cursor(5)),
             counters: OperationCounters::default(),
         };
@@ -2215,17 +2195,14 @@ mod tests {
         assert_eq!(ClaimSequence::new(9).unwrap().get(), 9);
         assert_eq!(
             LegacyVectorValidationProgress::initial().lane,
-            LegacyVectorValidationLane::Core
+            VectorStorageLane::Core
         );
+        assert_eq!(VectorStorageLane::Core.next(), Some(VectorStorageLane::Hot));
         assert_eq!(
-            LegacyVectorValidationLane::Core.next(),
-            Some(LegacyVectorValidationLane::Hot)
+            VectorStorageLane::Hot.next(),
+            Some(VectorStorageLane::Layer0)
         );
-        assert_eq!(
-            LegacyVectorValidationLane::Hot.next(),
-            Some(LegacyVectorValidationLane::Layer0)
-        );
-        assert_eq!(LegacyVectorValidationLane::Layer0.next(), None);
+        assert_eq!(VectorStorageLane::Layer0.next(), None);
         assert_eq!(
             LegacyVectorDirectoryValidationProgress::initial(3, OperationCounters::default())
                 .expected_markers,

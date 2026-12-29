@@ -1,16 +1,30 @@
 use std::collections::HashSet;
-#[cfg(test)]
-use std::fmt;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(test)]
-use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use futures::stream::BoxStream;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
+use slatedb::IsolationLevel;
+
+use super::*;
+use crate::encoding::keys::scope::DataScope;
+use crate::encoding::v2::keys::indexes::vector::{
+    order_code_from_simhash_bits, VectorIndexMetadataKey, VectorItemKey, VectorKey,
+    VectorLayer0NeighborsKey, VectorSimHashDirectoryKey, VectorSimHashKey,
+};
+use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
+use crate::encoding::v2::values::indexes::vector::markers::encode_simhash_directory_marker_v1;
+use crate::encoding::v2::values::indexes::vector::metadata::encode_metadata;
+use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
+use crate::search::vector;
+use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::simhash::SimHashCache;
+use crate::search::vector::unaligned_vector::UnalignedVector;
+use crate::search::vector::{
+    encode_item, test_support, MeasuredVectorTransaction, SimHasherRegistry, VectorIndexConfig,
+    VectorIndexMetadata,
+};
+#[cfg(test)]
+use futures::stream::BoxStream;
 #[cfg(test)]
 use slatedb::object_store::{path::Path, Result as ObjectStoreResult};
 #[cfg(test)]
@@ -18,44 +32,12 @@ use slatedb::object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
-use slatedb::IsolationLevel;
-
-use super::*;
-use crate::encoding::v2::keys::indexes::vector::{
-    VectorIndexMetadataKey, VectorItemKey, VectorKey, VectorLayer0NeighborsKey,
-    VectorSimHashDirectoryKey, VectorSimHashKey,
-};
-use crate::encoding::v2::values::indexes::vector::encode_layer0_neighbors;
-use crate::encoding::v2::values::indexes::vector::markers::encode_simhash_directory_marker_v1;
-use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
-use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-use crate::search::vector::simhash::{order_code_from_simhash_bits, SimHashCache};
-use crate::search::vector::{encode_item, encode_metadata, VectorIndexConfig, VectorIndexMetadata};
-
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundRestrictedDistance {}
-
-impl Distance for UnboundRestrictedDistance {
-    type Header = ();
-    type VectorCodec = f32;
-
-    fn name() -> &'static str {
-        "production-unbound-restricted-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundRestrictedDistance {}
+#[cfg(test)]
+use std::fmt;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 #[cfg(test)]
@@ -171,7 +153,7 @@ async fn seed_index(
     name: &str,
     entity_count: u64,
     dimension: usize,
-) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<Cosine>) {
     seed_index_on_store(name, entity_count, dimension, Arc::new(InMemory::new())).await
 }
 
@@ -180,10 +162,17 @@ async fn seed_index_on_store(
     entity_count: u64,
     dimension: usize,
     object_store: Arc<dyn ObjectStore>,
-) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<Cosine>) {
     let db = Arc::new(slatedb::Db::open(name, object_store).await.unwrap());
-    let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
-    let simhash = SimHashCache::new(index.id(), dimension);
+    let index = test_support::searchable_index::<Cosine>(name, dimension)
+        .map(VectorIndex::with_simhash_directory);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        dimension,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     const WRITE_BATCH: u64 = 5_000;
     let mut first = 1_u64;
     while first <= entity_count {
@@ -245,14 +234,21 @@ async fn seed_empty_graph_directory(
     name: &str,
     entity_count: u64,
     dimension: usize,
-) -> (Arc<slatedb::Db>, VectorIndex<Cosine>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<Cosine>) {
     let db = Arc::new(
         slatedb::Db::open(name, Arc::new(InMemory::new()))
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<Cosine>::new(name).with_simhash_directory();
-    let simhash = SimHashCache::new(index.id(), dimension);
+    let index = test_support::searchable_index::<Cosine>(name, dimension)
+        .map(VectorIndex::with_simhash_directory);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        dimension,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for entity_id in 1..=entity_count {
         let mut vector = vec![0.0; dimension];
@@ -314,14 +310,20 @@ async fn seed_filtered_graph<D: Distance>(
     name: &str,
     entry_point: NodeId,
     rows: &[(NodeId, Vec<f32>, Vec<NodeId>)],
-) -> (Arc<slatedb::Db>, VectorIndex<D>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<D>) {
     let db = Arc::new(
         slatedb::Db::open(name, Arc::new(InMemory::new()))
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<D>::new(name);
-    let simhash = SimHashCache::new(index.id(), 2);
+    let index = test_support::searchable_index::<D>(name, 2);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        2,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for (entity_id, vector, neighbors) in rows {
         let hash = simhash.compute_and_cache(&txn, *entity_id, vector).unwrap();
@@ -365,7 +367,7 @@ async fn seed_filtered_graph<D: Distance>(
 
 async fn seed_three_edge_filtered_gulf<D: Distance>(
     name: &str,
-) -> (Arc<slatedb::Db>, VectorIndex<D>) {
+) -> (Arc<slatedb::Db>, test_support::TestVectorIndex<D>) {
     seed_filtered_graph::<D>(
         name,
         1,
@@ -381,7 +383,7 @@ async fn seed_three_edge_filtered_gulf<D: Distance>(
 
 /// Runs the production filtered walk over `allowed`, bypassing exact admission.
 async fn filtered_search<D: Distance>(
-    index: &VectorIndex<D>,
+    index: &test_support::TestVectorIndex<D>,
     read: &(impl DbReadOps + Send + Sync),
     query: &[f32],
     params: &SearchParams,
@@ -397,7 +399,7 @@ async fn filtered_search<D: Distance>(
     let k = RestrictedResultCount::try_new(params.k(), allowed.len()).unwrap();
     let budgets =
         FilteredGraphBudgets::with_beam_percent(params, k, allowed.len(), FILTERED_BEAM_PERCENT);
-    let vector = UnalignedVector::<D::VectorCodec>::from_slice(query);
+    let vector = UnalignedVector::from_slice(query);
     let item = Item::<D> {
         header: D::new_header(&vector),
         vector,
@@ -689,18 +691,13 @@ fn bitmap_candidates_match_id_candidates_and_their_limit() {
     assert_eq!(over_limit.to_string(), id_error.to_string());
 }
 
+/// The result cap is checked once the metadata row is proven and before any
+/// graph or vector row is read. A request checks it before it loads the
+/// index's record (pinned in the interpreter's search access tests).
 #[tokio::test]
-async fn oversized_result_count_rejects_before_index_metadata_io() {
-    let db = Arc::new(
-        slatedb::Db::open(
-            "restricted-result-count-short-circuit",
-            Arc::new(InMemory::new()),
-        )
-        .await
-        .unwrap(),
-    );
+async fn oversized_result_count_rejects_before_any_graph_read() {
+    let (db, index) = seed_index("restricted-result-count-short-circuit", 4, 2).await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = VectorIndex::<Cosine>::new("missing-index");
     let candidates =
         RestrictedVectorCandidates::from_ids(1..=MAX_RESTRICTED_RESULT_COUNT as u64 + 1).unwrap();
     let error = index
@@ -711,7 +708,7 @@ async fn oversized_result_count_rejects_before_index_metadata_io() {
             &candidates,
         )
         .await
-        .expect_err("oversized result count fails before missing metadata is read");
+        .expect_err("oversized result count fails before the graph is read");
 
     assert_eq!(
         error.to_string(),
@@ -719,15 +716,12 @@ async fn oversized_result_count_rejects_before_index_metadata_io() {
     );
 }
 
+/// Empty candidates answer with no results once the metadata row is proven,
+/// without reading a graph or vector row or computing a distance.
 #[tokio::test]
-async fn empty_candidates_short_circuit_before_index_metadata_io() {
-    let db = Arc::new(
-        slatedb::Db::open("restricted-empty-short-circuit", Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
-    );
+async fn empty_candidates_short_circuit_before_any_graph_read() {
+    let (db, index) = seed_index("restricted-empty-short-circuit", 4, 2).await;
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = VectorIndex::<Cosine>::new("missing-index");
     let candidates = RestrictedVectorCandidates::from_ids([]).unwrap();
     let (results, stats) = index
         .search_restricted_with_stats(
@@ -755,47 +749,20 @@ async fn empty_candidates_short_circuit_before_index_metadata_io() {
     assert_eq!(observed.distance_computations, 0);
 }
 
-#[tokio::test]
-async fn unbound_metric_rejects_after_metadata_without_vector_reads() {
-    let db = Arc::new(
-        slatedb::Db::open("restricted-unbound-metric", Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
-    );
-    let index_name = "restricted-unbound-metric-index";
-    let bound = VectorIndex::<Cosine>::new(index_name);
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    bound
-        .create(&txn, VectorIndexConfig::new(index_name, "embedding", 2))
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let unbound = VectorIndex::<UnboundRestrictedDistance>::new(index_name);
-    let candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
-    assert!(matches!(
-        unbound
-            .search_restricted_with_stats(
-                &txn,
-                &[1.0, 0.0],
-                &SearchParams::new(1).unwrap(),
-                &candidates,
-            )
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
-    txn.rollback();
-}
-
 async fn assert_exact_metric<D: Distance>(name: &str) {
     let db = Arc::new(
         slatedb::Db::open(name, Arc::new(InMemory::new()))
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<D>::new(name);
-    let simhash = SimHashCache::new(index.id(), 2);
+    let index = test_support::searchable_index::<D>(name, 2);
+    let simhash = SimHashCache::try_new_scoped_in(
+        index.id(),
+        2,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     for (entity_id, vector) in [
         (2, vec![1.0, 0.0]),
@@ -1047,7 +1014,7 @@ async fn wide_payload_sized_exact_scans_fetch_within_the_byte_budget() {
             .await
             .unwrap(),
     );
-    let index = VectorIndex::<Cosine>::new(NAME);
+    let index = test_support::searchable_index::<Cosine>(NAME, DIMENSION);
     for first in (1..=entity_count).step_by(64) {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         for entity_id in first..=entity_count.min(first + 63) {
@@ -1127,13 +1094,24 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
             .unwrap(),
     );
     let index =
-        VectorIndex::<Cosine>::new("restricted-directory-lifecycle").with_simhash_directory();
+        test_support::index::<Cosine>("restricted-directory-lifecycle", 2).with_simhash_directory();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 2))
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
+            VectorIndexConfig::new(index.name(), "embedding", 2),
+        )
         .await
         .unwrap();
-    index.insert(&txn, 7, &[1.0, 0.0]).await.unwrap();
+    test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&txn),
+        7,
+        &[1.0, 0.0],
+        None,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1150,7 +1128,15 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.insert(&txn, 8, &[0.5, 0.5]).await.unwrap();
+    test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&txn),
+        8,
+        &[0.5, 0.5],
+        None,
+    )
+    .await
+    .unwrap();
     txn.rollback();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
@@ -1166,7 +1152,9 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.delete(&txn, 7).await.unwrap();
+    test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 7)
+        .await
+        .unwrap();
     txn.rollback();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
@@ -1180,7 +1168,15 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.insert(&txn, 7, &[0.0, 1.0]).await.unwrap();
+    test_support::upsert(
+        &index,
+        &MeasuredVectorTransaction::new(&txn),
+        7,
+        &[0.0, 1.0],
+        None,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(
@@ -1194,7 +1190,9 @@ async fn directory_lifecycle_tracks_insert_upsert_and_delete() {
     drop(txn);
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    index.delete(&txn, 7).await.unwrap();
+    test_support::delete(&index, &MeasuredVectorTransaction::new(&txn), 7)
+        .await
+        .unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(VectorRows::new(&txn, index.row_keyspace())
@@ -1327,10 +1325,13 @@ async fn directoryless_bridge_corrupt_simhash_fails_closed() {
 
 #[test]
 fn bridge_enqueue_prefers_known_ranks_and_queues_each_node_once() {
-    let query_hash = crate::search::vector::SimHash::from_bits(0);
+    let query_hash = crate::search::vector::simhash::SimHash::from_bits(0);
     let mut bridge_state = RestrictedBridgeState {
         simhash_cache: HashMap::from([
-            (1, Some(crate::search::vector::SimHash::from_bits(0b111))),
+            (
+                1,
+                Some(crate::search::vector::simhash::SimHash::from_bits(0b111)),
+            ),
             (2, None),
         ]),
         known_hamming: HashMap::from([(2, 5)]),
@@ -1365,11 +1366,11 @@ fn bridge_enqueue_prefers_known_ranks_and_queues_each_node_once() {
 fn estimated_bridges_keep_their_lowest_rediscovered_estimate() {
     // Node 1 has rank 4. Node 7 is first reached from a far row and node 8
     // from a row whose estimate ties node 1's rank.
-    let query_hash = crate::search::vector::SimHash::from_bits(0);
+    let query_hash = crate::search::vector::simhash::SimHash::from_bits(0);
     let mut bridge_state = RestrictedBridgeState {
         simhash_cache: HashMap::from([(
             1,
-            Some(crate::search::vector::SimHash::from_bits(0b1111)),
+            Some(crate::search::vector::simhash::SimHash::from_bits(0b1111)),
         )]),
         known_hamming: HashMap::new(),
         queue: BridgeQueue::default(),
@@ -2334,7 +2335,9 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
                 &validation_candidates,
             )
             .await,
-        Err(HelixDbError::InvalidDimension { .. })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(_)
+        ))
     ));
     let mut non_finite = vec![0.0; 8];
     non_finite[3] = f32::INFINITY;
@@ -2347,7 +2350,9 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
                 &validation_candidates,
             )
             .await,
-        Err(HelixDbError::InvalidVectorComponent { index: 3 })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::NonFiniteComponent { index: 3 }
+        ))
     ));
     assert!(matches!(
         exact_index
@@ -2358,7 +2363,9 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
                 &validation_candidates,
             )
             .await,
-        Err(HelixDbError::ZeroNormCosineVector)
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::ZeroNormCosineVector
+        ))
     ));
 
     let db = Arc::new(
@@ -2370,7 +2377,7 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
         .unwrap(),
     );
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let index = VectorIndex::<Cosine>::new("missing-index");
+    let index = test_support::searchable_index::<Cosine>("missing-index", 2);
     let present_candidates = RestrictedVectorCandidates::from_ids([1]).unwrap();
     assert!(matches!(
         index
@@ -2383,11 +2390,12 @@ async fn full_batch_exact_scan_and_entry_point_validation() {
             .await,
         Err(HelixDbError::IndexNotFound(_))
     ));
-    let empty_index = VectorIndex::<Cosine>::new("restricted-production-empty-index");
+    let empty_index =
+        test_support::searchable_index::<Cosine>("restricted-production-empty-index", 2);
     let empty_txn = db.begin(IsolationLevel::Snapshot).unwrap();
     empty_index
-        .create(
-            &empty_txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&empty_txn),
             VectorIndexConfig::new(empty_index.name(), "embedding", 2),
         )
         .await
@@ -2520,7 +2528,7 @@ fn gcd(mut left: u64, mut right: u64) -> u64 {
 
 #[cfg(test)]
 async fn benchmark_exact_scan(
-    index: &VectorIndex<Cosine>,
+    index: &test_support::TestVectorIndex<Cosine>,
     txn: &slatedb::DbTransaction,
     query: &[f32],
     dimension: usize,
@@ -2603,13 +2611,15 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                     );
                     object_store.reset();
                     let cold_txn = db.begin(IsolationLevel::Snapshot).unwrap();
+                    let metadata = index.open(&cold_txn).await.unwrap();
                     index
-                        .search_restricted_with_beam_multiplier(
+                        .search_restricted_proven_with_beam_percent(
                             &cold_txn,
+                            &metadata,
                             &first_query,
                             &params,
                             &allowed,
-                            beam_multiplier,
+                            beam_multiplier * FILTERED_BEAM_PERCENT_DENOMINATOR,
                         )
                         .await
                         .unwrap();
@@ -2618,13 +2628,15 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
 
                     object_store.reset();
                     let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();
+                    let metadata = index.open(&warm_txn).await.unwrap();
                     index
-                        .search_restricted_with_beam_multiplier(
+                        .search_restricted_proven_with_beam_percent(
                             &warm_txn,
+                            &metadata,
                             &first_query,
                             &params,
                             &allowed,
-                            beam_multiplier,
+                            beam_multiplier * FILTERED_BEAM_PERCENT_DENOMINATOR,
                         )
                         .await
                         .unwrap();
@@ -2668,13 +2680,15 @@ async fn restricted_search_scale_gate_reports_accuracy_latency_and_io() {
                         exact_latencies.push(exact_started.elapsed());
 
                         let filtered_started = Instant::now();
+                        let metadata = index.open(&txn).await.unwrap();
                         let (results, stats) = index
-                            .search_restricted_with_beam_multiplier(
+                            .search_restricted_proven_with_beam_percent(
                                 &txn,
+                                &metadata,
                                 &query,
                                 &params,
                                 &allowed,
-                                beam_multiplier,
+                                beam_multiplier * FILTERED_BEAM_PERCENT_DENOMINATOR,
                             )
                             .await
                             .unwrap();
@@ -2848,7 +2862,8 @@ async fn simhash_directory_keeps_unfiltered_search_regression_below_three_percen
     const DIMENSION: usize = 128;
     let (db, directory_index) =
         seed_index("restricted-unfiltered-regression", entity_count, DIMENSION).await;
-    let legacy_index = VectorIndex::<Cosine>::new("restricted-unfiltered-regression");
+    let legacy_index =
+        test_support::searchable_index::<Cosine>("restricted-unfiltered-regression", DIMENSION);
     let params = SearchParams::new(10).unwrap().with_ef(96).unwrap();
     let warm_query = vector_for(1, entity_count, DIMENSION);
     let warm_txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -2928,10 +2943,10 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
             .await
             .unwrap(),
     );
-    let legacy_index = VectorIndex::<Cosine>::new("restricted-mutation-legacy")
+    let legacy_index = test_support::index::<Cosine>("restricted-mutation-legacy", 8)
         .with_scripted_layers(vec![0; entity_count as usize])
         .unwrap();
-    let directory_index = VectorIndex::<Cosine>::new("restricted-mutation-directory")
+    let directory_index = test_support::index::<Cosine>("restricted-mutation-directory", 8)
         .with_simhash_directory()
         .with_scripted_layers(vec![0; entity_count as usize])
         .unwrap();
@@ -2941,7 +2956,10 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         index
-            .create(&txn, VectorIndexConfig::new(index.name(), "embedding", 8))
+            .stage_create(
+                &MeasuredVectorTransaction::new(&txn),
+                VectorIndexConfig::new(index.name(), "embedding", 8),
+            )
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -2954,31 +2972,57 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
         if entity_id % 2 == 0 {
             let txn = legacy_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            legacy_index.insert(&txn, entity_id, &vector).await.unwrap();
+            test_support::upsert(
+                &legacy_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             legacy_elapsed += started.elapsed();
 
             let txn = directory_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            directory_index
-                .insert(&txn, entity_id, &vector)
-                .await
-                .unwrap();
+            test_support::upsert(
+                &directory_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             directory_elapsed += started.elapsed();
         } else {
             let txn = directory_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            directory_index
-                .insert(&txn, entity_id, &vector)
-                .await
-                .unwrap();
+            test_support::upsert(
+                &directory_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             directory_elapsed += started.elapsed();
 
             let txn = legacy_db.begin(IsolationLevel::Snapshot).unwrap();
             let started = Instant::now();
-            legacy_index.insert(&txn, entity_id, &vector).await.unwrap();
+            test_support::upsert(
+                &legacy_index,
+                &MeasuredVectorTransaction::new(&txn),
+                entity_id,
+                &vector,
+                None,
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
             legacy_elapsed += started.elapsed();
         }
@@ -2994,4 +3038,51 @@ async fn simhash_directory_keeps_mutation_throughput_regression_below_ten_percen
         "directory mutation throughput regressed by {:.2}%",
         regression * 100.0
     );
+}
+
+#[test]
+fn without_removes_exactly_the_excluded_ids() {
+    let candidates = RestrictedVectorCandidates::from_ids([2, 4, 9]).unwrap();
+    let remaining = candidates.without(&RoaringTreemap::from_iter([4, 7]));
+    assert!(remaining.contains(2));
+    assert!(!remaining.contains(4));
+    assert!(remaining.contains(9));
+    assert!(candidates.contains(4), "the original set is unchanged");
+
+    assert!(matches!(
+        candidates.without(&RoaringTreemap::from_iter([2, 4, 9])),
+        RestrictedVectorCandidates::Empty
+    ));
+    assert!(matches!(
+        RestrictedVectorCandidates::Empty.without(&RoaringTreemap::new()),
+        RestrictedVectorCandidates::Empty
+    ));
+}
+
+#[test]
+fn result_count_is_validated_against_the_exact_candidate_set() {
+    let at_cap = RestrictedVectorCandidates::from_ids(0..800).unwrap();
+    at_cap.validate_result_count(800).unwrap();
+    at_cap
+        .validate_result_count(10_000)
+        .expect("the effective count is bounded by the candidates");
+
+    let over_cap = RestrictedVectorCandidates::from_ids(0..801).unwrap();
+    over_cap.validate_result_count(800).unwrap();
+    let error = over_cap
+        .validate_result_count(801)
+        .expect_err("801 effective results exceed the cap");
+    assert!(
+        error
+            .to_string()
+            .contains("restricted vector search result count must be at most 800, got 801"),
+        "{error}"
+    );
+    assert!(matches!(
+        over_cap.validate_result_count(0),
+        Err(HelixDbError::Query(_))
+    ));
+    RestrictedVectorCandidates::Empty
+        .validate_result_count(10_000)
+        .unwrap();
 }

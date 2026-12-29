@@ -76,6 +76,7 @@ impl ExecutionContext<'_> {
             .reserve(endpoint_capacity.saturating_mul(size_of::<u64>()))?;
         let mut bound_endpoints = Vec::with_capacity(endpoint_capacity);
         for row in &mut rows {
+            tokio::task::consume_budget().await;
             if bound_endpoints.len().saturating_add(row_endpoints) > endpoint_capacity {
                 self.row_require_nodes(&bound_endpoints).await?;
                 bound_endpoints.clear();
@@ -233,6 +234,7 @@ impl ExecutionContext<'_> {
                     .await?,
             );
             for row in batch {
+                tokio::task::consume_budget().await;
                 for update in updates {
                     self.check_execution_deadline()?;
                     let expression = expression_of(update);
