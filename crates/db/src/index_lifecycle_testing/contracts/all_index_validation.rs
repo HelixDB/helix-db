@@ -13,6 +13,7 @@ use slatedb::object_store::ObjectStore;
 use crate::config::{TextElementType, VectorElementType};
 use crate::encoding::property::property_value::PropertyValue;
 use crate::encoding::property::{decode_properties, Property};
+use crate::encoding::v2::keys::indexes::vector::names::vector_index_name;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{
     DataKey, DataKeyKind, EdgeEndpointsKey, IndexEntity, IndexEntityStateKey, ManagedIndexKey,
@@ -29,7 +30,7 @@ use crate::index_lifecycle_testing::{
     LifecycleCheckpoint, LifecycleStage, LifecycleTestController, LifecycleWorkTarget,
     TextManifestValidationLane,
 };
-use crate::search::{text_index_name, vector_index_name};
+use crate::search::text_index_name;
 use crate::HelixDB;
 
 use super::{

@@ -32,10 +32,17 @@ pub(super) fn queued(tuning: IndexOperationQueueTuning) -> DbConfig {
     DbConfig::new().with_index_operation_queue_tuning(tuning.with_publication_paused_for_tests())
 }
 
+/// Opens `name`, a writer's with its vector driver's seam armed, so the tests
+/// can change and read what publication and builds do from the start.
 pub(super) async fn open(name: &str, store: Arc<dyn ObjectStore>, config: DbConfig) -> HelixDB {
-    HelixDB::open_with_object_store_and_config(name, store, config)
+    let db = HelixDB::open_with_object_store_and_config(name, store, config)
         .await
-        .expect("queued database opens")
+        .expect("queued database opens");
+    let Some(publisher) = db.index_queue_publisher() else {
+        return db;
+    };
+    publisher.planning_cache().seam().arm();
+    db
 }
 
 pub(super) async fn install_vector_and_text(db: &HelixDB) {
@@ -207,7 +214,7 @@ pub(super) fn publisher_with_presearch(
         Arc::clone(&db.inner.index_queue_store),
         Arc::clone(&db.inner.index_scope_gates),
         super::publication::VectorPublicationResources {
-            cache_registry: Arc::clone(&db.inner.caches.vector_memory.registry),
+            cache_registry: Arc::clone(db.inner.caches.vector_memory.registry()),
             simhasher_registry: Arc::clone(db.simhasher_registry()),
             batch_reads: db.batch_reads(),
             planning_cache: Arc::clone(

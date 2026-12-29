@@ -19,10 +19,11 @@ existing finite-input, nonzero-norm policy.
 
 Validation order is dimension, component finiteness, cosine zero norm, then
 component magnitude. Requests fail with
-`HelixDbError::VectorComponentMagnitudeExceeded`, including the metric,
-dimension, component index, observed absolute magnitude, and inclusive maximum.
-Invalid persisted current rows fail closed as
-`VectorItemDecodeError::ComponentMagnitudeExceeded`. Authoritative build input
+`VectorValidationError::ComponentMagnitudeExceeded` inside
+`HelixDbError::InvalidVector`, including the metric, dimension, component
+index, observed absolute magnitude, and inclusive maximum. Invalid persisted
+current rows fail closed with the same error inside
+`VectorItemDecodeError::InvalidVector`. Authoritative build input
 blocks the operation as `InvalidSourceData` with the exact entity identity;
 invalid legacy physical data blocks adoption as `InvalidLegacyPhysical`.
 

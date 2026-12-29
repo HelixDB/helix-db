@@ -33,7 +33,6 @@
 //! fewest that run every change through every planner) and `DIRECT_SEED`
 //! scale them; the nightly workflow runs 24 per metric in release.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -65,7 +64,7 @@ use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, SearchParams, VectorBuildSession, VectorDimension,
-    VectorIndex, VectorIndexConfig, VectorWriteRecorder,
+    VectorIndexConfig, VectorWriteRecorder,
 };
 use crate::HelixDB;
 
@@ -369,7 +368,7 @@ async fn run(
     metric: VectorDistanceMetric,
     seed: u64,
     applied: &mut BTreeMap<Op, u64>,
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let mut rng = Rng(seed);
     let evicting = seed % 2 == 1;
     let name = format!("vector-graph-{metric:?}-{seed}");
@@ -400,6 +399,12 @@ async fn run(
     assert_vector_graph(&db, &model.history, &format!("{name}: built")).await;
 
     let publisher = tiny_publisher(&db, &mut rng);
+    // Read once the build is done, so only publication's discards count.
+    let discarded = publisher
+        .planning_cache()
+        .seam()
+        .search()
+        .discarded_entities();
     let mut commits = 0;
     for round in 0..ROUNDS {
         let context = format!("{name}, round {round}");
@@ -413,8 +418,14 @@ async fn run(
         *applied.entry(*op).or_default() += count;
     }
     let evictions = publisher.planning_cache().publication_evictions();
+    let discards = publisher
+        .planning_cache()
+        .seam()
+        .search()
+        .discarded_entities()
+        - discarded;
     db.close().await.unwrap();
-    (commits, evictions)
+    (commits, evictions, discards)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,25 +433,19 @@ async fn random_queued_vector_writes_keep_every_graph_valid() {
     let seeds = env_or("GRAPH_SEEDS", 2);
     let first = env_or("GRAPH_SEED", 0x6EA9);
     let mut applied = BTreeMap::new();
-    let (mut commits, mut evictions) = (0, 0);
-    // Publication plans in this task, so the scope counts its discards and
-    // not those of builds, which run in their own.
-    let discards = vector::DISCARDED_ENTITIES
-        .scope(Cell::new(0), async {
-            for (index, seed) in (first..first + seeds).enumerate() {
-                let metric = [
-                    VectorDistanceMetric::Euclidean,
-                    VectorDistanceMetric::Cosine,
-                ][(index + index / 2) % 2];
-                let (run_commits, run_evictions) = run(metric, seed, &mut applied).await;
-                commits += run_commits;
-                if !seed.is_multiple_of(2) {
-                    evictions += run_evictions;
-                }
-            }
-            vector::DISCARDED_ENTITIES.with(Cell::get)
-        })
-        .await;
+    let (mut commits, mut evictions, mut discards) = (0, 0, 0);
+    for (index, seed) in (first..first + seeds).enumerate() {
+        let metric = [
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Cosine,
+        ][(index + index / 2) % 2];
+        let (run_commits, run_evictions, run_discards) = run(metric, seed, &mut applied).await;
+        commits += run_commits;
+        discards += run_discards;
+        if !seed.is_multiple_of(2) {
+            evictions += run_evictions;
+        }
+    }
     assert!(
         OPS.iter()
             .all(|op| applied.get(op).is_some_and(|count| *count > 0)),
@@ -471,8 +476,8 @@ enum Planner {
     /// The retained session, discarding the attempt's last entity as a full
     /// batch does.
     Discarding,
-    /// A cache per operation, as direct index writes plan. It is another
-    /// writer to the session, which is forgotten afterwards.
+    /// A session of its own per operation. It is another writer to the
+    /// retained session, which is forgotten afterwards.
     OneOff,
 }
 
@@ -505,72 +510,65 @@ const CHANGES: [Change; 6] = [
 /// A node's namespace, vector, and layer.
 type Placement = (usize, [f32; 2], u16);
 
-/// One direct run's namespaces and planning state.
+/// One direct run's namespaces.
 struct Direct<D: Distance> {
-    indexes: [VectorIndex<D>; 2],
-    session: VectorBuildSession<D>,
-    budget: NonZeroU64,
+    indexes: [vector::test_support::TestVectorIndex<D>; 2],
 }
 
 impl<D: Distance> Direct<D> {
-    /// Upserts `node` into namespace `slot`, through the session unless the
-    /// planner is one-off.
+    /// Upserts `node` into namespace `slot`, through the session's `staging`
+    /// unless the planner is one-off.
     async fn upsert(
-        &mut self,
+        &self,
         write: &MeasuredVectorTransaction<'_>,
-        planner: Planner,
+        staging: &mut Option<vector::EntityStaging<'_, D>>,
         slot: usize,
         node: u64,
         (vector, layer): ([f32; 2], u16),
     ) {
         let index = &self.indexes[slot];
-        match planner {
-            Planner::OneOff => {
-                index
-                    .stage_upsert_at_layer(write, node, &vector, layer)
-                    .await
+        match staging {
+            None => {
+                crate::search::vector::test_support::upsert(
+                    index,
+                    write,
+                    node,
+                    &vector,
+                    Some(layer),
+                )
+                .await
             }
-            Planner::Session | Planner::Discarding => {
-                index
-                    .stage_upsert_at_layer_with_session(
-                        write,
-                        node,
-                        &vector,
-                        layer,
-                        &mut self.session,
-                    )
+            Some(staging) => {
+                staging
+                    .upsert_at_layer(index, write, node, &vector, layer)
                     .await
             }
         }
         .unwrap();
     }
 
-    /// Deletes `node` from namespace `slot`, through the session unless the
-    /// planner is one-off.
+    /// Deletes `node` from namespace `slot`, through the session's `staging`
+    /// unless the planner is one-off.
     async fn remove(
-        &mut self,
+        &self,
         write: &MeasuredVectorTransaction<'_>,
-        planner: Planner,
+        staging: &mut Option<vector::EntityStaging<'_, D>>,
         slot: usize,
         node: u64,
     ) {
         let index = &self.indexes[slot];
-        match planner {
-            Planner::OneOff => index.stage_delete(write, node).await,
-            Planner::Session | Planner::Discarding => {
-                index
-                    .stage_delete_with_build_session(write, node, &mut self.session)
-                    .await
-            }
+        match staging {
+            None => crate::search::vector::test_support::delete(index, write, node).await,
+            Some(staging) => staging.delete(index, write, node).await,
         }
         .unwrap();
     }
 
     /// Plans `change` of `node`, returning its placement afterwards.
     async fn plan(
-        &mut self,
+        &self,
         write: &MeasuredVectorTransaction<'_>,
-        planner: Planner,
+        staging: &mut Option<vector::EntityStaging<'_, D>>,
         rng: &mut Rng,
         change: Change,
         node: u64,
@@ -580,36 +578,36 @@ impl<D: Distance> Direct<D> {
         let Some((slot, vector, layer)) = placed else {
             let slot = rng.below(2);
             if change == Change::UpsertAfterStaleRemoval {
-                self.remove(write, planner, 1 - slot, node).await;
+                self.remove(write, staging, 1 - slot, node).await;
             }
-            self.upsert(write, planner, slot, node, fresh).await;
+            self.upsert(write, staging, slot, node, fresh).await;
             return Some((slot, fresh.0, fresh.1));
         };
         match change {
             Change::Upsert | Change::UpsertAfterStaleRemoval => {
                 if change == Change::UpsertAfterStaleRemoval {
-                    self.remove(write, planner, 1 - slot, node).await;
+                    self.remove(write, staging, 1 - slot, node).await;
                 }
-                self.upsert(write, planner, slot, node, fresh).await;
+                self.upsert(write, staging, slot, node, fresh).await;
                 Some((slot, fresh.0, fresh.1))
             }
             Change::Replay => {
-                self.upsert(write, planner, slot, node, (vector, layer))
+                self.upsert(write, staging, slot, node, (vector, layer))
                     .await;
                 placed
             }
             Change::Delete => {
-                self.remove(write, planner, slot, node).await;
+                self.remove(write, staging, slot, node).await;
                 None
             }
             Change::Reinsert => {
-                self.remove(write, planner, slot, node).await;
-                self.upsert(write, planner, slot, node, fresh).await;
+                self.remove(write, staging, slot, node).await;
+                self.upsert(write, staging, slot, node, fresh).await;
                 Some((slot, fresh.0, fresh.1))
             }
             Change::Move => {
-                self.remove(write, planner, slot, node).await;
-                self.upsert(write, planner, 1 - slot, node, fresh).await;
+                self.remove(write, staging, slot, node).await;
+                self.upsert(write, staging, 1 - slot, node, fresh).await;
                 Some((1 - slot, fresh.0, fresh.1))
             }
         }
@@ -620,7 +618,7 @@ impl<D: Distance> Direct<D> {
 /// both after every commit. Returns the rows sessions evicted.
 async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>) -> u64 {
     let mut rng = Rng(seed);
-    let name = format!("direct-graph-{}-{seed}", D::name());
+    let name = format!("direct-graph-{}-{seed}", D::SEMANTICS.metric().as_str());
     let db = slatedb::Db::open(name.as_str(), Arc::new(InMemory::new()))
         .await
         .unwrap();
@@ -636,9 +634,10 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             VectorDimension::try_new(2).unwrap(),
         )
         .unwrap();
-        VectorIndex::<D>::from_generation(
-            &vector::ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
-        )
+        vector::test_support::TestVectorIndex::<D>::new(vector::test_support::configured::<D>(
+            vector::ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+            |definition| definition.with_m(2)?.with_m0(4)?.with_ef_construction(8),
+        ))
     });
     let create = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&create);
@@ -662,11 +661,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
         12 * 1024
     };
     let budget = NonZeroU64::new(budget).unwrap();
-    let mut direct = Direct {
-        indexes,
-        session: VectorBuildSession::new(budget),
-        budget,
-    };
+    let direct = Direct { indexes };
+    let mut session = VectorBuildSession::new(budget);
     let mut evictions = 0;
     let history = History::new();
     let mut placed = BTreeMap::<u64, Placement>::new();
@@ -685,22 +681,28 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             let node = rng.below(DIRECT_NODES) as u64;
             let change = CHANGES[rng.below(CHANGES.len())];
             let checkpoint = write.checkpoint();
+            let mut staging = (planner != Planner::OneOff).then(|| session.begin_entity(None));
             let next = direct
                 .plan(
                     &write,
-                    planner,
+                    &mut staging,
                     &mut rng,
                     change,
                     node,
                     placed.get(&node).copied(),
                 )
                 .await;
-            if planner != Planner::OneOff {
-                direct.session.flush_all(&write).unwrap();
-                direct.session.enforce_limits(&write).unwrap();
-            }
+            let settled = staging.map(|staging| {
+                staging
+                    .flush(&write)
+                    .unwrap()
+                    .enforce_limits(&write)
+                    .unwrap()
+            });
             if planner == Planner::Discarding && entity + 1 == entities {
-                direct.session.discard_entity();
+                settled
+                    .expect("a discarding planner plans through the session")
+                    .discard();
                 *applied.entry("discarded".to_string()).or_default() += 1;
                 break;
             }
@@ -709,8 +711,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
                 .unwrap()
                 .apply_to(&commit)
                 .unwrap();
-            if planner != Planner::OneOff {
-                direct.session.admit_entity();
+            if let Some(settled) = settled {
+                settled.admit();
             }
             let kind = match placed.get(&node) {
                 Some(_) => format!("{change:?} by {planner:?}"),
@@ -725,8 +727,8 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
         }
         commit.commit().await.unwrap();
         if planner == Planner::OneOff || rng.below(4) == 0 {
-            evictions += direct.session.stats().neighbor_evictions();
-            direct.session = VectorBuildSession::new(direct.budget);
+            evictions += session.stats().neighbor_evictions();
+            session = VectorBuildSession::new(budget);
         }
 
         let context = format!("{name}, attempt {attempt}");
@@ -766,7 +768,7 @@ async fn direct_run<D: Distance>(seed: u64, applied: &mut BTreeMap<String, u64>)
             );
         }
     }
-    evictions += direct.session.stats().neighbor_evictions();
+    evictions += session.stats().neighbor_evictions();
     assert!(
         evictions == 0 || budget.get() < 1 << 20,
         "{name}: only the small budget evicts ({evictions} evictions)"

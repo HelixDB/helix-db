@@ -136,6 +136,7 @@ impl<'db> ExecutionContext<'db> {
                         .await?
                     {
                         self.check_execution_deadline()?;
+                        tokio::task::consume_budget().await;
                         match toward_target.entry(neighbor) {
                             Entry::Vacant(entry) => {
                                 entry.insert((backward_radius, current));
@@ -183,6 +184,7 @@ impl<'db> ExecutionContext<'db> {
                     .await?
                 {
                     self.check_execution_deadline()?;
+                    tokio::task::consume_budget().await;
                     let Entry::Vacant(entry) = parent.entry(neighbor) else {
                         continue;
                     };

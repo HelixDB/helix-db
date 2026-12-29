@@ -92,7 +92,7 @@
 //!   a build at the bulk stage and holds no graph for it deletes what the
 //!   attempt stored, applied state first and then the physical rows, before
 //!   the build goes on (see "Crashes" in the module documentation of
-//!   `index_lifecycle/vector/driver/bulk.rs`). The generation is still
+//!   `index_lifecycle/vector/driver/bulk/mod.rs`). The generation is still
 //!   building and will be built again under the same physical id, so
 //!   it cannot be given an entry: the cross-check would refuse one, and a
 //!   filter armed for it would discard the rows of the next attempt. On an
@@ -344,7 +344,11 @@ pub(crate) async fn unadmit_fixture(db: &Db) -> Result<()> {
 /// that holds rows, so a pass that finds the rows retained is followed by
 /// the write of one node no index covers. The writer stops reading the
 /// discarded rows at its next manifest poll, which may be after this returns.
-#[cfg(any(test, feature = "index-lifecycle-testing"))]
+#[cfg(any(
+    test,
+    feature = "index-lifecycle-testing",
+    feature = "production-scale"
+))]
 pub(crate) async fn reclaim_fixture(db: &crate::HelixDB) {
     use helix_ast::value::PropertyInput;
     use helix_ast::{batch::write_batch, query::QueryRequest, traversal::g};

@@ -20,6 +20,13 @@ impl<'a> Cursor<'a> {
         Box::pin(async move {
             loop {
                 ctx.check_execution_deadline()?;
+                // Rows already in memory never wait.
+                if self
+                    .produced_rows
+                    .is_multiple_of(crate::cooperate::ITEMS_PER_UNIT)
+                {
+                    tokio::task::consume_budget().await;
+                }
                 // Each node kind polls in its own boxed future, so every level
                 // of a cursor tree costs this loop and that one kind's frame
                 // on the stack, never the temporaries of every kind.

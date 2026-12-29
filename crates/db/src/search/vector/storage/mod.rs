@@ -5,12 +5,12 @@
 //! name and request scope once and derives the stable index ID internally, so
 //! callers cannot pair a name with the wrong compact namespace. It delegates
 //! logical serialization to the canonical `encoding::v2` key types and therefore
-//! does not change persisted key bytes or row codecs.
+//! does not change persisted key bytes or row codecs. The migration pagers in
+//! `migration` read through the same typed rows.
 
-pub(super) mod transaction;
+pub(super) mod migration;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::num::NonZeroU64;
 use std::ops::Bound;
 
 use bytes::Bytes;
@@ -21,6 +21,7 @@ use crate::batch_reads::BatchReads;
 
 use crate::encoding::error::EncodingError;
 use crate::encoding::keys::{scope::DataScope, DataKey, DataKeyKind};
+use crate::encoding::v2::keys::indexes::vector::names::index_id_from_name;
 use crate::encoding::v2::keys::indexes::vector::{
     VectorEntryCandidateKey, VectorEntryCandidateNodeKey, VectorEntryCandidatePrefixKey,
     VectorIndexMetadataKey, VectorItemKey, VectorItemPrefixKey, VectorKey,
@@ -28,31 +29,24 @@ use crate::encoding::v2::keys::indexes::vector::{
     VectorReverseEdgePrefixKey, VectorSimHashDirectoryKey, VectorSimHashDirectoryPrefixKey,
     VectorSimHashKey, VectorStorageLane, VectorUpperNeighborsKey, VectorUpperVectorKey,
 };
-use crate::encoding::v2::legacy::vector::{
-    metadata::decode_legacy_metadata, transaction_guard::decode_active_txn_guard,
-};
+use crate::encoding::v2::legacy::vector::metadata::decode_legacy_metadata;
 use crate::encoding::v2::values::indexes::vector::{
     decode_layer0_neighbors, encode_layer0_neighbors,
     entry_candidate::{decode_entry_candidate_layer, encode_entry_candidate_layer},
     markers::{
-        decode_empty_marker, decode_simhash_directory_marker_v1, encode_empty_marker,
-        encode_simhash_directory_marker_v1,
+        decode_simhash_directory_marker_v1, encode_empty_marker, encode_simhash_directory_marker_v1,
     },
+    metadata::{decode_metadata, encode_metadata},
     neighbors::{decode_upper_neighbors, encode_upper_neighbors},
     simhash::decode_simhash,
 };
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::index_lifecycle::dropped::ownership::RowOwner;
 use crate::index_lifecycle::{ValidatedVectorIndexDefinition, VectorPhysicalIndexId};
 
-// Legacy item validation delegates metric semantics to the central decoder.
-#[cfg(any(test, feature = "bench-internals"))]
-use super::index_id_from_name;
-use super::{
-    decode_item_borrowed, decode_metadata, encode_metadata, Distance, MeasuredVectorTransaction,
-    SimHash, VectorDimension, VectorIndexConfig, VectorIndexMetadata, VectorWriteMeasurement,
-};
+use super::configuration::{ProvenVectorMetadata, VectorIndexState, VectorMetadataContractError};
+use super::simhash::SimHash;
+use super::{MeasuredVectorTransaction, VectorIndexMetadata};
 
 /// Bytes one [`VectorRows::warm_object_store_parts`] pass charged: each
 /// range's key and value bytes rounded up to whole object-store parts, the
@@ -173,7 +167,7 @@ impl VectorRowKeyspace {
     /// Derivation inside this constructor, together with private fields,
     /// prevents a full name and its persisted `u64` namespace from disagreeing
     /// at any storage call site.
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(test)]
     pub(crate) fn new(physical_name: String, scope: DataScope) -> Self {
         let index_id = index_id_from_name(&physical_name);
         Self {
@@ -186,7 +180,7 @@ impl VectorRowKeyspace {
 
     /// Binds the hash-derived namespace used by a persisted pre-V2 definition.
     pub(crate) fn from_legacy_name(physical_name: String, scope: DataScope) -> Self {
-        let index_id = super::index_id_from_name(&physical_name);
+        let index_id = index_id_from_name(&physical_name);
         Self {
             physical_name,
             index_id,
@@ -219,7 +213,6 @@ impl VectorRowKeyspace {
         self
     }
 
-    /// Returns the complete physical name bound to this row namespace.
     pub(crate) fn physical_name(&self) -> &str {
         &self.physical_name
     }
@@ -284,6 +277,32 @@ impl VectorRowKeyspace {
     }
 }
 
+/// Which stored encoding a namespace's metadata row uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VectorMetadataEncoding {
+    /// The encoding every generation writes.
+    Current,
+    /// The frozen encoding of namespaces written before generations existed.
+    Legacy,
+}
+
+/// What a namespace's metadata row is under the definition it was opened with.
+#[derive(Debug)]
+pub(crate) enum VectorMetadataOpen {
+    /// The row is the one the definition gives this namespace.
+    Proven(ProvenVectorMetadata),
+    /// The namespace has no metadata row.
+    Missing,
+    /// The row is valid and carries this namespace's name, but stores another
+    /// configuration.
+    AnotherContract {
+        /// The stored row.
+        metadata: VectorIndexMetadata,
+        /// The graph state the stored row describes.
+        state: VectorIndexState,
+    },
+}
+
 /// Typed read access to current-format rows in one bound vector namespace.
 ///
 /// The wrapper borrows an arbitrary `DbReadOps` snapshot or transaction so
@@ -305,37 +324,6 @@ pub(crate) struct VectorCleanupRow {
     keyspace: VectorRowKeyspace,
     physical_key: Bytes,
     input_bytes: u64,
-}
-
-/// One migration-only legacy payload lookup with exact physical input cost.
-///
-/// Absence and presence are distinct states because both consume typed point
-/// reads, while only a present payload can restore a graph property. Keeping
-/// the byte count inside each variant prevents callers from dropping the I/O
-/// cost when no HNSW item exists.
-#[derive(Debug)]
-pub(crate) enum LegacyVectorMigrationRead {
-    /// Metadata or the canonical payload is absent after all required probes.
-    Absent { input_bytes: u64 },
-    /// A validated canonical f32 payload was read from the legacy namespace.
-    Present { vector: Vec<f32>, input_bytes: u64 },
-}
-
-impl LegacyVectorMigrationRead {
-    /// Returns every typed key and present value byte read for this lookup.
-    pub(crate) const fn input_bytes(&self) -> u64 {
-        match self {
-            Self::Absent { input_bytes } | Self::Present { input_bytes, .. } => *input_bytes,
-        }
-    }
-
-    /// Consumes the lookup while preserving physical absence.
-    pub(crate) fn into_vector(self) -> Option<Vec<f32>> {
-        match self {
-            Self::Absent { .. } => None,
-            Self::Present { vector, .. } => Some(vector),
-        }
-    }
 }
 
 impl VectorCleanupRow {
@@ -378,228 +366,10 @@ pub(crate) struct VectorSimHashDirectoryCleanupScan {
     rows: slatedb::DbIterator,
 }
 
-/// One bounded result from structurally validating an unchanged legacy namespace.
-pub(crate) enum LegacyVectorValidationOutcome {
-    /// Every admitted row decoded under the expected physical contract.
-    Valid {
-        /// Last complete physical key validated in this lane.
-        last_key: Option<Bytes>,
-        /// Exact row count admitted by this step.
-        rows: u64,
-        /// Exact physical key-plus-value bytes admitted by this step.
-        input_bytes: u64,
-        /// Whether this lane and its terminal point proofs are complete.
-        exhausted: bool,
-        /// Opaque canonical-row tokens admitted for directory writes.
-        directory_entries: Vec<CanonicalVectorRowKey>,
-        /// Exact typed marker-write measurement predicted for these tokens.
-        predicted_directory_writes: VectorWriteMeasurement,
-    },
-    /// One physical row exceeds the configured atomic input bound.
-    Oversized {
-        /// Exact physical key-plus-value bytes observed.
-        observed: u64,
-        /// Configured per-step input bound.
-        limit: u64,
-    },
-    /// A key, value, metadata contract, or entry-point proof is invalid.
-    Invalid {
-        /// Non-contractual diagnostic retained only for logs.
-        reason: String,
-    },
-}
-
-/// Output policy for one bounded legacy-vector validation page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LegacyVectorValidationMode {
-    /// Preserve the frozen behavior of already-persisted `LegacyHnsw` adoptions.
-    ReadOnly,
-    /// Emit one bounded marker token per canonical layer-zero vector row.
-    BackfillSimHashDirectory {
-        /// Maximum marker operations admitted in this page.
-        max_output_operations: NonZeroU64,
-        /// Maximum encoded marker bytes admitted in this page.
-        max_output_bytes: NonZeroU64,
-    },
-}
-
-/// Complete policy for one bounded legacy-vector validation pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LegacyVectorValidationPass {
-    lane: VectorStorageLane,
-    mode: LegacyVectorValidationMode,
-}
-
-impl LegacyVectorValidationPass {
-    /// Binds a physical lane to its validation and output policy.
-    pub(crate) const fn new(lane: VectorStorageLane, mode: LegacyVectorValidationMode) -> Self {
-        Self { lane, mode }
-    }
-
-    /// Returns the only physical lane admitted by this pass.
-    pub(crate) const fn lane(self) -> VectorStorageLane {
-        self.lane
-    }
-
-    /// Returns the validation and output policy for the admitted lane.
-    pub(crate) const fn mode(self) -> LegacyVectorValidationMode {
-        self.mode
-    }
-}
-
-/// One bounded result from validating only compact SimHash-directory rows.
-pub(crate) enum SimHashDirectoryValidationOutcome {
-    /// Every admitted marker decoded and remained inside the typed prefix.
-    Valid {
-        /// Last complete physical marker key validated.
-        last_key: Option<Bytes>,
-        /// Exact marker count admitted by this step.
-        markers: u64,
-        /// Exact physical key-plus-value bytes admitted by this step.
-        input_bytes: u64,
-        /// Whether the directory and entry-point proof are complete.
-        exhausted: bool,
-    },
-    /// One marker exceeds the configured atomic input bound.
-    Oversized {
-        /// Exact physical key-plus-value bytes observed.
-        observed: u64,
-        /// Configured per-step input bound.
-        limit: u64,
-    },
-    /// A key, marker, metadata contract, or entry-point proof is invalid.
-    Invalid {
-        /// Non-contractual diagnostic retained only for logs.
-        reason: String,
-    },
-}
-
-/// Proof required while scanning one compact SimHash directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SimHashDirectoryValidationMode {
-    /// Prove every pre-existing marker resolves to its canonical vector.
-    PreflightCanonicalCorrespondence,
-    /// Validate compact markers against frozen legacy metadata before adoption.
-    FinalLegacyWithEntryPoint,
-    /// Validate compact markers against current metadata for an active generation.
-    FinalCurrentWithEntryPoint,
-}
-
-/// One bounded result from the canonical-vector-only active-generation pass.
-pub(crate) enum CanonicalVectorDirectoryBackfillOutcome {
-    /// Every admitted payload and present marker decoded under the expected contract.
-    Valid {
-        /// Last complete canonical vector key admitted.
-        last_key: Option<Bytes>,
-        /// Exact canonical vector count admitted by this step.
-        canonical_vectors: u64,
-        /// Exact pre-existing marker count observed for admitted vectors.
-        existing_markers: u64,
-        /// Exact key-plus-value bytes read by this step.
-        input_bytes: u64,
-        /// Missing-marker tokens admitted for measured writes.
-        directory_entries: Vec<CanonicalVectorRowKey>,
-        /// Exact typed marker-write measurement predicted for these tokens.
-        predicted_directory_writes: VectorWriteMeasurement,
-        /// Whether the canonical-vector prefix is complete.
-        exhausted: bool,
-    },
-    /// One canonical vector plus its marker lookup exceeds an atomic bound.
-    Oversized {
-        /// Exact input or output bytes observed.
-        observed: u64,
-        /// Configured bound for that resource.
-        limit: u64,
-    },
-    /// A key, payload, or present marker is invalid.
-    Invalid {
-        /// Non-contractual diagnostic retained only for logs.
-        reason: String,
-    },
-}
-
-fn validate_legacy_row<D: Distance>(
-    key: &VectorKey,
-    value: &[u8],
-    expected_config: &VectorIndexConfig,
-    dimension: VectorDimension,
-) -> Result<(), String> {
-    match key {
-        VectorKey::IndexMetadata(_) => {
-            let metadata = decode_legacy_metadata(value)
-                .map_err(|error| format!("legacy vector metadata is malformed: {error}"))?;
-            metadata
-                .validated_state()
-                .map_err(|error| format!("legacy vector metadata state is invalid: {error}"))?;
-            if !metadata.config.has_same_physical_contract(expected_config) {
-                return Err(
-                    "legacy vector metadata differs from its persisted definition".to_string(),
-                );
-            }
-        }
-        VectorKey::TxnGuard(_) => decode_active_txn_guard(value)
-            .map_err(|error| format!("legacy vector transaction guard is malformed: {error}"))?,
-        VectorKey::Layer0Neighbors(_) => {
-            decode_layer0_neighbors(value).map_err(|error| {
-                format!("legacy vector layer-0 neighbors are malformed: {error}")
-            })?;
-        }
-        VectorKey::UpperNeighbors(_) => {
-            decode_upper_neighbors(value)
-                .map_err(|error| format!("legacy vector upper neighbors are malformed: {error}"))?;
-        }
-        VectorKey::SimHash(_) => {
-            decode_simhash(value)
-                .map_err(|error| format!("legacy vector SimHash is malformed: {error}"))?;
-        }
-        VectorKey::UpperVector(_) | VectorKey::Vector(_) => {
-            match decode_item_borrowed::<D>(value, dimension) {
-                Ok(_) => {}
-                Err(super::VectorItemDecodeError::ZeroNormCosineVector) => {
-                    return Err("legacy cosine vector payload has zero norm".to_string());
-                }
-                Err(error) => {
-                    return Err(format!("legacy vector payload is malformed: {error}"));
-                }
-            }
-        }
-        VectorKey::EntryCandidateSorted(_) | VectorKey::ReverseEdge(_) => {
-            decode_empty_marker(value)
-                .map_err(|error| format!("legacy vector marker is malformed: {error}"))?;
-        }
-        VectorKey::SimHashDirectory(_) => {
-            decode_simhash_directory_marker_v1(value).map_err(|error| {
-                format!("legacy vector SimHash directory marker is malformed: {error}")
-            })?;
-        }
-        VectorKey::EntryCandidateNode(_) => {
-            decode_entry_candidate_layer(value).map_err(|error| {
-                format!("legacy vector entry-candidate layer is malformed: {error}")
-            })?;
-        }
-        VectorKey::IndexPrefix(_)
-        | VectorKey::VectorPrefix(_)
-        | VectorKey::EntryCandidatePrefix(_)
-        | VectorKey::MemoryPrefix(_)
-        | VectorKey::L0Prefix(_)
-        | VectorKey::SimHashDirectoryPrefix(_)
-        | VectorKey::ReverseEdgePrefix(_) => {
-            return Err("legacy vector prefix key was persisted as a physical row".to_string());
-        }
-    }
-    Ok(())
-}
-
 impl VectorCleanupScan {
-    /// Narrows the scan to the lanes whose rows no compaction filter may
-    /// discard: the ones a drop that leaves a dropped-generation entry still
-    /// deletes itself.
-    pub(crate) fn never_filtered(mut self) -> Self {
-        self.lanes
-            .retain(|(lane, _)| match RowOwner::of_vector_lane(*lane) {
-                RowOwner::Never => true,
-                RowOwner::PhysicalIndex | RowOwner::Generation => false,
-            });
+    /// Narrows the scan to the lanes `keep` accepts.
+    pub(crate) fn retain_lanes(mut self, keep: impl Fn(VectorStorageLane) -> bool) -> Self {
+        self.lanes.retain(|(lane, _)| keep(*lane));
         self
     }
 
@@ -728,7 +498,6 @@ impl SimHashDirectoryWindow {
         &self.entries
     }
 
-    /// Consumes the window and returns its validated entries.
     pub(crate) fn into_entries(self) -> Vec<SimHashDirectoryEntry> {
         self.entries
     }
@@ -899,909 +668,6 @@ where
         Ok(PartWarm::Complete(charged))
     }
 
-    /// Reads one legacy payload and accounts every typed point-read byte.
-    ///
-    /// This is the only migration boundary that combines frozen legacy
-    /// metadata, SimHash-derived canonical addressing, and payload decoding.
-    /// A missing SimHash with a surviving layer-zero row remains corruption;
-    /// complete physical absence is returned as an explicit state.
-    pub(crate) async fn legacy_vector_for_migration<D: Distance>(
-        &self,
-        entity_id: NodeId,
-        definition: &ValidatedVectorIndexDefinition,
-    ) -> Result<LegacyVectorMigrationRead, HelixDbError> {
-        let metadata_key =
-            self.keyspace
-                .key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-                    self.keyspace.index_id(),
-                )));
-        let metadata_value = self.read.get(&metadata_key).await?;
-        let mut input_bytes = u64::try_from(metadata_key.len())
-            .ok()
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    metadata_value
-                        .as_ref()
-                        .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX)),
-                )
-            })
-            .ok_or_else(|| {
-                HelixDbError::InvariantViolation(
-                    "legacy vector migration metadata bytes overflowed u64".to_string(),
-                )
-            })?;
-        let Some(metadata_value) = metadata_value else {
-            return Ok(LegacyVectorMigrationRead::Absent { input_bytes });
-        };
-        let metadata = decode_legacy_metadata(&metadata_value).map_err(HelixDbError::Encoding)?;
-        metadata.validated_state()?;
-        let expected =
-            VectorIndexConfig::from_v2_definition(definition, self.keyspace.physical_name());
-        if !metadata.config.has_same_physical_contract(&expected) {
-            return Err(HelixDbError::IndexCatalogCorruption(format!(
-                "legacy vector metadata for '{}' conflicts with its persisted definition",
-                self.keyspace.physical_name()
-            )));
-        }
-
-        let simhash_key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-            self.keyspace.index_id(),
-            entity_id,
-        )));
-        let simhash_value = self.read.get(&simhash_key).await?;
-        input_bytes = input_bytes
-            .checked_add(u64::try_from(simhash_key.len()).unwrap_or(u64::MAX))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    simhash_value
-                        .as_ref()
-                        .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX)),
-                )
-            })
-            .ok_or_else(|| {
-                HelixDbError::InvariantViolation(
-                    "legacy vector migration SimHash bytes overflowed u64".to_string(),
-                )
-            })?;
-        let Some(simhash_value) = simhash_value else {
-            let layer0_key =
-                self.keyspace
-                    .key(VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(
-                        self.keyspace.index_id(),
-                        entity_id,
-                    )));
-            let layer0_value = self.read.get(&layer0_key).await?;
-            input_bytes = input_bytes
-                .checked_add(u64::try_from(layer0_key.len()).unwrap_or(u64::MAX))
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        layer0_value
-                            .as_ref()
-                            .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX)),
-                    )
-                })
-                .ok_or_else(|| {
-                    HelixDbError::InvariantViolation(
-                        "legacy vector migration layer-zero bytes overflowed u64".to_string(),
-                    )
-                })?;
-            if layer0_value.is_some() {
-                return Err(HelixDbError::InvariantViolation(format!(
-                    "missing simhash for node {entity_id} in index {} while materializing a legacy vector property",
-                    self.keyspace.index_id()
-                )));
-            }
-            return Ok(LegacyVectorMigrationRead::Absent { input_bytes });
-        };
-        let simhash_bits = decode_simhash(&simhash_value)?;
-        let vector_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
-            self.keyspace.index_id(),
-            super::simhash::order_code_from_simhash_bits(simhash_bits),
-            entity_id,
-        )));
-        let vector_value = self.read.get(&vector_key).await?;
-        input_bytes = input_bytes
-            .checked_add(u64::try_from(vector_key.len()).unwrap_or(u64::MAX))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    vector_value
-                        .as_ref()
-                        .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX)),
-                )
-            })
-            .ok_or_else(|| {
-                HelixDbError::InvariantViolation(
-                    "legacy vector migration payload bytes overflowed u64".to_string(),
-                )
-            })?;
-        let Some(vector_value) = vector_value else {
-            return Ok(LegacyVectorMigrationRead::Absent { input_bytes });
-        };
-        let dimension = VectorDimension::try_new(definition.dimension() as usize)
-            .map_err(|error| HelixDbError::Config(error.to_string()))?;
-        let item = decode_item_borrowed::<D>(&vector_value, dimension)?;
-        Ok(LegacyVectorMigrationRead::Present {
-            vector: item.vector.to_vec(),
-            input_bytes,
-        })
-    }
-
-    /// Validates one bounded page of a frozen pre-V2 physical lane.
-    ///
-    /// This is intentionally read-only. It parses every key through `encoding/v2`,
-    /// decodes every value through the owning vector codec, and performs terminal
-    /// metadata and entry-point proofs without checking graph-wide neighbor links.
-    pub(crate) async fn validate_legacy_physical<D: Distance>(
-        &self,
-        lane: VectorStorageLane,
-        cursor: Option<&[u8]>,
-        definition: &ValidatedVectorIndexDefinition,
-        mode: LegacyVectorValidationMode,
-        max_entities: usize,
-        max_input_bytes: u64,
-    ) -> Result<LegacyVectorValidationOutcome, HelixDbError> {
-        let prefix = self.keyspace.key(lane.prefix_key(self.keyspace.index_id()));
-        let start = match cursor {
-            None => Bound::Unbounded,
-            Some(cursor) => {
-                let Some(suffix) = cursor.strip_prefix(prefix.as_ref()) else {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: "legacy vector validation cursor escaped its physical lane"
-                            .to_string(),
-                    });
-                };
-                Bound::Excluded(Bytes::copy_from_slice(suffix))
-            }
-        };
-        let expected_config =
-            VectorIndexConfig::from_v2_definition(definition, self.keyspace.physical_name());
-        let dimension = match VectorDimension::try_new(definition.dimension() as usize) {
-            Ok(dimension) => dimension,
-            Err(error) => {
-                return Ok(LegacyVectorValidationOutcome::Invalid {
-                    reason: format!("legacy vector dimension is invalid: {error}"),
-                });
-            }
-        };
-        let mut rows = self
-            .read
-            .scan_prefix(&prefix, (start, Bound::<Bytes>::Unbounded))
-            .await?;
-        let mut validated_rows = 0_usize;
-        let mut input_bytes = 0_u64;
-        let mut last_key = None;
-        let mut exhausted = true;
-        let mut directory_entries = Vec::new();
-        let mut predicted_directory_operations = 0_u64;
-        let mut predicted_directory_bytes = 0_u64;
-        while validated_rows < max_entities {
-            let Some(row) = rows.next().await? else {
-                break;
-            };
-            let row_bytes = match row
-                .key
-                .len()
-                .checked_add(row.value.len())
-                .and_then(|bytes| u64::try_from(bytes).ok())
-            {
-                Some(row_bytes) => row_bytes,
-                None => {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: "legacy vector validation byte count overflowed u64".to_string(),
-                    });
-                }
-            };
-            let Some(next_input_bytes) = input_bytes.checked_add(row_bytes) else {
-                return Ok(LegacyVectorValidationOutcome::Invalid {
-                    reason: "legacy vector validation cumulative bytes overflowed u64".to_string(),
-                });
-            };
-            if next_input_bytes > max_input_bytes {
-                if validated_rows == 0 {
-                    return Ok(LegacyVectorValidationOutcome::Oversized {
-                        observed: row_bytes,
-                        limit: max_input_bytes,
-                    });
-                }
-                exhausted = false;
-                break;
-            }
-            let logical = match self.keyspace.strip_physical_key(&row.key) {
-                Ok(logical) => logical,
-                Err(error) => {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: error.to_string(),
-                    });
-                }
-            };
-            let key = match VectorKey::parse_from_slice(logical) {
-                Ok(key) => key,
-                Err(error) => {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: format!("malformed legacy vector key: {error}"),
-                    });
-                }
-            };
-            if key.index_id() != self.keyspace.index_id() || key.storage_lane() != lane {
-                return Ok(LegacyVectorValidationOutcome::Invalid {
-                    reason: "legacy vector scan escaped its reserved namespace".to_string(),
-                });
-            }
-            if let Err(error) =
-                validate_legacy_row::<D>(&key, &row.value, &expected_config, dimension)
-            {
-                return Ok(LegacyVectorValidationOutcome::Invalid { reason: error });
-            }
-            let directory_entry = match (mode, &key) {
-                (
-                    LegacyVectorValidationMode::BackfillSimHashDirectory {
-                        max_output_operations,
-                        max_output_bytes,
-                    },
-                    VectorKey::Vector(item_key),
-                ) => {
-                    let token = CanonicalVectorRowKey {
-                        scope: self.keyspace.scope(),
-                        index_id: item_key.index_id(),
-                        order_code: item_key.order_code(),
-                        node_id: item_key.node_id(),
-                        physical_key: row.key.clone(),
-                    };
-                    let marker_key = self.keyspace.key(VectorKey::SimHashDirectory(
-                        VectorSimHashDirectoryKey::new(
-                            item_key.index_id(),
-                            item_key.order_code(),
-                            item_key.node_id(),
-                        ),
-                    ));
-                    let marker_bytes = match marker_key
-                        .len()
-                        .checked_add(encode_simhash_directory_marker_v1().len())
-                        .and_then(|bytes| u64::try_from(bytes).ok())
-                    {
-                        Some(marker_bytes) => marker_bytes,
-                        None => {
-                            return Ok(LegacyVectorValidationOutcome::Invalid {
-                                reason: "legacy vector directory output bytes overflowed u64"
-                                    .to_string(),
-                            });
-                        }
-                    };
-                    let Some(next_operations) = predicted_directory_operations.checked_add(1)
-                    else {
-                        return Ok(LegacyVectorValidationOutcome::Invalid {
-                            reason: "legacy vector directory operations overflowed u64".to_string(),
-                        });
-                    };
-                    let Some(next_bytes) = predicted_directory_bytes.checked_add(marker_bytes)
-                    else {
-                        return Ok(LegacyVectorValidationOutcome::Invalid {
-                            reason: "legacy vector directory cumulative bytes overflowed u64"
-                                .to_string(),
-                        });
-                    };
-                    if next_operations > max_output_operations.get()
-                        || next_bytes > max_output_bytes.get()
-                    {
-                        if validated_rows == 0 {
-                            return Ok(LegacyVectorValidationOutcome::Oversized {
-                                observed: marker_bytes,
-                                limit: max_output_bytes.get(),
-                            });
-                        }
-                        exhausted = false;
-                        break;
-                    }
-                    predicted_directory_operations = next_operations;
-                    predicted_directory_bytes = next_bytes;
-                    Some(token)
-                }
-                (LegacyVectorValidationMode::ReadOnly, _)
-                | (LegacyVectorValidationMode::BackfillSimHashDirectory { .. }, _) => None,
-            };
-            validated_rows += 1;
-            input_bytes = next_input_bytes;
-            last_key = Some(row.key);
-            if let Some(directory_entry) = directory_entry {
-                directory_entries.push(directory_entry);
-            }
-        }
-        if validated_rows == max_entities {
-            exhausted = false;
-        }
-        if exhausted {
-            let metadata = match self.legacy_metadata().await {
-                Ok(Some(metadata)) => metadata,
-                Ok(None) => {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: "legacy vector metadata row is missing".to_string(),
-                    });
-                }
-                Err(error) => {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: format!("legacy vector metadata is invalid: {error}"),
-                    });
-                }
-            };
-            if !metadata.config.has_same_physical_contract(&expected_config) {
-                return Ok(LegacyVectorValidationOutcome::Invalid {
-                    reason: "legacy vector metadata differs from its persisted definition"
-                        .to_string(),
-                });
-            }
-            if lane == VectorStorageLane::Layer0
-                && let Some(entry_point) = metadata.entry_point
-            {
-                let simhash_key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                    self.keyspace.index_id(),
-                    entry_point,
-                )));
-                let Some(simhash_value) = self.read.get(simhash_key).await? else {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: "legacy vector entry point has no SimHash row".to_string(),
-                    });
-                };
-                let bits = match decode_simhash(&simhash_value) {
-                    Ok(bits) => bits,
-                    Err(error) => {
-                        return Ok(LegacyVectorValidationOutcome::Invalid {
-                            reason: format!(
-                                "legacy vector entry-point SimHash is invalid: {error}"
-                            ),
-                        });
-                    }
-                };
-                let item_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
-                    self.keyspace.index_id(),
-                    super::simhash::order_code_from_simhash_bits(bits),
-                    entry_point,
-                )));
-                let Some(item_value) = self.read.get(item_key).await? else {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: "legacy vector entry point does not resolve to a payload row"
-                            .to_string(),
-                    });
-                };
-                if let Err(error) = decode_item_borrowed::<D>(&item_value, dimension) {
-                    return Ok(LegacyVectorValidationOutcome::Invalid {
-                        reason: format!("legacy vector entry-point payload is invalid: {error}"),
-                    });
-                }
-            }
-        }
-        Ok(LegacyVectorValidationOutcome::Valid {
-            last_key,
-            rows: validated_rows as u64,
-            input_bytes,
-            exhausted,
-            directory_entries,
-            predicted_directory_writes: VectorWriteMeasurement::from_exact_parts(
-                predicted_directory_operations,
-                predicted_directory_bytes,
-            ),
-        })
-    }
-
-    /// Validates one bounded page of compact directory rows and its terminal entry point.
-    pub(crate) async fn validate_simhash_directory<D: Distance>(
-        &self,
-        cursor: Option<&[u8]>,
-        definition: &ValidatedVectorIndexDefinition,
-        mode: SimHashDirectoryValidationMode,
-        max_entities: usize,
-        max_input_bytes: u64,
-    ) -> Result<SimHashDirectoryValidationOutcome, HelixDbError> {
-        let prefix = self.keyspace.key(VectorKey::SimHashDirectoryPrefix(
-            VectorSimHashDirectoryPrefixKey::new(self.keyspace.index_id()),
-        ));
-        let start = match cursor {
-            None => Bound::Unbounded,
-            Some(cursor) => {
-                let Some(suffix) = cursor.strip_prefix(prefix.as_ref()) else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "SimHash directory cursor escaped its typed prefix".to_string(),
-                    });
-                };
-                Bound::Excluded(Bytes::copy_from_slice(suffix))
-            }
-        };
-        let expected_config =
-            VectorIndexConfig::from_v2_definition(definition, self.keyspace.physical_name());
-        let mut rows = self
-            .read
-            .scan_prefix(&prefix, (start, Bound::<Bytes>::Unbounded))
-            .await?;
-        let mut markers = 0_usize;
-        let mut input_bytes = 0_u64;
-        let mut last_key = None;
-        let mut exhausted = true;
-        while markers < max_entities {
-            let Some(row) = rows.next().await? else {
-                break;
-            };
-            let row_bytes = match row
-                .key
-                .len()
-                .checked_add(row.value.len())
-                .and_then(|bytes| u64::try_from(bytes).ok())
-            {
-                Some(row_bytes) => row_bytes,
-                None => {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "SimHash directory input bytes overflowed u64".to_string(),
-                    });
-                }
-            };
-            let Some(next_input_bytes) = input_bytes.checked_add(row_bytes) else {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "SimHash directory cumulative bytes overflowed u64".to_string(),
-                });
-            };
-            if next_input_bytes > max_input_bytes {
-                if markers == 0 {
-                    return Ok(SimHashDirectoryValidationOutcome::Oversized {
-                        observed: row_bytes,
-                        limit: max_input_bytes,
-                    });
-                }
-                exhausted = false;
-                break;
-            }
-            let logical = match self.keyspace.strip_physical_key(&row.key) {
-                Ok(logical) => logical,
-                Err(error) => {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: error.to_string(),
-                    });
-                }
-            };
-            let key = match VectorKey::parse_from_slice(logical) {
-                Ok(VectorKey::SimHashDirectory(key)) => key,
-                Ok(_) => {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "SimHash directory scan returned a non-directory key".to_string(),
-                    });
-                }
-                Err(error) => {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: format!("malformed SimHash directory key: {error}"),
-                    });
-                }
-            };
-            if key.index_id() != self.keyspace.index_id() {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "SimHash directory scan escaped its physical index".to_string(),
-                });
-            }
-            if let Err(error) = decode_simhash_directory_marker_v1(&row.value) {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: format!("invalid SimHash directory marker: {error}"),
-                });
-            }
-            if mode == SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence {
-                let canonical_key = self.keyspace.key(VectorKey::Vector(VectorItemKey::new(
-                    key.index_id(),
-                    key.order_code(),
-                    key.node_id(),
-                )));
-                let canonical_value = self.read.get(&canonical_key).await?;
-                let canonical_input_bytes = canonical_key
-                    .len()
-                    .checked_add(canonical_value.as_ref().map_or(0, Bytes::len))
-                    .and_then(|bytes| u64::try_from(bytes).ok());
-                let Some(canonical_input_bytes) = canonical_input_bytes else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "canonical marker proof bytes overflowed u64".to_string(),
-                    });
-                };
-                let Some(with_canonical_bytes) =
-                    next_input_bytes.checked_add(canonical_input_bytes)
-                else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "directory preflight cumulative bytes overflowed u64".to_string(),
-                    });
-                };
-                if with_canonical_bytes > max_input_bytes {
-                    if markers == 0 {
-                        return Ok(SimHashDirectoryValidationOutcome::Oversized {
-                            observed: row_bytes.saturating_add(canonical_input_bytes),
-                            limit: max_input_bytes,
-                        });
-                    }
-                    exhausted = false;
-                    break;
-                }
-                let Some(canonical_value) = canonical_value else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "SimHash directory marker has no canonical vector".to_string(),
-                    });
-                };
-                let dimension = match VectorDimension::try_new(definition.dimension() as usize) {
-                    Ok(dimension) => dimension,
-                    Err(error) => {
-                        return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                            reason: format!("legacy vector dimension is invalid: {error}"),
-                        });
-                    }
-                };
-                if let Err(error) = decode_item_borrowed::<D>(&canonical_value, dimension) {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: format!("SimHash directory canonical payload is invalid: {error}"),
-                    });
-                }
-                input_bytes = with_canonical_bytes;
-            } else {
-                input_bytes = next_input_bytes;
-            }
-            markers += 1;
-            last_key = Some(row.key);
-        }
-        if markers == max_entities {
-            exhausted = false;
-        }
-        if exhausted && mode != SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence {
-            let metadata_key =
-                self.keyspace
-                    .key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-                        self.keyspace.index_id(),
-                    )));
-            let metadata_value = self.read.get(&metadata_key).await?;
-            let metadata_input_bytes = metadata_key
-                .len()
-                .checked_add(metadata_value.as_ref().map_or(0, Bytes::len))
-                .and_then(|bytes| u64::try_from(bytes).ok());
-            let Some(metadata_input_bytes) = metadata_input_bytes else {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "vector metadata proof bytes overflowed u64".to_string(),
-                });
-            };
-            let Some(with_metadata_bytes) = input_bytes.checked_add(metadata_input_bytes) else {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "directory proof cumulative bytes overflowed u64".to_string(),
-                });
-            };
-            if with_metadata_bytes > max_input_bytes {
-                if markers == 0 {
-                    return Ok(SimHashDirectoryValidationOutcome::Oversized {
-                        observed: metadata_input_bytes,
-                        limit: max_input_bytes,
-                    });
-                }
-                return Ok(SimHashDirectoryValidationOutcome::Valid {
-                    last_key,
-                    markers: markers as u64,
-                    input_bytes,
-                    exhausted: false,
-                });
-            }
-            let Some(metadata_value) = metadata_value else {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "vector metadata row is missing".to_string(),
-                });
-            };
-            let metadata = match mode {
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint => {
-                    decode_legacy_metadata(&metadata_value).map_err(HelixDbError::Encoding)
-                }
-                SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint => {
-                    decode_metadata(&metadata_value)
-                        .map_err(|error| HelixDbError::Encoding(EncodingError::Rkyv(error)))
-                }
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence => unreachable!(),
-            };
-            let metadata = match metadata {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: format!("vector metadata is invalid: {error}"),
-                    });
-                }
-            };
-            if let Err(error) = metadata.validated_state() {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: format!("vector metadata state is invalid: {error}"),
-                });
-            }
-            if metadata.config.index_name != self.keyspace.physical_name() {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "vector metadata physical name differs from its namespace".to_string(),
-                });
-            }
-            if !metadata.config.has_same_physical_contract(&expected_config) {
-                return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                    reason: "legacy vector metadata differs from its persisted definition"
-                        .to_string(),
-                });
-            }
-            input_bytes = with_metadata_bytes;
-            if let Some(entry_point) = metadata.entry_point {
-                let simhash_key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                    self.keyspace.index_id(),
-                    entry_point,
-                )));
-                let simhash_value = self.read.get(&simhash_key).await?;
-                let simhash_input_bytes = simhash_key
-                    .len()
-                    .checked_add(simhash_value.as_ref().map_or(0, Bytes::len))
-                    .and_then(|bytes| u64::try_from(bytes).ok());
-                let Some(simhash_input_bytes) = simhash_input_bytes else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "entry-point SimHash proof bytes overflowed u64".to_string(),
-                    });
-                };
-                let Some(with_simhash_bytes) = input_bytes.checked_add(simhash_input_bytes) else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "entry-point proof cumulative bytes overflowed u64".to_string(),
-                    });
-                };
-                if with_simhash_bytes > max_input_bytes {
-                    if markers == 0 {
-                        return Ok(SimHashDirectoryValidationOutcome::Oversized {
-                            observed: metadata_input_bytes.saturating_add(simhash_input_bytes),
-                            limit: max_input_bytes,
-                        });
-                    }
-                    return Ok(SimHashDirectoryValidationOutcome::Valid {
-                        last_key,
-                        markers: markers as u64,
-                        input_bytes: input_bytes.saturating_sub(metadata_input_bytes),
-                        exhausted: false,
-                    });
-                }
-                let Some(simhash_value) = simhash_value else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "legacy vector entry point has no SimHash row".to_string(),
-                    });
-                };
-                let bits = match decode_simhash(&simhash_value) {
-                    Ok(bits) => bits,
-                    Err(error) => {
-                        return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                            reason: format!(
-                                "legacy vector entry-point SimHash is invalid: {error}"
-                            ),
-                        });
-                    }
-                };
-                let marker_key =
-                    self.keyspace
-                        .key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
-                            self.keyspace.index_id(),
-                            super::simhash::order_code_from_simhash_bits(bits),
-                            entry_point,
-                        )));
-                let marker_value = self.read.get(&marker_key).await?;
-                let marker_input_bytes = marker_key
-                    .len()
-                    .checked_add(marker_value.as_ref().map_or(0, Bytes::len))
-                    .and_then(|bytes| u64::try_from(bytes).ok());
-                let Some(marker_input_bytes) = marker_input_bytes else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "entry-point marker proof bytes overflowed u64".to_string(),
-                    });
-                };
-                let Some(with_marker_bytes) = with_simhash_bytes.checked_add(marker_input_bytes)
-                else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "entry-point proof cumulative bytes overflowed u64".to_string(),
-                    });
-                };
-                if with_marker_bytes > max_input_bytes {
-                    if markers == 0 {
-                        return Ok(SimHashDirectoryValidationOutcome::Oversized {
-                            observed: metadata_input_bytes
-                                .saturating_add(simhash_input_bytes)
-                                .saturating_add(marker_input_bytes),
-                            limit: max_input_bytes,
-                        });
-                    }
-                    return Ok(SimHashDirectoryValidationOutcome::Valid {
-                        last_key,
-                        markers: markers as u64,
-                        input_bytes: input_bytes.saturating_sub(metadata_input_bytes),
-                        exhausted: false,
-                    });
-                }
-                let Some(marker_value) = marker_value else {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: "legacy vector entry point has no SimHash directory marker"
-                            .to_string(),
-                    });
-                };
-                if let Err(error) = decode_simhash_directory_marker_v1(&marker_value) {
-                    return Ok(SimHashDirectoryValidationOutcome::Invalid {
-                        reason: format!(
-                            "legacy vector entry-point directory marker is invalid: {error}"
-                        ),
-                    });
-                }
-                input_bytes = with_marker_bytes;
-            }
-        }
-        Ok(SimHashDirectoryValidationOutcome::Valid {
-            last_key,
-            markers: markers as u64,
-            input_bytes,
-            exhausted,
-        })
-    }
-
-    /// Scans canonical vector payloads exactly once and emits only missing marker tokens.
-    pub(crate) async fn backfill_missing_simhash_directory<D: Distance>(
-        &self,
-        cursor: Option<&[u8]>,
-        definition: &ValidatedVectorIndexDefinition,
-        max_entities: usize,
-        max_input_bytes: u64,
-        max_output_operations: NonZeroU64,
-        max_output_bytes: NonZeroU64,
-    ) -> Result<CanonicalVectorDirectoryBackfillOutcome, HelixDbError> {
-        let prefix = self
-            .keyspace
-            .key(VectorKey::VectorPrefix(VectorItemPrefixKey::new(
-                self.keyspace.index_id(),
-            )));
-        let start = match cursor {
-            None => Bound::Unbounded,
-            Some(cursor) => {
-                let Some(suffix) = cursor.strip_prefix(prefix.as_ref()) else {
-                    return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                        reason: "canonical vector cursor escaped its typed prefix".to_string(),
-                    });
-                };
-                Bound::Excluded(Bytes::copy_from_slice(suffix))
-            }
-        };
-        let dimension = match VectorDimension::try_new(definition.dimension() as usize) {
-            Ok(dimension) => dimension,
-            Err(error) => {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: format!("legacy vector dimension is invalid: {error}"),
-                });
-            }
-        };
-        let mut rows = self
-            .read
-            .scan_prefix(&prefix, (start, Bound::<Bytes>::Unbounded))
-            .await?;
-        let mut canonical_vectors = 0_usize;
-        let mut existing_markers = 0_u64;
-        let mut input_bytes = 0_u64;
-        let mut directory_entries = Vec::new();
-        let mut predicted_operations = 0_u64;
-        let mut predicted_bytes = 0_u64;
-        let mut last_key = None;
-        let mut exhausted = true;
-        while canonical_vectors < max_entities {
-            let Some(row) = rows.next().await? else {
-                break;
-            };
-            let logical = match self.keyspace.strip_physical_key(&row.key) {
-                Ok(logical) => logical,
-                Err(error) => {
-                    return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                        reason: error.to_string(),
-                    });
-                }
-            };
-            let item_key = match VectorKey::parse_from_slice(logical) {
-                Ok(VectorKey::Vector(item_key)) => item_key,
-                Ok(_) => {
-                    return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                        reason: "canonical vector scan returned another key kind".to_string(),
-                    });
-                }
-                Err(error) => {
-                    return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                        reason: format!("malformed canonical vector key: {error}"),
-                    });
-                }
-            };
-            if item_key.index_id() != self.keyspace.index_id() {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: "canonical vector scan escaped its physical index".to_string(),
-                });
-            }
-            if let Err(error) = decode_item_borrowed::<D>(&row.value, dimension) {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: format!("canonical vector payload is invalid: {error}"),
-                });
-            }
-            let marker_key =
-                self.keyspace
-                    .key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
-                        item_key.index_id(),
-                        item_key.order_code(),
-                        item_key.node_id(),
-                    )));
-            let marker_value = self.read.get(&marker_key).await?;
-            if let Some(marker_value) = &marker_value
-                && let Err(error) = decode_simhash_directory_marker_v1(marker_value)
-            {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: format!("existing SimHash directory marker is invalid: {error}"),
-                });
-            }
-            let row_input_bytes = row
-                .key
-                .len()
-                .checked_add(row.value.len())
-                .and_then(|bytes| bytes.checked_add(marker_key.len()))
-                .and_then(|bytes| bytes.checked_add(marker_value.as_ref().map_or(0, Bytes::len)))
-                .and_then(|bytes| u64::try_from(bytes).ok());
-            let Some(row_input_bytes) = row_input_bytes else {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: "canonical vector backfill input bytes overflowed u64".to_string(),
-                });
-            };
-            let Some(next_input_bytes) = input_bytes.checked_add(row_input_bytes) else {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: "canonical vector backfill cumulative bytes overflowed u64".to_string(),
-                });
-            };
-            let marker_output_bytes = if marker_value.is_none() {
-                marker_key
-                    .len()
-                    .checked_add(encode_simhash_directory_marker_v1().len())
-                    .and_then(|bytes| u64::try_from(bytes).ok())
-            } else {
-                Some(0)
-            };
-            let Some(marker_output_bytes) = marker_output_bytes else {
-                return Ok(CanonicalVectorDirectoryBackfillOutcome::Invalid {
-                    reason: "canonical vector marker bytes overflowed u64".to_string(),
-                });
-            };
-            let next_operations =
-                predicted_operations.saturating_add(u64::from(marker_value.is_none()));
-            let next_output_bytes = predicted_bytes.saturating_add(marker_output_bytes);
-            if next_input_bytes > max_input_bytes
-                || next_operations > max_output_operations.get()
-                || next_output_bytes > max_output_bytes.get()
-            {
-                if canonical_vectors == 0 {
-                    return Ok(CanonicalVectorDirectoryBackfillOutcome::Oversized {
-                        observed: row_input_bytes.max(marker_output_bytes),
-                        limit: max_input_bytes.min(max_output_bytes.get()),
-                    });
-                }
-                exhausted = false;
-                break;
-            }
-            if marker_value.is_none() {
-                directory_entries.push(CanonicalVectorRowKey {
-                    scope: self.keyspace.scope(),
-                    index_id: item_key.index_id(),
-                    order_code: item_key.order_code(),
-                    node_id: item_key.node_id(),
-                    physical_key: row.key.clone(),
-                });
-            } else {
-                existing_markers = existing_markers.saturating_add(1);
-            }
-            canonical_vectors += 1;
-            input_bytes = next_input_bytes;
-            predicted_operations = next_operations;
-            predicted_bytes = next_output_bytes;
-            last_key = Some(row.key);
-        }
-        if canonical_vectors == max_entities {
-            exhausted = false;
-        }
-        Ok(CanonicalVectorDirectoryBackfillOutcome::Valid {
-            last_key,
-            canonical_vectors: canonical_vectors as u64,
-            existing_markers,
-            input_bytes,
-            directory_entries,
-            predicted_directory_writes: VectorWriteMeasurement::from_exact_parts(
-                predicted_operations,
-                predicted_bytes,
-            ),
-            exhausted,
-        })
-    }
-
     /// Opens a cleanup scan over the current physical lanes, in
     /// [`VectorStorageLane::ALL`] order, from `from`.
     ///
@@ -1877,6 +743,38 @@ where
         })
     }
 
+    /// Opens this namespace's metadata row under `definition`.
+    ///
+    /// This is the one place a stored metadata row is proven to be the row
+    /// `definition` gives this namespace. A row that does not decode, whose
+    /// state contradicts itself, or that stores another name is an error, in
+    /// that order, exactly as [`Self::metadata`] reports it. A row that
+    /// stores another configuration, and an absent row, are answers: each
+    /// caller words them for the operation it serves.
+    pub(crate) async fn open(
+        &self,
+        definition: &ValidatedVectorIndexDefinition,
+        encoding: VectorMetadataEncoding,
+    ) -> Result<VectorMetadataOpen, HelixDbError> {
+        let stored = match encoding {
+            VectorMetadataEncoding::Current => self.metadata().await?,
+            VectorMetadataEncoding::Legacy => self.legacy_metadata().await?,
+        };
+        let Some(metadata) = stored else {
+            return Ok(VectorMetadataOpen::Missing);
+        };
+        match metadata.prove_contract(definition, self.keyspace.physical_name()) {
+            Ok(proven) => Ok(VectorMetadataOpen::Proven(proven)),
+            Err(VectorMetadataContractError::InvalidState(error)) => Err(error.into()),
+            Err(VectorMetadataContractError::AnotherContract { metadata, state }) => {
+                Ok(VectorMetadataOpen::AnotherContract {
+                    metadata: *metadata,
+                    state,
+                })
+            }
+        }
+    }
+
     /// Reads and validates the deployed metadata row without exposing bytes.
     ///
     /// Structural state and the complete physical name are checked before the
@@ -1892,7 +790,7 @@ where
             return Ok(None);
         };
         let metadata = decode_metadata(&data)
-            .map_err(|error| HelixDbError::Encoding(EncodingError::Rkyv(error)))?;
+            .map_err(|error| HelixDbError::Encoding(EncodingError::Rkyv(error.to_string())))?;
         metadata.validated_state()?;
         if metadata.config.index_name != self.keyspace.physical_name() {
             return Err(HelixDbError::Config(format!(
@@ -2196,12 +1094,10 @@ where
         let prefix = self.keyspace.key(VectorKey::SimHashDirectoryPrefix(
             VectorSimHashDirectoryPrefixKey::new(self.keyspace.index_id()),
         ));
-        let mut lower = Vec::with_capacity(core::mem::size_of::<u64>() * 2);
-        lower.extend_from_slice(&min_order_code.to_be_bytes());
-        lower.extend_from_slice(&NodeId::MIN.to_be_bytes());
-        let mut upper = Vec::with_capacity(core::mem::size_of::<u64>() * 2);
-        upper.extend_from_slice(&max_order_code.to_be_bytes());
-        upper.extend_from_slice(&NodeId::MAX.to_be_bytes());
+        let [lower, upper] = VectorSimHashDirectoryPrefixKey::order_code_window_bounds(
+            min_order_code,
+            max_order_code,
+        );
         // Restricted search probes up to 64 of these windows per query. SlateDB
         // scans default to `cache_blocks: false`, which would refetch every
         // directory block from object storage on every query.
@@ -2214,8 +1110,8 @@ where
             .scan_prefix_with_options(
                 &prefix,
                 (
-                    Bound::Included(Bytes::from(lower)),
-                    Bound::Included(Bytes::from(upper)),
+                    Bound::Included(Bytes::copy_from_slice(&lower)),
+                    Bound::Included(Bytes::copy_from_slice(&upper)),
                 ),
                 &options,
             )
@@ -2413,7 +1309,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Returns whether the deployed metadata row already exists.
     pub(crate) async fn metadata_exists(&self) -> Result<bool, HelixDbError> {
         let key = self
             .keyspace
@@ -2461,7 +1356,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed layer-0 neighbor row by typed node identity.
     pub(crate) fn delete_layer0_neighbors(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self
             .keyspace
@@ -2548,7 +1442,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed upper-layer neighbor row by typed layer and node.
     pub(crate) fn delete_upper_neighbors(
         &self,
         layer: u16,
@@ -2565,7 +1458,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed upper-vector hot row by typed node identity.
     pub(crate) fn delete_upper_vector(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self
             .keyspace
@@ -2577,7 +1469,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one deployed SimHash row by typed node identity.
     pub(crate) fn delete_simhash(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self.keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
             self.keyspace.index_id(),
@@ -2696,7 +1587,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes the node-to-layer row for one candidate.
     pub(crate) fn delete_entry_candidate_node(&self, node_id: NodeId) -> Result<(), HelixDbError> {
         let key = self.keyspace.key(VectorKey::EntryCandidateNode(
             VectorEntryCandidateNodeKey::new(self.keyspace.index_id(), node_id),
@@ -2738,7 +1628,6 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
         Ok(())
     }
 
-    /// Deletes one reverse locator by its typed graph identity.
     pub(crate) fn delete_reverse_locator(
         &self,
         target_node_id: NodeId,
@@ -2802,1097 +1691,4 @@ impl<'a, 'txn> VectorWriteRows<'a, 'txn> {
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/vector/storage.rs"]
-mod contract_tests;
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use slatedb::object_store::memory::InMemory;
-    use slatedb::IsolationLevel;
-
-    use super::*;
-    use crate::config::VectorIndexDefinition;
-    use crate::encoding::keys::scope::TenantId;
-    use crate::encoding::v2::keys::indexes::vector::VectorIndexMetadataKey;
-    use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
-    use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
-    use crate::search::vector::{distance, Item, VectorDistanceMetric};
-
-    fn legacy_definition() -> ValidatedVectorIndexDefinition {
-        let definition: ValidatedDynamicIndexDefinition = VectorIndexDefinition::new_node(
-            "Document",
-            "embedding",
-            3,
-            VectorDistanceMetric::Cosine,
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let ValidatedDynamicIndexDefinition::Vector(definition) = definition else {
-            unreachable!("vector definition validates as vector")
-        };
-        definition
-    }
-
-    async fn database(label: &str) -> slatedb::Db {
-        slatedb::Db::open(
-            format!("vector-storage-{label}-{}", uuid::Uuid::new_v4()),
-            Arc::new(InMemory::new()),
-        )
-        .await
-        .expect("vector storage test database opens")
-    }
-
-    fn legacy_metadata_bytes(
-        definition: &ValidatedVectorIndexDefinition,
-        physical_name: &str,
-        entry_point: Option<NodeId>,
-    ) -> Bytes {
-        let mut metadata = VectorIndexMetadata::new(VectorIndexConfig::from_v2_definition(
-            definition,
-            physical_name,
-        ));
-        metadata.entry_point = entry_point;
-        Bytes::copy_from_slice(
-            &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
-                &metadata,
-            ),
-        )
-    }
-
-    fn current_metadata_bytes(
-        definition: &ValidatedVectorIndexDefinition,
-        physical_name: &str,
-        entry_point: Option<NodeId>,
-    ) -> Bytes {
-        let mut metadata = VectorIndexMetadata::new(VectorIndexConfig::from_v2_definition(
-            definition,
-            physical_name,
-        ));
-        metadata.entry_point = entry_point;
-        Bytes::copy_from_slice(&encode_metadata(&metadata))
-    }
-
-    #[test]
-    fn legacy_validation_dispatches_every_physical_value_codec() {
-        let physical_name = "legacy-validation-codecs";
-        let index_id = index_id_from_name(physical_name);
-        let definition = legacy_definition();
-        let config = VectorIndexConfig::from_v2_definition(&definition, physical_name);
-        let dimension = VectorDimension::try_new(3).unwrap();
-        let metadata = VectorIndexMetadata::new(config.clone());
-        let item =
-            crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0]));
-        let rows = [
-            (
-                VectorKey::IndexMetadata(VectorIndexMetadataKey::new(index_id)),
-                Bytes::copy_from_slice(
-                    &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
-                        &metadata,
-                    ),
-                ),
-            ),
-            (
-                VectorKey::TxnGuard(
-                    crate::encoding::v2::legacy::vector::transaction_guard::LegacyVectorTxnGuardKey::new(index_id),
-                ),
-                crate::encoding::v2::legacy::vector::transaction_guard::encode_active_txn_guard(),
-            ),
-            (
-                VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(index_id, 1)),
-                encode_layer0_neighbors(&[2, 3]),
-            ),
-            (
-                VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(index_id, 2, 1)),
-                encode_upper_neighbors(&[2, 3]).unwrap(),
-            ),
-            (
-                VectorKey::SimHash(VectorSimHashKey::new(index_id, 1)),
-                Bytes::copy_from_slice(&encode_simhash(17)),
-            ),
-            (
-                VectorKey::UpperVector(VectorUpperVectorKey::new(index_id, 1)),
-                item.clone(),
-            ),
-            (
-                VectorKey::Vector(VectorItemKey::new(index_id, 17, 1)),
-                item,
-            ),
-            (
-                VectorKey::EntryCandidateSorted(VectorEntryCandidateKey::new(index_id, 2, 1)),
-                encode_empty_marker(),
-            ),
-            (
-                VectorKey::EntryCandidateNode(VectorEntryCandidateNodeKey::new(index_id, 1)),
-                encode_entry_candidate_layer(2),
-            ),
-            (
-                VectorKey::ReverseEdge(VectorReverseEdgeKey::new(index_id, 2, 1, 3)),
-                encode_empty_marker(),
-            ),
-        ];
-
-        for (key, value) in rows {
-            assert!(
-                validate_legacy_row::<distance::Cosine>(&key, &value, &config, dimension).is_ok(),
-                "valid {key:?} value must decode"
-            );
-            assert!(
-                validate_legacy_row::<distance::Cosine>(&key, b"malformed", &config, dimension,)
-                    .is_err(),
-                "malformed {key:?} value must fail closed"
-            );
-        }
-
-        for prefix in [
-            VectorStorageLane::Core.prefix_key(index_id),
-            VectorStorageLane::Hot.prefix_key(index_id),
-            VectorStorageLane::Layer0.prefix_key(index_id),
-            VectorKey::EntryCandidatePrefix(VectorEntryCandidatePrefixKey::new(index_id)),
-            VectorKey::ReverseEdgePrefix(VectorReverseEdgePrefixKey::new(index_id, 1)),
-        ] {
-            assert!(
-                validate_legacy_row::<distance::Cosine>(&prefix, &[], &config, dimension,).is_err(),
-                "persisted prefix {prefix:?} must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_validation_rejects_zero_norm_cosine_payloads_only() {
-        let physical_name = "legacy-validation-zero-norm";
-        let index_id = index_id_from_name(physical_name);
-        let definition = legacy_definition();
-        let config = VectorIndexConfig::from_v2_definition(&definition, physical_name);
-        let dimension = VectorDimension::try_new(3).unwrap();
-        let key = VectorKey::Vector(VectorItemKey::new(index_id, 0, 1));
-        let cosine =
-            crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vec![0.0, 0.0, 0.0]));
-        let euclidean =
-            crate::search::vector::encode_item(&Item::<distance::Euclidean>::new(vec![
-                0.0, 0.0, 0.0,
-            ]));
-
-        assert_eq!(
-            validate_legacy_row::<distance::Cosine>(&key, &cosine, &config, dimension),
-            Err("legacy cosine vector payload has zero norm".to_string())
-        );
-        assert!(
-            validate_legacy_row::<distance::Euclidean>(&key, &euclidean, &config, dimension)
-                .is_ok(),
-            "zero is valid for non-cosine metrics"
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_validation_pages_by_rows_bytes_and_exact_lane_cursor() {
-        let db = slatedb::Db::open("legacy-validation-pages", Arc::new(InMemory::new()))
-            .await
-            .unwrap();
-        let physical_name = "legacy-validation-pages";
-        let definition = legacy_definition();
-        let keyspace =
-            VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
-        let metadata = VectorIndexMetadata::new(VectorIndexConfig::from_v2_definition(
-            &definition,
-            physical_name,
-        ));
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        transaction
-            .put(
-                keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-                    keyspace.index_id(),
-                ))),
-                Bytes::copy_from_slice(
-                    &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
-                        &metadata,
-                    ),
-                ),
-            )
-            .unwrap();
-        transaction
-            .put(
-                keyspace.key(VectorKey::TxnGuard(
-                    crate::encoding::v2::legacy::vector::transaction_guard::LegacyVectorTxnGuardKey::new(
-                        keyspace.index_id(),
-                    ),
-                )),
-                crate::encoding::v2::legacy::vector::transaction_guard::encode_active_txn_guard(),
-            )
-            .unwrap();
-        transaction.commit().await.unwrap();
-
-        let rows = VectorRows::new(&db, &keyspace);
-        let first = rows
-            .validate_legacy_physical::<distance::Cosine>(
-                VectorStorageLane::Core,
-                None,
-                &definition,
-                LegacyVectorValidationMode::ReadOnly,
-                1,
-                u64::MAX,
-            )
-            .await
-            .unwrap();
-        let LegacyVectorValidationOutcome::Valid {
-            last_key: Some(first_cursor),
-            rows: 1,
-            exhausted: false,
-            ..
-        } = first
-        else {
-            panic!("first row-limited page must retain its exact cursor")
-        };
-        let second = rows
-            .validate_legacy_physical::<distance::Cosine>(
-                VectorStorageLane::Core,
-                Some(&first_cursor),
-                &definition,
-                LegacyVectorValidationMode::ReadOnly,
-                2,
-                u64::MAX,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            second,
-            LegacyVectorValidationOutcome::Valid {
-                rows: 1,
-                exhausted: true,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rows.validate_legacy_physical::<distance::Cosine>(
-                VectorStorageLane::Core,
-                None,
-                &definition,
-                LegacyVectorValidationMode::ReadOnly,
-                usize::MAX,
-                1,
-            )
-            .await
-            .unwrap(),
-            LegacyVectorValidationOutcome::Oversized { limit: 1, .. }
-        ));
-        let foreign_cursor = keyspace.key(VectorStorageLane::Hot.prefix_key(keyspace.index_id()));
-        assert!(matches!(
-            rows.validate_legacy_physical::<distance::Cosine>(
-                VectorStorageLane::Core,
-                Some(&foreign_cursor),
-                &definition,
-                LegacyVectorValidationMode::ReadOnly,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            LegacyVectorValidationOutcome::Invalid { .. }
-        ));
-        db.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn legacy_layer_zero_emits_exact_bounded_directory_tokens() {
-        let db = slatedb::Db::open(
-            "legacy-validation-directory-tokens",
-            Arc::new(InMemory::new()),
-        )
-        .await
-        .unwrap();
-        let physical_name = "legacy-validation-directory-tokens";
-        let definition = legacy_definition();
-        let keyspace =
-            VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
-        let metadata = VectorIndexMetadata::new(VectorIndexConfig::from_v2_definition(
-            &definition,
-            physical_name,
-        ));
-        let order_code = 17;
-        let node_id = 23;
-        let vector_key = keyspace.key(VectorKey::Vector(VectorItemKey::new(
-            keyspace.index_id(),
-            order_code,
-            node_id,
-        )));
-        let vector_value =
-            crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0]));
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        transaction
-            .put(
-                keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-                    keyspace.index_id(),
-                ))),
-                Bytes::copy_from_slice(
-                    &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
-                        &metadata,
-                    ),
-                ),
-            )
-            .unwrap();
-        transaction.put(&vector_key, &vector_value).unwrap();
-        transaction.commit().await.unwrap();
-
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let rows = VectorRows::new(&transaction, &keyspace);
-        assert!(matches!(
-            rows.validate_legacy_physical::<distance::Cosine>(
-                VectorStorageLane::Layer0,
-                None,
-                &definition,
-                LegacyVectorValidationMode::BackfillSimHashDirectory {
-                    max_output_operations: NonZeroU64::MIN,
-                    max_output_bytes: NonZeroU64::MIN,
-                },
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            LegacyVectorValidationOutcome::Oversized { limit: 1, .. }
-        ));
-        let outcome = rows
-            .validate_legacy_physical::<distance::Cosine>(
-                VectorStorageLane::Layer0,
-                None,
-                &definition,
-                LegacyVectorValidationMode::BackfillSimHashDirectory {
-                    max_output_operations: NonZeroU64::MIN,
-                    max_output_bytes: NonZeroU64::new(u64::MAX).unwrap(),
-                },
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap();
-        let LegacyVectorValidationOutcome::Valid {
-            directory_entries,
-            predicted_directory_writes,
-            rows: 1,
-            exhausted: true,
-            ..
-        } = outcome
-        else {
-            panic!("one canonical vector must emit one complete marker token");
-        };
-        assert_eq!(directory_entries.len(), 1);
-        assert_eq!(predicted_directory_writes.operations(), 1);
-        let expected_marker_key = keyspace.key(VectorKey::SimHashDirectory(
-            VectorSimHashDirectoryKey::new(keyspace.index_id(), order_code, node_id),
-        ));
-        assert_eq!(
-            predicted_directory_writes.encoded_bytes(),
-            u64::try_from(expected_marker_key.len() + encode_simhash_directory_marker_v1().len())
-                .unwrap()
-        );
-        let recorder = super::super::VectorWriteRecorder::new();
-        let measured = recorder.bind(&transaction);
-        VectorWriteRows::new(&measured, &keyspace)
-            .put_simhash_directory_entry(&directory_entries[0])
-            .unwrap();
-        assert_eq!(measured.measurement().unwrap(), predicted_directory_writes);
-        transaction.commit().await.unwrap();
-        assert_eq!(
-            db.get(expected_marker_key).await.unwrap().unwrap(),
-            Bytes::copy_from_slice(&encode_simhash_directory_marker_v1())
-        );
-        db.close().await.unwrap();
-    }
-
-    #[test]
-    fn keyspace_preserves_legacy_bytes_and_rejects_cross_tenant_scan_keys() {
-        let physical_name = "typed-row-keyspace";
-        let index_id = index_id_from_name(physical_name);
-        let logical_key = VectorKey::IndexMetadata(VectorIndexMetadataKey::new(index_id));
-        let legacy = VectorRowKeyspace::new(physical_name.to_string(), DataScope::LegacyUnscoped);
-        assert_eq!(legacy.physical_name(), physical_name);
-        assert_eq!(legacy.index_id(), index_id);
-        assert_eq!(legacy.key(logical_key), logical_key.to_bytes());
-
-        let first_scope = DataScope::Tenant(TenantId::from_u128(1));
-        let second_scope = DataScope::Tenant(TenantId::from_u128(2));
-        let first = VectorRowKeyspace::new(physical_name.to_string(), first_scope);
-        let second = VectorRowKeyspace::new(physical_name.to_string(), second_scope);
-        let first_key = first.key(logical_key);
-        let second_key = second.key(logical_key);
-
-        assert_eq!(
-            first.strip_physical_key(&first_key).unwrap(),
-            logical_key.to_bytes()
-        );
-        assert!(first.strip_physical_key(&second_key).is_err());
-    }
-
-    #[test]
-    fn canonical_keyspace_uses_allocated_id_without_name_hashing() {
-        let physical_index_id = VectorPhysicalIndexId::new(42).unwrap();
-        let keyspace = VectorRowKeyspace::from_allocated(
-            "diagnostic-name-is-not-row-identity".to_string(),
-            physical_index_id,
-            DataScope::LegacyUnscoped,
-        );
-        assert_eq!(keyspace.index_id(), 42);
-        assert_ne!(
-            keyspace.index_id(),
-            index_id_from_name(keyspace.physical_name())
-        );
-        assert_eq!(
-            keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(42))),
-            VectorKey::IndexMetadata(VectorIndexMetadataKey::new(42)).to_bytes()
-        );
-    }
-
-    #[test]
-    fn canonical_vector_tokens_preserve_deployed_bytes_and_physical_order() {
-        let physical_name = "typed-row-keyspace";
-        let keyspace = VectorRowKeyspace::new(physical_name.to_string(), DataScope::LegacyUnscoped);
-        let first_node_id = 7;
-        let first_order_code = 11;
-        let second_node_id = 3;
-        let second_order_code = 12;
-
-        let first = keyspace.canonical_vector_row_key(first_node_id, first_order_code);
-        let second = keyspace.canonical_vector_row_key(second_node_id, second_order_code);
-        let deployed_first = keyspace.key(VectorKey::Vector(VectorItemKey::new(
-            keyspace.index_id(),
-            first_order_code,
-            first_node_id,
-        )));
-
-        assert_eq!(first.physical_key, deployed_first);
-        assert_eq!(
-            first.physical_order(&second),
-            first.physical_key.cmp(&second.physical_key)
-        );
-        assert_eq!(first.physical_order(&second), std::cmp::Ordering::Less);
-    }
-
-    /// Proves typed reads preserve absence and reject malformed row state.
-    #[tokio::test]
-    async fn typed_hot_rows_decode_without_exposing_physical_keys() {
-        let db = slatedb::Db::open("typed-hot-vector-rows", Arc::new(InMemory::new()))
-            .await
-            .unwrap();
-        let keyspace =
-            VectorRowKeyspace::new("typed-hot-vector-rows".into(), DataScope::LegacyUnscoped);
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let valid_simhash = SimHash::from_bits(0x1234_5678_9abc_def0);
-        txn.put(
-            keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                keyspace.index_id(),
-                2,
-            ))),
-            encode_simhash(valid_simhash.bits()),
-        )
-        .unwrap();
-        txn.put(
-            keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                keyspace.index_id(),
-                3,
-            ))),
-            Bytes::from_static(b"invalid"),
-        )
-        .unwrap();
-        txn.put(
-            keyspace.key(VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(
-                keyspace.index_id(),
-                2,
-                7,
-            ))),
-            encode_upper_neighbors(&[4, 9]).unwrap(),
-        )
-        .unwrap();
-        txn.put(
-            keyspace.key(VectorKey::UpperVector(VectorUpperVectorKey::new(
-                keyspace.index_id(),
-                7,
-            ))),
-            Bytes::from_static(b"item-payload"),
-        )
-        .unwrap();
-
-        let rows = VectorRows::new(&txn, &keyspace);
-        assert_eq!(
-            rows.simhash_rows(&[1, 2, 3]).await.unwrap(),
-            vec![
-                SimHashRow::Missing,
-                SimHashRow::Present(valid_simhash),
-                SimHashRow::Corrupt,
-            ]
-        );
-        assert_eq!(rows.upper_neighbors(2, 7).await.unwrap(), Some(vec![4, 9]));
-        assert_eq!(rows.upper_neighbors(2, 8).await.unwrap(), None);
-        assert_eq!(
-            rows.upper_vector_rows(&[7, 8]).await.unwrap(),
-            vec![Some(Bytes::from_static(b"item-payload")), None]
-        );
-        assert_eq!(
-            rows.upper_vector_row(7).await.unwrap(),
-            Some(Bytes::from_static(b"item-payload"))
-        );
-        txn.rollback();
-    }
-
-    /// Transaction reader that counts the `multi_get` calls one batch issues.
-    struct CountingMultiGet<'a> {
-        transaction: &'a slatedb::DbTransaction,
-        multi_gets: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl DbReadOps for CountingMultiGet<'_> {
-        async fn get_with_options<K: AsRef<[u8]> + Send>(
-            &self,
-            key: K,
-            options: &slatedb::config::ReadOptions,
-        ) -> Result<Option<Bytes>, slatedb::Error> {
-            self.transaction.get_with_options(key, options).await
-        }
-
-        async fn multi_get_with_options<K>(
-            &self,
-            keys: &[K],
-            options: &slatedb::config::ReadOptions,
-        ) -> Result<Vec<Option<Bytes>>, slatedb::Error>
-        where
-            K: AsRef<[u8]> + Send + Sync,
-        {
-            self.multi_gets
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.transaction.multi_get_with_options(keys, options).await
-        }
-
-        async fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
-            &self,
-            key: K,
-            options: &slatedb::config::ReadOptions,
-        ) -> Result<Option<slatedb::KeyValue>, slatedb::Error> {
-            self.transaction
-                .get_key_value_with_options(key, options)
-                .await
-        }
-
-        async fn scan_with_options<T>(
-            &self,
-            range: T,
-            options: &slatedb::config::ScanOptions,
-        ) -> Result<slatedb::DbIterator, slatedb::Error>
-        where
-            T: slatedb::ByteRangeBounds + Send,
-        {
-            self.transaction.scan_with_options(range, options).await
-        }
-    }
-
-    /// Proves the keyspace's batch policy alone decides how many `multi_get`
-    /// calls one batch issues: a keyspace without a block cache reads SST
-    /// filters and indexes once, while concurrent runs split a batch of HNSW
-    /// size as well as a large one, and keep caller order and absence across
-    /// run boundaries.
-    #[tokio::test]
-    async fn batch_read_policy_bounds_multi_gets_and_preserves_caller_order() {
-        let db = slatedb::Db::open("concurrent-vector-rows", Arc::new(InMemory::new()))
-            .await
-            .unwrap();
-        let keyspace =
-            VectorRowKeyspace::new("concurrent-vector-rows".into(), DataScope::LegacyUnscoped);
-        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let present = |node_id: NodeId| !node_id.is_multiple_of(3);
-        (1..=1_031)
-            .filter(|node_id| present(*node_id))
-            .for_each(|node_id| {
-                txn.put(
-                    keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                        keyspace.index_id(),
-                        node_id,
-                    ))),
-                    encode_simhash(node_id),
-                )
-                .unwrap();
-            });
-
-        // (batch length, most concurrent calls): 4-key runs up to 64 keys,
-        // then runs that spread the batch over 16, capped at 32 keys.
-        for (batch_len, concurrent_calls) in [(3, 1), (20, 5), (32, 8), (1_031, 33)] {
-            // Descending order is the opposite of physical key order.
-            let node_ids = (1..=batch_len).rev().collect::<Vec<NodeId>>();
-            let expected = node_ids
-                .iter()
-                .map(|node_id| match present(*node_id) {
-                    true => SimHashRow::Present(SimHash::from_bits(*node_id)),
-                    false => SimHashRow::Missing,
-                })
-                .collect::<Vec<_>>();
-            for (batch_reads, multi_gets) in [
-                (BatchReads::Single, 1),
-                (BatchReads::Concurrent, concurrent_calls),
-            ] {
-                let keyspace = keyspace.clone().with_batch_reads(batch_reads);
-                let read = CountingMultiGet {
-                    transaction: &txn,
-                    multi_gets: std::sync::atomic::AtomicUsize::new(0),
-                };
-                let rows = VectorRows::new(&read, &keyspace)
-                    .simhash_rows(&node_ids)
-                    .await
-                    .unwrap();
-                assert_eq!(rows, expected, "{batch_reads:?} {batch_len}");
-                // Concurrent runs are sized to the share of the process-wide
-                // allowance free at the time, so tests running alongside can
-                // only lower the count.
-                let calls = read.multi_gets.load(std::sync::atomic::Ordering::Relaxed);
-                assert!(
-                    (1..=multi_gets).contains(&calls),
-                    "{batch_reads:?} {batch_len}: {calls} calls"
-                );
-            }
-        }
-        txn.rollback();
-    }
-
-    /// Proves the batch-read policy never distinguishes namespaces: a cleanup
-    /// token scanned through a concurrent handle is deleted through a
-    /// single-fetch handle of the same namespace, while another scope's
-    /// handle still rejects it.
-    #[tokio::test]
-    async fn batch_read_policy_is_not_part_of_keyspace_identity() {
-        let db = database("keyspace-identity").await;
-        let single = VectorRowKeyspace::new("keyspace-identity".into(), DataScope::LegacyUnscoped);
-        let concurrent = single.clone().with_batch_reads(BatchReads::Concurrent);
-        let foreign = VectorRowKeyspace::new(
-            "keyspace-identity".into(),
-            DataScope::Tenant(TenantId::from_u128(1)),
-        );
-        assert_eq!(single, concurrent);
-        assert_ne!(single, foreign);
-        db.put(
-            single.key(VectorKey::SimHash(VectorSimHashKey::new(
-                single.index_id(),
-                1,
-            ))),
-            encode_simhash(1),
-        )
-        .await
-        .unwrap();
-
-        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        let row = VectorRows::new(&transaction, &concurrent)
-            .cleanup_scan(VectorCleanupFrom::Start)
-            .await
-            .unwrap()
-            .next()
-            .await
-            .unwrap()
-            .expect("the namespace holds one row");
-        let write = MeasuredVectorTransaction::new(&transaction);
-        assert!(matches!(
-            VectorWriteRows::new(&write, &foreign).delete_cleanup_row(&row),
-            Err(HelixDbError::InvariantViolation(_))
-        ));
-        VectorWriteRows::new(&write, &single)
-            .delete_cleanup_row(&row)
-            .expect("a token is valid for every handle of its namespace");
-        transaction.commit().await.unwrap();
-
-        assert!(VectorRows::new(&db, &single)
-            .cleanup_scan(VectorCleanupFrom::Start)
-            .await
-            .unwrap()
-            .next()
-            .await
-            .unwrap()
-            .is_none());
-        db.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn legacy_migration_read_classifies_every_persisted_row_state() {
-        let db = database("migration-read").await;
-        let physical_name = "legacy-migration-read";
-        let definition = legacy_definition();
-        let keyspace =
-            VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
-        let rows = VectorRows::new(&db, &keyspace);
-        let metadata_key = keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-            keyspace.index_id(),
-        )));
-
-        assert!(matches!(
-            rows.legacy_vector_for_migration::<distance::Cosine>(1, &definition)
-                .await
-                .unwrap(),
-            LegacyVectorMigrationRead::Absent { input_bytes } if input_bytes > 0
-        ));
-        db.put(
-            &metadata_key,
-            legacy_metadata_bytes(&definition, physical_name, None),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            rows.legacy_vector_for_migration::<distance::Cosine>(1, &definition)
-                .await
-                .unwrap(),
-            LegacyVectorMigrationRead::Absent { input_bytes } if input_bytes > 0
-        ));
-
-        let orphan_layer0 = keyspace.key(VectorKey::Layer0Neighbors(
-            VectorLayer0NeighborsKey::new(keyspace.index_id(), 2),
-        ));
-        db.put(&orphan_layer0, encode_layer0_neighbors(&[]))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.legacy_vector_for_migration::<distance::Cosine>(2, &definition)
-                .await,
-            Err(HelixDbError::InvariantViolation(_))
-        ));
-
-        let simhash_bits = 17;
-        for entity_id in [3, 4] {
-            db.put(
-                keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                    keyspace.index_id(),
-                    entity_id,
-                ))),
-                encode_simhash(simhash_bits),
-            )
-            .await
-            .unwrap();
-        }
-        assert!(matches!(
-            rows.legacy_vector_for_migration::<distance::Cosine>(3, &definition)
-                .await
-                .unwrap(),
-            LegacyVectorMigrationRead::Absent { input_bytes } if input_bytes > 0
-        ));
-
-        let vector = vec![1.0, 0.0, 0.0];
-        db.put(
-            keyspace.key(VectorKey::Vector(VectorItemKey::new(
-                keyspace.index_id(),
-                super::super::simhash::order_code_from_simhash_bits(simhash_bits),
-                4,
-            ))),
-            crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vector.clone())),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            rows.legacy_vector_for_migration::<distance::Cosine>(4, &definition)
-                .await
-                .unwrap(),
-            LegacyVectorMigrationRead::Present { vector: observed, input_bytes }
-                if observed == vector && input_bytes > 0
-        ));
-
-        db.put(
-            keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-                keyspace.index_id(),
-                5,
-            ))),
-            Bytes::from_static(b"malformed"),
-        )
-        .await
-        .unwrap();
-        assert!(rows
-            .legacy_vector_for_migration::<distance::Cosine>(5, &definition)
-            .await
-            .is_err());
-
-        db.put(
-            &metadata_key,
-            legacy_metadata_bytes(&definition, "different-physical-name", None),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            rows.legacy_vector_for_migration::<distance::Cosine>(1, &definition)
-                .await,
-            Err(HelixDbError::IndexCatalogCorruption(_))
-        ));
-        db.put(&metadata_key, Bytes::from_static(b"malformed"))
-            .await
-            .unwrap();
-        assert!(rows
-            .legacy_vector_for_migration::<distance::Cosine>(1, &definition)
-            .await
-            .is_err());
-        db.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn simhash_directory_validation_covers_preflight_and_terminal_proofs() {
-        let db = database("directory-validation").await;
-        let physical_name = "directory-validation";
-        let definition = legacy_definition();
-        let keyspace =
-            VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
-        let rows = VectorRows::new(&db, &keyspace);
-        let entity_id = 7;
-        let simhash_bits = 17;
-        let order_code = super::super::simhash::order_code_from_simhash_bits(simhash_bits);
-        let marker_key = keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
-            keyspace.index_id(),
-            order_code,
-            entity_id,
-        )));
-        let canonical_key = keyspace.key(VectorKey::Vector(VectorItemKey::new(
-            keyspace.index_id(),
-            order_code,
-            entity_id,
-        )));
-        let metadata_key = keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
-            keyspace.index_id(),
-        )));
-        let simhash_key = keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
-            keyspace.index_id(),
-            entity_id,
-        )));
-        let valid_marker = encode_simhash_directory_marker_v1();
-        let valid_vector =
-            crate::search::vector::encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0]));
-
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Valid {
-                markers: 0,
-                exhausted: true,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                Some(b"foreign-cursor"),
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-
-        db.put(&marker_key, valid_marker).await.unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&canonical_key, &valid_vector).await.unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                usize::MAX,
-                1,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Oversized { limit: 1, .. }
-        ));
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                1,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Valid {
-                markers: 1,
-                exhausted: false,
-                ..
-            }
-        ));
-        db.put(&canonical_key, Bytes::from_static(b"malformed"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&canonical_key, valid_vector).await.unwrap();
-        db.put(&marker_key, Bytes::from_static(b"malformed"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&marker_key, encode_simhash_directory_marker_v1())
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&metadata_key, Bytes::from_static(b"malformed"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(
-            &metadata_key,
-            legacy_metadata_bytes(&definition, physical_name, Some(entity_id)),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&simhash_key, Bytes::from_static(b"malformed"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&simhash_key, encode_simhash(simhash_bits))
-            .await
-            .unwrap();
-        db.delete(&marker_key).await.unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&marker_key, Bytes::from_static(b"malformed"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Invalid { .. }
-        ));
-        db.put(&marker_key, encode_simhash_directory_marker_v1())
-            .await
-            .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Valid {
-                markers: 1,
-                exhausted: true,
-                ..
-            }
-        ));
-
-        db.put(
-            &metadata_key,
-            current_metadata_bytes(&definition, physical_name, Some(entity_id)),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            rows.validate_simhash_directory::<distance::Cosine>(
-                None,
-                &definition,
-                SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint,
-                usize::MAX,
-                u64::MAX,
-            )
-            .await
-            .unwrap(),
-            SimHashDirectoryValidationOutcome::Valid {
-                markers: 1,
-                exhausted: true,
-                ..
-            }
-        ));
-        db.close().await.unwrap();
-    }
-}
+mod tests;

@@ -3240,19 +3240,29 @@ mod tests {
             query::QueryErrorType::Conflict
         );
         let invalid_vector_inputs = [
-            HelixDbError::InvalidDimension {
-                expected: 3,
-                got: 2,
-            },
-            HelixDbError::InvalidVectorComponent { index: 1 },
-            HelixDbError::VectorComponentMagnitudeExceeded {
-                metric: crate::search::vector::VectorDistanceMetric::Manhattan,
-                dimension: 3,
-                component_index: 1,
-                observed_magnitude: 4.0,
-                inclusive_maximum: 3.0,
-            },
-            HelixDbError::ZeroNormCosineVector,
+            HelixDbError::InvalidVector(
+                crate::search::vector::VectorValidationError::DimensionMismatch(
+                    crate::search::vector::VectorDimensionMismatch {
+                        expected: 3,
+                        actual: 2,
+                    },
+                ),
+            ),
+            HelixDbError::InvalidVector(
+                crate::search::vector::VectorValidationError::NonFiniteComponent { index: 1 },
+            ),
+            HelixDbError::InvalidVector(
+                crate::search::vector::VectorValidationError::ComponentMagnitudeExceeded {
+                    metric: crate::search::vector::VectorDistanceMetric::Manhattan,
+                    dimension: 3,
+                    component_index: 1,
+                    observed_magnitude: 4.0,
+                    inclusive_maximum: 3.0,
+                },
+            ),
+            HelixDbError::InvalidVector(
+                crate::search::vector::VectorValidationError::ZeroNormCosineVector,
+            ),
         ];
         for error in invalid_vector_inputs {
             assert_eq!(

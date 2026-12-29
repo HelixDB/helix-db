@@ -10,8 +10,10 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use rand::{RngExt, SeedableRng};
 use slatedb::IsolationLevel;
 
 use crate::config::{
@@ -21,6 +23,7 @@ use crate::config::{
 use crate::encoding::property::property_value::PropertyValue as StoredPropertyValue;
 use crate::encoding::property::{encode_properties, Property};
 use crate::encoding::v2::keys as index_keys;
+use crate::encoding::v2::keys::indexes::vector::names::vector_index_name;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{AdjacencyKey, DataKey, DataKeyKind, NodePropertyKey};
 use crate::encoding::v2::values::adjacency::{encode_edges, Edges};
@@ -29,7 +32,7 @@ use crate::index_lifecycle::{
     IndexDdlReceipt, IndexOperationStage, IndexOperationStatus, IndexOperationStatusCommon,
     PublicIndexFamily, ValidatedDynamicIndexDefinition,
 };
-use crate::search::{text_index_name, vector_index_name};
+use crate::search::text_index_name;
 use crate::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::value::PropertyValue as PlannerPropertyValue;
 use helix_planner::{catalog, context, cost, exec, ir, properties, trace};
@@ -44,6 +47,39 @@ const TRAVERSAL_ENTITY_COUNT: usize = 50_000;
 const TRAVERSAL_PREFILTER_COUNT: usize = 1_000;
 const TRAVERSAL_1M_ENTITY_COUNT: usize = 1_000_000;
 const SEED_BATCH_ROWS: usize = 512;
+/// Centers the vector fixtures' points cluster around; see [`vector`].
+///
+/// Uniform random 128D vectors have no structure for the graph to follow,
+/// so their recall falls as the index grows (0.44 at 100k, even with every
+/// layer-0 neighbour scored) and no floor could tell a regression from noise.
+/// Clustered vectors, like real embeddings, keep recall near 1.
+const VECTOR_CLUSTERS: usize = 256;
+/// Standard deviation of each component around its cluster center. A point
+/// sits about 6.8 from its center and centers about 9.2 apart, so clusters
+/// stay apart while the points within one are hard to rank.
+const VECTOR_CLUSTER_SPREAD: f64 = 0.6;
+/// Queries the vector contract compares with an exact scan.
+const VECTOR_RECALL_QUERIES: usize = 100;
+/// Neighbors each vector contract query asks for.
+const VECTOR_RECALL_K: usize = 10;
+/// Lowest mean recall@10 the 8k vector contract accepts (measured 1.000 on
+/// 2026-12-22, also with three other data seeds).
+const VECTOR_RECALL_FLOOR_8K: f64 = 0.98;
+/// Lowest mean recall@10 the 100k vector contract accepts. Measured 0.96 on
+/// 2026-12-22, the same on two runs; three other data seeds gave 0.97, 0.98
+/// and 0.98, so the floor sits just below the lowest of them.
+const VECTOR_RECALL_FLOOR_100K: f64 = 0.95;
+/// Stored vectors, spread evenly over the IDs from 0, that the vector
+/// contract searches for at k = 1 and expects back as the top hit.
+const VECTOR_SELF_HIT_SAMPLES: u64 = 100;
+/// Share of sampled stored vectors the 8k contract must find first: every
+/// one (measured 100 of 100 on 2026-12-22, also with three other data seeds).
+const VECTOR_SELF_HIT_FLOOR_8K: f64 = 1.0;
+/// Share of sampled stored vectors the 100k contract must find first.
+/// Measured 98 of 100 on 2026-12-22 on two runs (99, 96 and 98 with three
+/// other data seeds): the search is approximate, so a few stored vectors
+/// still miss themselves in a 100k index.
+const VECTOR_SELF_HIT_FLOOR_100K: f64 = 0.95;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const TRAVERSAL_OPERATION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const TRAVERSAL_1M_OPERATION_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -164,8 +200,8 @@ fn equality_search_plan(
     )
 }
 
-/// Builds one top-one 128D vector lookup followed by an ID projection.
-fn vector_search_plan(query: Vec<f32>) -> exec::ExecutablePlan {
+/// Builds one top-`k` 128D vector lookup followed by an ID projection.
+fn vector_search_plan(query: Vec<f32>, k: NonZeroUsize) -> exec::ExecutablePlan {
     let access_id = exec::ExecStepId::new(1).expect("scale access id is positive");
     executable(
         ir::PlanKind::Read,
@@ -190,7 +226,7 @@ fn vector_search_plan(query: Vec<f32>) -> exec::ExecutablePlan {
                                 ir::SearchVector::new(query)
                                     .expect("scale query vector is non-empty and finite"),
                             ),
-                            k: ir::SearchLimitPlan::Literal(NonZeroUsize::MIN),
+                            k: ir::SearchLimitPlan::Literal(k),
                         },
                     )),
                 },
@@ -412,17 +448,34 @@ fn adjacency_key(scope: DataScope, entity_id: u64) -> bytes::Bytes {
 }
 
 /// Returns the deterministic 128D source vector for one entity.
+///
+/// Each vector is one of [`VECTOR_CLUSTERS`] fixed centers, drawn uniformly
+/// from [-1, 1) per component, plus Gaussian noise of standard deviation
+/// [`VECTOR_CLUSTER_SPREAD`] per component. An RNG seeded with the entity ID
+/// picks the center and the noise, so a vector depends on its ID alone.
 fn vector(entity_id: u64) -> Vec<f32> {
-    let mut state = entity_id.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut vector = Vec::with_capacity(VECTOR_DIMENSION);
-    for _ in 0..VECTOR_DIMENSION {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let centered = i32::from((state & 0xffff) as u16) - 32_768;
-        vector.push(centered as f32 / 32_768.0);
-    }
-    vector
+    static CENTERS: LazyLock<Vec<Vec<f32>>> = LazyLock::new(|| {
+        // No entity ID reaches this seed.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(u64::MAX);
+        (0..VECTOR_CLUSTERS)
+            .map(|_| {
+                (0..VECTOR_DIMENSION)
+                    .map(|_| rng.random_range(-1.0_f32..1.0))
+                    .collect()
+            })
+            .collect()
+    });
+    let mut rng = rand::rngs::StdRng::seed_from_u64(entity_id);
+    let center = &CENTERS[rng.random_range(0..VECTOR_CLUSTERS)];
+    center
+        .iter()
+        .map(|component| {
+            // Box-Muller: two uniform draws give one standard normal draw.
+            let radius = (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt();
+            let angle = std::f64::consts::TAU * rng.random::<f64>();
+            component + (VECTOR_CLUSTER_SPREAD * radius * angle.cos()) as f32
+        })
+        .collect()
 }
 
 /// One validated fixed-shape DBpedia vector fixture.
@@ -981,6 +1034,36 @@ async fn assert_no_lifecycle_residue(db: &HelixDB, scopes: &[DataScope]) {
     }
 }
 
+/// Counts the rows of `scope` in every physical vector storage lane.
+///
+/// The fixture holds no secondary index, so the core lane's overlap with
+/// legacy secondary rows cannot add to the count.
+async fn vector_lane_rows(db: &HelixDB, scope: DataScope) -> usize {
+    let crate::HelixStorage::Writer(writer) = db.storage() else {
+        panic!("scale residue checks require writer storage");
+    };
+    let mut count = 0;
+    for lane in index_keys::indexes::vector::VectorStorageLane::ALL {
+        let mut rows = writer
+            .db()
+            .scan_prefix(
+                &DataKey::data_prefix(scope, lane.scan_prefix()),
+                (Bound::Unbounded, Bound::<bytes::Bytes>::Unbounded),
+            )
+            .await
+            .expect("vector lane remains readable");
+        while rows
+            .next()
+            .await
+            .expect("vector lane scan succeeds")
+            .is_some()
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Executes one CREATE and records its durable bounded-work counters.
 async fn build(
     db: &HelixDB,
@@ -1399,7 +1482,12 @@ pub(super) async fn run_text_drop_multi_split_smoke() {
 }
 
 /// Runs one positive 128D f32 vector lifecycle shape and brute-force oracle.
-async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize) {
+async fn run_vector_fixture(
+    database: &str,
+    entity_count: NonZeroUsize,
+    recall_floor: f64,
+    self_hit_floor: f64,
+) {
     assert_eq!(
         VECTOR_DIMENSION, 128,
         "vector release shape must remain fixed"
@@ -1422,48 +1510,123 @@ async fn run_vector_fixture(database: &str, entity_count: NonZeroUsize) {
     )
     .await;
     reopen_process_local(&mut db, &token).await;
-    let query = vector(0);
-    let brute_force = (0..u64::try_from(entity_count.get()).expect("scale entity count fits u64"))
-        .min_by(|left, right| {
-            let left_distance = vector(*left)
-                .iter()
-                .zip(&query)
-                .map(|(candidate, query)| (candidate - query).powi(2))
-                .sum::<f32>();
-            let right_distance = vector(*right)
-                .iter()
-                .zip(&query)
-                .map(|(candidate, query)| (candidate - query).powi(2))
-                .sum::<f32>();
-            left_distance.total_cmp(&right_distance)
-        })
-        .expect("scale oracle contains entities");
-    assert_eq!(brute_force, 0);
-    assert_eq!(
-        projected_node_ids(
+    let entity_count = u64::try_from(entity_count.get()).expect("scale entity count fits u64");
+    let stored = (0..entity_count).map(vector).collect::<Vec<_>>();
+    let k = NonZeroUsize::new(VECTOR_RECALL_K).expect("recall k is positive");
+    let mut hits = 0_usize;
+    // Queries come from the same generator past the stored IDs: the same
+    // distribution, and none is a stored vector.
+    for query in (entity_count..entity_count + VECTOR_RECALL_QUERIES as u64).map(vector) {
+        let mut exact = stored
+            .iter()
+            .zip(0_u64..)
+            .map(|(candidate, entity_id)| {
+                let distance = candidate
+                    .iter()
+                    .zip(&query)
+                    .map(|(candidate, query)| (f64::from(*candidate) - f64::from(*query)).powi(2))
+                    .sum::<f64>();
+                (distance, entity_id)
+            })
+            .collect::<Vec<_>>();
+        exact.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+        let exact = exact[..VECTOR_RECALL_K]
+            .iter()
+            .map(|(_, entity_id)| *entity_id)
+            .collect::<std::collections::HashSet<_>>();
+        let returned = projected_node_ids(
             db.execute(
-                &vector_search_plan(query),
+                &vector_search_plan(query, k),
                 context::ParamBindings::default(),
             )
             .await
             .expect("128D scale vector search succeeds"),
-        ),
-        vec![brute_force]
+        );
+        assert_eq!(
+            returned.len(),
+            VECTOR_RECALL_K,
+            "search returned {returned:?}"
+        );
+        hits += returned
+            .iter()
+            .filter(|entity_id| exact.contains(entity_id))
+            .count();
+    }
+    let recall = hits as f64 / (VECTOR_RECALL_QUERIES * VECTOR_RECALL_K) as f64;
+    eprintln!(
+        "index_lifecycle_scale name=vector_recall entities={entity_count} queries={VECTOR_RECALL_QUERIES} recall_at_{VECTOR_RECALL_K}={recall:.4}"
+    );
+    assert!(
+        recall >= recall_floor,
+        "recall@{VECTOR_RECALL_K} {recall:.4} over {entity_count} vectors is below {recall_floor}"
     );
 
+    // The held-out floor is low enough to pass with stored vectors that no
+    // longer find themselves, so sampled ones must come back first: vector 0
+    // always (the contract's original check), the rest above the floor.
+    let mut self_misses = Vec::new();
+    for entity_id in
+        (0..VECTOR_SELF_HIT_SAMPLES).map(|sample| sample * entity_count / VECTOR_SELF_HIT_SAMPLES)
+    {
+        let returned = projected_node_ids(
+            db.execute(
+                &vector_search_plan(vector(entity_id), NonZeroUsize::MIN),
+                context::ParamBindings::default(),
+            )
+            .await
+            .expect("128D scale self search succeeds"),
+        );
+        if returned != [entity_id] {
+            self_misses.push((entity_id, returned));
+        }
+    }
+    let self_hits = VECTOR_SELF_HIT_SAMPLES - self_misses.len() as u64;
+    eprintln!(
+        "index_lifecycle_scale name=vector_self_hits entities={entity_count} self_hits={self_hits} of {VECTOR_SELF_HIT_SAMPLES}"
+    );
+    assert!(
+        self_misses.iter().all(|(entity_id, _)| *entity_id != 0)
+            && self_hits as f64 >= self_hit_floor * VECTOR_SELF_HIT_SAMPLES as f64,
+        "{self_hits} of {VECTOR_SELF_HIT_SAMPLES} stored vectors found themselves (floor {self_hit_floor}, vector 0 required); misses (entity, returned): {self_misses:?}"
+    );
+
+    let lanes_before_drop = vector_lane_rows(&db, DataScope::LegacyUnscoped).await;
+    assert!(
+        lanes_before_drop > 0,
+        "the residue check must see the active index's vector rows"
+    );
     drop_index(
         &db,
         DataScope::LegacyUnscoped,
         ir::IndexDdlDropSpec::NodeVector { key: property_key },
     )
     .await;
-    assert!(db
+    let error = db
         .execute(
-            &vector_search_plan(vector(0)),
+            &vector_search_plan(vector(0), k),
             context::ParamBindings::default(),
         )
         .await
-        .is_err());
+        .expect_err("a dropped index refuses searches");
+    assert_eq!(
+        error.index_error_code(),
+        Some("index_not_found"),
+        "search after DROP returned {error:?}"
+    );
+    crate::index_lifecycle::dropped::reclaim_fixture(&db).await;
+    // The writer stops reading the discarded rows at its next manifest poll.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = vector_lane_rows(&db, DataScope::LegacyUnscoped).await;
+        if left == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DROP and compaction left {left} of {lanes_before_drop} vector rows behind"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_no_lifecycle_residue(&db, &[DataScope::LegacyUnscoped]).await;
     db.close()
         .await
@@ -1479,6 +1642,8 @@ pub(super) async fn run_vector() {
     run_vector_fixture(
         "index-lifecycle-production-vector-scale",
         NonZeroUsize::new(ENTITY_COUNT).expect("release entity count is positive"),
+        VECTOR_RECALL_FLOOR_100K,
+        VECTOR_SELF_HIT_FLOOR_100K,
     )
     .await;
 }
@@ -1492,6 +1657,8 @@ pub(super) async fn run_vector_ci() {
     run_vector_fixture(
         "index-lifecycle-production-vector-ci",
         NonZeroUsize::new(CI_VECTOR_ENTITY_COUNT).expect("CI entity count is positive"),
+        VECTOR_RECALL_FLOOR_8K,
+        VECTOR_SELF_HIT_FLOOR_8K,
     )
     .await;
 }
@@ -1740,70 +1907,54 @@ pub(super) async fn run_traversal_vector_prefilter() {
         })
         .collect::<Vec<_>>();
 
-    let mut beam_measurements = Vec::new();
-    for beam_scale in [
-        crate::search::vector::RestrictedBeamScale::Base,
-        crate::search::vector::RestrictedBeamScale::OneAndHalf,
-        crate::search::vector::RestrictedBeamScale::Double,
-    ] {
-        let _beam_guard = crate::search::vector::RestrictedBeamOverrideGuard::acquire(beam_scale);
-        let mut end_to_end_latencies = Vec::with_capacity(QUERY_COUNT);
-        let mut vector_increment_latencies = Vec::with_capacity(QUERY_COUNT);
-        let mut matched = 0_usize;
-        for (query_index, (query, exact)) in queries.iter().enumerate() {
-            let plan = traversal_prefilter_vector_plan("vector-candidate", query.clone());
-            let started = Instant::now();
-            let actual = projected_node_ids(
-                db.execute(&plan, context::ParamBindings::default())
-                    .await
-                    .expect("indexed one-hop restricted vector search succeeds"),
-            );
-            let end_to_end = started.elapsed();
-            end_to_end_latencies.push(end_to_end);
-            vector_increment_latencies
-                .push(end_to_end.saturating_sub(prefilter_latencies[query_index]));
-            assert_eq!(actual.len(), 10);
-            assert!(actual
-                .iter()
-                .all(|entity_id| prefilter_ids.contains(entity_id)));
-            matched = matched.saturating_add(
-                actual
-                    .iter()
-                    .filter(|entity_id| exact.contains(entity_id))
-                    .count(),
-            );
-        }
-        end_to_end_latencies.sort_unstable();
-        vector_increment_latencies.sort_unstable();
-        let end_to_end_p95 = end_to_end_latencies[percentile_index];
-        let vector_increment_p95 = vector_increment_latencies[percentile_index];
-        let recall = matched as f64 / (QUERY_COUNT * 10) as f64;
-        eprintln!(
-            "TRAVERSAL_VECTOR_PREFILTER dataset=dbpedia-openai3-large entities={TRAVERSAL_ENTITY_COUNT} dimension={TRAVERSAL_VECTOR_DIMENSION} m=16 m0=32 ef_construction=200 ef_search=100 filtered_beam={} filtered_beam_percent={} hop_count=1 prefilter_rows={TRAVERSAL_PREFILTER_COUNT} held_out_queries={QUERY_COUNT} recall_at_10={recall:.6} prefilter_p50_us={} prefilter_p95_us={} end_to_end_p50_us={} end_to_end_p95_us={} vector_increment_p95_us={}",
-            beam_scale.width(100),
-            beam_scale.percent(),
-            sorted_prefilter_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
-            prefilter_p95.as_micros(),
-            end_to_end_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
-            end_to_end_p95.as_micros(),
-            vector_increment_p95.as_micros(),
+    // The deployed filtered beam, at the request's base width of 100.
+    let mut end_to_end_latencies = Vec::with_capacity(QUERY_COUNT);
+    let mut vector_increment_latencies = Vec::with_capacity(QUERY_COUNT);
+    let mut matched = 0_usize;
+    for (query_index, (query, exact)) in queries.iter().enumerate() {
+        let plan = traversal_prefilter_vector_plan("vector-candidate", query.clone());
+        let started = Instant::now();
+        let actual = projected_node_ids(
+            db.execute(&plan, context::ParamBindings::default())
+                .await
+                .expect("indexed one-hop restricted vector search succeeds"),
         );
-        beam_measurements.push((beam_scale, recall, vector_increment_p95, end_to_end_p95));
-    }
-    let Some((selected_beam, _, _, _)) =
-        beam_measurements
+        let end_to_end = started.elapsed();
+        end_to_end_latencies.push(end_to_end);
+        vector_increment_latencies
+            .push(end_to_end.saturating_sub(prefilter_latencies[query_index]));
+        assert_eq!(actual.len(), 10);
+        assert!(actual
             .iter()
-            .find(|(_, recall, vector_p95, end_to_end_p95)| {
-                *recall >= 0.92
-                    && *vector_p95 <= Duration::from_millis(15)
-                    && *end_to_end_p95 <= Duration::from_millis(50)
-            })
-    else {
-        panic!("no filtered beam satisfied the DBpedia accuracy and latency gates");
-    };
+            .all(|entity_id| prefilter_ids.contains(entity_id)));
+        matched = matched.saturating_add(
+            actual
+                .iter()
+                .filter(|entity_id| exact.contains(entity_id))
+                .count(),
+        );
+    }
+    end_to_end_latencies.sort_unstable();
+    vector_increment_latencies.sort_unstable();
+    let end_to_end_p95 = end_to_end_latencies[percentile_index];
+    let vector_increment_p95 = vector_increment_latencies[percentile_index];
+    let recall = matched as f64 / (QUERY_COUNT * 10) as f64;
     eprintln!(
-        "TRAVERSAL_VECTOR_PREFILTER selected_filtered_beam={} recall_target=0.92 vector_p95_target_ms=15 end_to_end_p95_target_ms=50",
-        selected_beam.width(100),
+        "TRAVERSAL_VECTOR_PREFILTER dataset=dbpedia-openai3-large entities={TRAVERSAL_ENTITY_COUNT} dimension={TRAVERSAL_VECTOR_DIMENSION} m=16 m0=32 ef_construction=200 ef_search=100 filtered_beam={} filtered_beam_percent={} hop_count=1 prefilter_rows={TRAVERSAL_PREFILTER_COUNT} held_out_queries={QUERY_COUNT} recall_at_10={recall:.6} prefilter_p50_us={} prefilter_p95_us={} end_to_end_p50_us={} end_to_end_p95_us={} vector_increment_p95_us={}",
+        // At the base width of 100, the beam's width is its percent.
+        crate::search::vector::FILTERED_BEAM_PERCENT,
+        crate::search::vector::FILTERED_BEAM_PERCENT,
+        sorted_prefilter_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
+        prefilter_p95.as_micros(),
+        end_to_end_latencies[(QUERY_COUNT - 1) * 50 / 100].as_micros(),
+        end_to_end_p95.as_micros(),
+        vector_increment_p95.as_micros(),
+    );
+    assert!(
+        recall >= 0.92
+            && vector_increment_p95 <= Duration::from_millis(15)
+            && end_to_end_p95 <= Duration::from_millis(50),
+        "the deployed filtered beam misses the DBpedia accuracy and latency gates"
     );
     db.close()
         .await

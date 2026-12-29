@@ -201,12 +201,13 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     vector: &[f32],
 ) {
     let runtime = definition.to_runtime();
-    let physical_name = crate::search::vector_index_name(
+    let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         runtime.element_type(),
         runtime.label(),
         runtime.property(),
     );
-    let physical_id = crate::search::vector::index_id_from_name(&physical_name);
+    let physical_id =
+        crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name);
     let metadata_key = Key::Data {
         scope: DataScope::LegacyUnscoped,
         kind: DataKeyKind::Vector(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
@@ -214,9 +215,9 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
         ))),
     }
     .to_bytes();
-    let index = crate::search::vector::VectorIndex::<D>::for_legacy_migration(
+    let index = crate::search::vector::test_support::index::<D>(
         physical_name,
-        DataScope::LegacyUnscoped,
+        definition.dimension() as usize,
     );
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
@@ -244,10 +245,15 @@ async fn populate_legacy_vector<D: crate::search::vector::Distance>(
     let transaction = raw
         .begin(IsolationLevel::SerializableSnapshot)
         .expect("legacy vector population transaction opens");
-    index
-        .insert(&transaction, entity_id, vector)
-        .await
-        .expect("legacy vector inserts");
+    crate::search::vector::test_support::upsert(
+        &index,
+        &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+        entity_id,
+        vector,
+        None,
+    )
+    .await
+    .expect("legacy vector inserts");
     transaction
         .commit()
         .await

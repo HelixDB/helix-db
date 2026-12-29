@@ -34,7 +34,8 @@ pub(crate) struct VectorIndexConfig {
     pub(crate) ef_construction: usize,
     /// Maximum-layer multiplier.
     pub(crate) ml: f32,
-    /// SimHash collision threshold.
+    /// SimHash collision threshold. This field and the three below are part of
+    /// the stored contract; search reads none of them.
     pub(crate) simhash_threshold: usize,
     /// Layer-0 sampling ratio.
     pub(crate) sampling_ratio: f32,
@@ -124,6 +125,55 @@ mod tests {
         assert_eq!(decoded.config.property_name, "embedding");
         assert_eq!(decoded.config.dimension, 3);
         assert_eq!(encode_metadata(&decoded).as_slice(), encoded.as_slice());
+    }
+
+    /// The stored rkyv archives of two metadata values, as lowercase hex
+    /// (little-endian, `usize` archived as four bytes): `metadata()` with no
+    /// entry point, and the same configuration with an entry point, two
+    /// upper layers and nine vectors. The out-of-line string bytes come
+    /// first; the 88-byte root follows with the two string references, the
+    /// nine configuration fields, the entry-point tag and node id,
+    /// `max_layer` and `count`.
+    const GOLDEN_EMPTY_INDEX_ARCHIVE: &str = concat!(
+        "6d657461646174612d636f646563656d62656464696e67008e000000e8ffffff",
+        "89000000eeffffff030000001000000020000000c80000000000003f2b000000",
+        "cdcc4c3f01000000cdcccc3d0000000000000000000000000000000000000000",
+        "00000000000000000000000000000000",
+    );
+    const GOLDEN_POPULATED_INDEX_ARCHIVE: &str = concat!(
+        "6d657461646174612d636f646563656d62656464696e67008e000000e8ffffff",
+        "89000000eeffffff030000001000000020000000c80000000000003f2b000000",
+        "cdcc4c3f01000000cdcccc3d0000000001000000000000002a00000000000000",
+        "02000000000000000900000000000000",
+    );
+
+    #[test]
+    fn metadata_archives_have_frozen_bytes() {
+        let populated = VectorIndexMetadata {
+            entry_point: Some(42),
+            max_layer: 2,
+            count: 9,
+            ..metadata()
+        };
+        let archives = [metadata(), populated.clone()].map(|metadata| {
+            encode_metadata(&metadata)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        });
+        assert_eq!(
+            archives,
+            [GOLDEN_EMPTY_INDEX_ARCHIVE, GOLDEN_POPULATED_INDEX_ARCHIVE]
+        );
+        for metadata in [metadata(), populated] {
+            let decoded = decode_metadata(&encode_metadata(&metadata)).unwrap();
+            assert_eq!(decoded.entry_point, metadata.entry_point);
+            assert_eq!(decoded.max_layer, metadata.max_layer);
+            assert_eq!(decoded.count, metadata.count);
+            assert_eq!(decoded.config.m0, 32);
+            assert_eq!(decoded.config.ef_construction, 200);
+            assert_eq!(decoded.config.simhash_threshold, 43);
+        }
     }
 
     #[test]

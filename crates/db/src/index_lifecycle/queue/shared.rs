@@ -200,6 +200,7 @@ use crate::encoding::v2::keys::IndexEntity;
 use crate::encoding::v2::values::indexes::operation_queue::{
     LatestOperations, QueueFamily, QueuedOperation, QueuedOperationId, MIN_RETAINED_RECORD_LEN,
 };
+use crate::transaction::applied;
 
 use super::backlog::{charged_bytes, OPERATION_OVERHEAD_BYTES};
 use super::QueueTarget;
@@ -968,38 +969,6 @@ impl Drop for SnapshotPin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Settlement(u64);
 
-/// Commits `transaction` and records `queue` the moment the commit applies
-/// (see [`record_applied`]), then waits until it is durable, so searches never
-/// wait for a WAL upload to see an acknowledgement.
-pub(crate) async fn commit_recorded(
-    transaction: slatedb::DbTransaction,
-    queue: CommittingQueue,
-) -> Result<Option<slatedb::WriteHandle>, slatedb::Error> {
-    let applied = transaction
-        .commit_with_options(&crate::transaction::CommitDurability::Applied.write_options())
-        .await;
-    record_applied(queue, &applied);
-    let Some(handle) = applied? else {
-        return Ok(None);
-    };
-    handle.await_durable().await?;
-    Ok(Some(handle))
-}
-
-/// Resolves `queue` from its commit's apply outcome: applied at the handle's
-/// sequence, aborted by a conflict or an empty batch, and unknown otherwise.
-pub(crate) fn record_applied(
-    queue: CommittingQueue,
-    applied: &Result<Option<slatedb::WriteHandle>, slatedb::Error>,
-) {
-    match applied {
-        Ok(Some(handle)) => queue.applied(handle.seqnum()),
-        Ok(None) => queue.aborted(),
-        Err(error) if error.kind() == slatedb::ErrorKind::Transaction => queue.aborted(),
-        Err(_) => queue.uncertain(),
-    }
-}
-
 /// One transaction's queue changes registered as in flight; resolve it with
 /// the commit's outcome. Dropping it unresolved counts as an unknown outcome.
 #[derive(Debug)]
@@ -1114,6 +1083,24 @@ impl CommittingQueue {
         drop(guard);
         self.shared.changes.send_modify(|version| *version += 1);
         self.shared.run(after);
+    }
+}
+
+/// Records the changes the moment the commit applies, so searches never wait
+/// for a WAL upload to see an acknowledgement: applied at the commit's
+/// sequence, aborted when nothing applied, unknown otherwise. A dropped
+/// commit drops it unresolved, which counts as unknown.
+impl applied::Participant for CommittingQueue {
+    fn settling(&self) -> applied::Settling {
+        applied::Settling::Inline
+    }
+
+    async fn resolve(self, outcome: applied::ApplyOutcome) {
+        match outcome {
+            applied::ApplyOutcome::Applied(sequence) => self.applied(sequence),
+            applied::ApplyOutcome::Rejected => self.aborted(),
+            applied::ApplyOutcome::Uncertain => self.uncertain(),
+        }
     }
 }
 

@@ -3,20 +3,25 @@ use std::num::NonZeroU64;
 
 use proptest::prelude::*;
 
-use super::super::NeighborSet;
-use super::super::{free_in_background, SessionGraph, VECTOR_BUILD_SESSION_BACKGROUND_DROP_BYTES};
+use super::super::session::{
+    free_in_background, SessionGraph, VECTOR_BUILD_SESSION_BACKGROUND_DROP_BYTES,
+};
 use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::Euclidean;
-use crate::search::vector::{Connections, Layer0Connections, VectorGenerationIdentity};
+use crate::search::vector::hnsw::neighbor_set::NeighborSet;
+use crate::search::vector::unaligned_vector::UnalignedVector;
+use crate::search::vector::VectorDimension;
+use crate::search::vector::{Connections, VectorGenerationIdentity};
+use crate::vector_model::parameters::Layer0Connections;
 
 type Graph = SharedGraph<Euclidean>;
 type Overlay = MutationOpCache<Euclidean>;
 
 fn item(value: f32) -> Arc<Item<'static, Euclidean>> {
     let values = [value, value];
-    let vector = UnalignedVector::<<Euclidean as Distance>::VectorCodec>::from_slice(&values);
+    let vector = UnalignedVector::from_slice(&values);
     Arc::new(
         Item::<Euclidean> {
             header: Euclidean::new_header(&vector),
@@ -27,9 +32,7 @@ fn item(value: f32) -> Arc<Item<'static, Euclidean>> {
 }
 
 fn overlay() -> Overlay {
-    Overlay::with_degree_limits(8, 4)
-        .expect("fixture degree limits are valid")
-        .into_build_session_cache()
+    Overlay::with_degree_limits(8, 4).expect("fixture degree limits are valid")
 }
 
 fn row(layer: u16, node_id: NodeId) -> NeighborRowId {
@@ -71,6 +74,7 @@ fn state(jobs: usize, window: usize) -> RunState {
 fn run(state: RunState) -> PresearchRun<Euclidean> {
     PresearchRun {
         run: Arc::new(state),
+        seam: VectorSeam::default(),
         workers: Vec::new(),
         changed: Arc::default(),
     }
@@ -81,12 +85,6 @@ fn memo(node_id: NodeId, distance: f32) -> DistanceMemo {
         node_id,
         distances: [((0, 9), distance)].into_iter().collect(),
     }
-}
-
-#[test]
-fn workers_stay_within_what_the_machine_can_spare() {
-    let workers = default_presearch_workers().map_or(0, NonZeroUsize::get);
-    assert!(workers <= PRESEARCH_MAX_WORKERS);
 }
 
 #[test]
@@ -115,7 +113,10 @@ fn only_a_replay_serves_distances_and_only_a_capture_keeps_them() {
     let BeamDistances::Capture(capture) = capture else {
         unreachable!("the fixture captures");
     };
-    let replay = BeamDistances::Replay(capture.memo);
+    let mut replay = BeamDistances::Replay {
+        memo: capture.memo,
+        lookups: [0, 0],
+    };
     assert_eq!(replay.memoized(1, 1), Some(0.5));
     assert_eq!(replay.memoized(0, 1), None, "a hit proves its own layer");
     assert_eq!(
@@ -124,6 +125,8 @@ fn only_a_replay_serves_distances_and_only_a_capture_keeps_them() {
         "a changed node is never shared"
     );
     assert!(!replay.cancelled());
+    assert_eq!(replay.replayed_lookups(), [1, 2], "one served, two lacked");
+    assert_eq!(compute.replayed_lookups(), [0, 0]);
 }
 
 #[test]
@@ -280,6 +283,33 @@ proptest! {
     }
 }
 
+/// Waits until `waiting` blocks at the window's edge, failing if it returns
+/// instead.
+///
+/// A wake-up reaches only a thread parked on the condition variable, so a
+/// woken count of one proves the claim is waiting rather than slow to start;
+/// the woken thread finds the window unchanged and waits again.
+fn wait_until_blocked_at_the_window(
+    state: &RunState,
+    waiting: &std::thread::JoinHandle<Option<usize>>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        assert!(
+            !waiting.is_finished(),
+            "the claim returned instead of waiting"
+        );
+        if state.planner_advanced.notify_all() == 1 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim never waited at the window"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn claims_run_in_order_and_stop_at_the_window() {
     let state = Arc::new(state(5, 2));
@@ -289,8 +319,7 @@ fn claims_run_in_order_and_stop_at_the_window() {
         let state = Arc::clone(&state);
         std::thread::spawn(move || state.claim())
     };
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    assert!(!waiting.is_finished(), "job 2 is past the window");
+    wait_until_blocked_at_the_window(&state, &waiting);
     {
         let mut progress = state.progress.lock();
         progress.planned = 1;
@@ -307,7 +336,7 @@ fn cancelling_releases_a_worker_waiting_at_the_window() {
         let state = Arc::clone(&state);
         std::thread::spawn(move || state.claim())
     };
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait_until_blocked_at_the_window(&state, &waiting);
     state.cancel();
     assert_eq!(waiting.join().unwrap(), None);
     assert_eq!(state.claim(), None, "nothing starts after cancellation");
@@ -329,18 +358,23 @@ async fn the_planner_takes_a_finished_memo_once() {
     assert!(run.take(0).await.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_planner_waits_for_a_running_job() {
-    let run = Arc::new(run(state(1, 1)));
+/// Polled by hand, so "still waiting" is the planner's own answer rather than
+/// a guess after a sleep.
+#[test]
+fn the_planner_waits_for_a_running_job() {
+    let run = run(state(1, 1));
     assert_eq!(run.run.claim(), Some(0));
-    let planner = {
-        let run = Arc::clone(&run);
-        tokio::spawn(async move { run.take(0).await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert!(!planner.is_finished(), "the job is still running");
+    let mut planner = std::pin::pin!(run.take(0));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        planner.as_mut().poll(&mut context).is_pending(),
+        "the job is still running"
+    );
     run.run.finish(0, Some(memo(3, 0.5)));
-    assert_eq!(planner.await.unwrap().map(|memo| memo.node_id()), Some(3));
+    let std::task::Poll::Ready(memo) = planner.as_mut().poll(&mut context) else {
+        panic!("a finished job releases the planner");
+    };
+    assert_eq!(memo.map(|memo| memo.node_id()), Some(3));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -624,8 +658,34 @@ fn a_new_attempt_forgets_its_batch_before_workers_start() {
     assert!(graph.item(0, 2).is_some());
 }
 
+/// A memo serves only the entity it was offered with: one the entity never
+/// replayed leaves with its flush.
+#[tokio::test]
+async fn an_unused_memo_leaves_with_its_entity() {
+    let db = slatedb::Db::open(
+        "presearch-unused-memo",
+        Arc::new(slatedb::object_store::memory::InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let transaction = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
+    let measured = MeasuredVectorTransaction::new(&transaction);
+    let mut session = VectorBuildSession::<Euclidean>::new(NonZeroU64::new(1 << 20).unwrap());
+
+    let staging = session.begin_entity(Some(memo(9, 0.5)));
+    assert!(staging.session.next_memo.is_some());
+    staging
+        .flush(&measured)
+        .unwrap()
+        .enforce_limits(&measured)
+        .unwrap()
+        .admit();
+
+    assert!(session.next_memo.is_none());
+}
+
 #[test]
-fn settling_forgets_rows_the_attempt_changed_and_any_unused_memo() {
+fn settling_forgets_rows_the_attempt_changed() {
     let name = identity("presearch-settle");
     let mut session = VectorBuildSession::<Euclidean>::new(NonZeroU64::new(1 << 20).unwrap());
     let (graph, _) = session.begin_presearch(name.clone(), &nodes(&[]));
@@ -638,10 +698,8 @@ fn settling_forgets_rows_the_attempt_changed_and_any_unused_memo() {
     let (graph, _) = session.begin_presearch(name.clone(), &nodes(&[]));
     drop(graph);
     session.record_entity_changes(&name, 9, [row(0, 1)]);
-    session.offer_distance_memo(Some(memo(9, 0.5)));
     session.settle_presearch(&[], &nodes(&[]), true);
 
-    assert!(session.next_memo.is_none());
     let SessionGraph::Resting { graph, .. } = &session.graph else {
         panic!("the settled graph rests");
     };
@@ -825,7 +883,7 @@ fn prefetch_skips_rows_the_graph_serves() {
         changed_rows: BTreeSet::new(),
     };
     let (mut ranked, mut targets) = (Vec::new(), Vec::new());
-    super::super::select_layer0_neighbor_prefetch_targets(
+    super::super::insert::select_layer0_neighbor_prefetch_targets(
         &[(1, 0.1), (2, 0.2), (3, 0.3)],
         &planner,
         8,

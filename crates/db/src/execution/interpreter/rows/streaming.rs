@@ -84,6 +84,7 @@ impl UnwindCursor {
                 _memory: memory,
             });
         }
+        crate::cooperate::spend(output.len()).await;
         Ok((output.len() > 0).then(|| output.finish()))
     }
 }
