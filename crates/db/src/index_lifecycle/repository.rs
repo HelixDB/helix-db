@@ -791,18 +791,18 @@ fn legacy_vector_physical_id(operation: &IndexOperationRecord) -> u64 {
         IndexElementKind::Node => crate::config::VectorElementType::Node,
         IndexElementKind::Edge => crate::config::VectorElementType::Edge,
     };
-    let physical_name = crate::search::vector_index_name(
+    let physical_name = crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
         element_type,
         operation.identity().label().as_str(),
         operation.identity().property().as_str(),
     );
-    crate::search::vector::index_id_from_name(&physical_name)
+    crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(&physical_name)
 }
 
 fn legacy_vector_cursor_is_valid(
     scope: DataScope,
     operation: &IndexOperationRecord,
-    lane: super::LegacyVectorValidationLane,
+    lane: VectorStorageLane,
     cursor: &[u8],
 ) -> bool {
     let Ok(GraphKey::Data {
@@ -812,14 +812,9 @@ fn legacy_vector_cursor_is_valid(
     else {
         return false;
     };
-    let expected_lane = match lane {
-        super::LegacyVectorValidationLane::Core => VectorStorageLane::Core,
-        super::LegacyVectorValidationLane::Hot => VectorStorageLane::Hot,
-        super::LegacyVectorValidationLane::Layer0 => VectorStorageLane::Layer0,
-    };
     cursor_scope == scope
         && key.index_id() == legacy_vector_physical_id(operation)
-        && key.storage_lane() == expected_lane
+        && key.storage_lane() == lane
         && !matches!(
             key,
             VectorKey::IndexPrefix(_)
@@ -1087,16 +1082,11 @@ pub(crate) async fn load_logical_index_watermark(
 pub(crate) async fn allocate_vector_physical_id(
     transaction: &impl crate::transaction::Mutation,
 ) -> Result<VectorPhysicalIndexId> {
-    let key = global_key(GlobalKey::VectorPhysicalIdWatermark);
     let mut candidate = peek_vector_physical_id(transaction).await?;
     loop {
         let next_id = candidate.checked_next()?;
-        transaction.put(
-            &key,
-            encode_metadata_value(&IndexV2MetadataValue::VectorPhysicalIdWatermark(
-                VectorPhysicalIdWatermark { next_id },
-            )),
-        )?;
+        let (key, value) = vector_physical_watermark_row(next_id);
+        transaction.put(key, value)?;
         if load_legacy_vector_physical_reservation(transaction, candidate)
             .await?
             .is_none()
@@ -1232,16 +1222,14 @@ pub(crate) async fn stage_vector_partition_mapping(
         Some(physical_index_id) => Ok(physical_index_id),
         None => {
             let physical_index_id = allocate_vector_physical_id(transaction).await?;
-            let key = vector_partition_mapping_key(scope, index_id, generation, partition);
-            transaction.put(
-                key,
-                encode_partition_mapping(&VectorPartitionMappingValue {
-                    index_id,
-                    generation,
-                    partition: partition.clone(),
-                    physical_index_id,
-                }),
-            )?;
+            let (key, value) = vector_partition_mapping_row(
+                scope,
+                index_id,
+                generation,
+                partition,
+                physical_index_id,
+            );
+            transaction.put(key, value)?;
             Ok(physical_index_id)
         }
     }
@@ -1281,7 +1269,40 @@ pub(crate) async fn stage_delete_vector_partition_mapping(
     Ok(())
 }
 
-fn vector_partition_mapping_key(
+/// Returns the watermark row an allocation stages when `next_id` is the
+/// next ID it leaves for later allocations.
+pub(crate) fn vector_physical_watermark_row(next_id: VectorPhysicalIndexId) -> (Bytes, Bytes) {
+    (
+        global_key(GlobalKey::VectorPhysicalIdWatermark),
+        encode_metadata_value(&IndexV2MetadataValue::VectorPhysicalIdWatermark(
+            VectorPhysicalIdWatermark { next_id },
+        )),
+    )
+}
+
+/// Returns the mapping row [`stage_vector_partition_mapping`] stages when it
+/// maps `partition` to a newly allocated `physical_index_id`.
+pub(crate) fn vector_partition_mapping_row(
+    scope: DataScope,
+    index_id: IndexId,
+    generation: IndexGenerationId,
+    partition: &VectorTenantPartition,
+    physical_index_id: VectorPhysicalIndexId,
+) -> (Bytes, Bytes) {
+    (
+        vector_partition_mapping_key(scope, index_id, generation, partition),
+        encode_partition_mapping(&VectorPartitionMappingValue {
+            index_id,
+            generation,
+            partition: partition.clone(),
+            physical_index_id,
+        }),
+    )
+}
+
+/// Returns the key of `partition`'s mapping, the row
+/// [`stage_delete_vector_partition_mapping`] deletes.
+pub(crate) fn vector_partition_mapping_key(
     scope: DataScope,
     index_id: IndexId,
     generation: IndexGenerationId,

@@ -20,6 +20,7 @@
 //! moves between namespaces on every operation.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rand::rngs::StdRng;
@@ -32,8 +33,9 @@ use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::test_support;
 use crate::search::vector::{
-    SearchParams, SimHashMode, ValidatedVectorGenerationHandle, VectorIndexConfig,
+    SearchParams, ValidatedVectorGenerationHandle, VectorGenerationIdentity, VectorIndexConfig,
 };
 
 /// Node IDs a workload draws from, so upserts and deletes revisit nodes.
@@ -59,7 +61,8 @@ enum Planner {
     TinySession,
     /// One build session whose budget never evicts.
     LargeSession,
-    /// A cache per operation, as direct index writes plan.
+    /// A session of its own per operation, so nothing is retained between
+    /// entities.
     OneOff,
     /// Fresh inserts only, through one bounded session, as backfill plans.
     Backfill,
@@ -173,7 +176,7 @@ async fn create<D: Distance>(
     name: &str,
     ordinal: u64,
     dimension: usize,
-) -> VectorIndex<D> {
+) -> test_support::TestVectorIndex<D> {
     let identity = VectorGenerationIdentity::try_new(
         DataScope::LegacyUnscoped,
         7 + ordinal,
@@ -185,9 +188,10 @@ async fn create<D: Distance>(
         VectorDimension::try_new(dimension).unwrap(),
     )
     .unwrap();
-    let index = VectorIndex::<D>::from_generation(
-        &ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
-    );
+    let index = test_support::TestVectorIndex::<D>::new(test_support::configured::<D>(
+        ValidatedVectorGenerationHandle::create_current::<D>(identity).unwrap(),
+        |definition| definition.with_m(4)?.with_m0(8)?.with_ef_construction(24),
+    ));
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
         .stage_create(
@@ -218,11 +222,12 @@ async fn digest_state<D: Distance>(
         digest.update(u64::try_from(row.value.len()).unwrap().to_be_bytes());
         digest.update(&row.value);
     }
+    // A beam as wide as the graph reads every node a search can reach, so the
+    // results say what the graph holds, not how the search saves reads.
     let parameters = SearchParams::new(8)
         .unwrap()
-        .with_ef(32)
-        .unwrap()
-        .with_simhash_mode(SimHashMode::Off);
+        .with_ef(usize::try_from(NODES).unwrap())
+        .unwrap();
     for namespace in namespaces {
         for query in &namespace.queries {
             let results = namespace
@@ -286,7 +291,7 @@ fn hex(digest: Sha256) -> String {
 
 /// One namespace of a workload, driven by its own seeded operations.
 struct Namespace<D: Distance> {
-    index: VectorIndex<D>,
+    index: test_support::TestVectorIndex<D>,
     rng: StdRng,
     queries: Vec<Vec<f32>>,
     live: BTreeMap<NodeId, (Vec<f32>, u16)>,
@@ -298,7 +303,7 @@ struct Namespace<D: Distance> {
 /// shared by every namespace.
 async fn run<D: Distance>(dimension: usize, seeds: &[u64], planner: Planner) -> Digests {
     // Planners of one seed share a namespace, so their digests compare.
-    let name = |seed: u64| format!("golden-{}-{seed}", D::name());
+    let name = |seed: u64| format!("golden-{}-{seed}", D::SEMANTICS.metric().as_str());
     let db = slatedb::Db::open(name(seeds[0]), Arc::new(InMemory::new()))
         .await
         .unwrap();
@@ -359,12 +364,11 @@ async fn run<D: Distance>(dimension: usize, seeds: &[u64], planner: Planner) -> 
                             vector,
                             layer,
                         },
-                    ) => index
-                        .stage_upsert_at_layer(&measured, node, &vector, layer)
+                    ) => test_support::upsert(index, &measured, node, &vector, Some(layer))
                         .await
                         .unwrap(),
                     (Planner::OneOff, Operation::Delete(node)) => {
-                        index.stage_delete(&measured, node).await.unwrap();
+                        test_support::delete(index, &measured, node).await.unwrap();
                     }
                     (
                         _,
@@ -455,9 +459,9 @@ const COSINE_SEED_6: &str = "38e1c743ffcc193bce5e0e82da0f1f84bc7a2dfdc1b9f3fb2b6
 const EUCLIDEAN_SEEDS_1_8: &str =
     "a67580db0ee313f1edfe56d2dd8797e2a66aa613db4dca708b1b31f1c489bdd3";
 const EUCLIDEAN_SIMD_SEED_10: &str =
-    "326855cd379e050f84968fe95d52e044f45cb174ab244ef46689a5d973a6ded9";
+    "a21bed8e8f295a7246a73efc0ab808063fe9e8d3be439e47d3d9475868542693";
 const COSINE_SIMD_SEED_12: &str =
-    "23142e1916d18cbb4588b6ffba3def389e288fbe29ea242125c880e20bdc7f22";
+    "953c90851ada1600f03901ef5dbede01ab987967c24485cb78cf1a4b8271aa90";
 
 /// Session cache behavior (hits, misses, evictions, flushes, and retained
 /// footprint after every operation) is pinned too, where it is deterministic:

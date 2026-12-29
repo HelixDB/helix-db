@@ -243,16 +243,12 @@ async fn search_until(
 
 /// Stops the background refresh loop so a scenario controls every refresh.
 async fn stop_background_refresh(db: &HelixDB) {
-    db.inner
-        .caches
-        .vector_memory
-        .refresh_task
-        .lock()
-        .await
-        .take()
-        .expect("the node owns a vector refresh task")
-        .stop()
-        .await;
+    assert_ne!(
+        db.inner.caches.vector_memory.started_tasks().await,
+        crate::search::vector::StartedTasks::None,
+        "the node owns a vector refresh task"
+    );
+    db.inner.caches.vector_memory.stop().await;
 }
 
 /// Runs one manual refresh, retrying only a reader poller race.
@@ -899,10 +895,10 @@ async fn publication_that_reclaims_a_partition_retires_its_cache_store() {
         .vector_cache_registry()
         .resident_guard_for(&source)
         .is_err());
-    assert_eq!(store.estimated_bytes(), 0, "retirement clears the store");
-    assert!(
-        store.get_simhash(id).is_none(),
-        "retirement drops the doc's row"
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "retirement releases the registry's store"
     );
     let (destination, _, _) = only_partition(&writer).await;
     assert_ne!(
@@ -910,10 +906,22 @@ async fn publication_that_reclaims_a_partition_retires_its_cache_store() {
         source.physical_index_id(),
         "only the destination tenant stays mapped"
     );
-    let (_, owns_hydration) = writer.vector_cache_registry().entry_for(&source);
     assert!(
-        owns_hydration,
+        matches!(
+            writer.vector_cache_registry().resident_guard_for(&source),
+            Err(super::registry::VectorCacheReadGuardError::Absent)
+        ),
         "the committed retirement forgets its tombstone"
+    );
+    assert!(
+        writer
+            .vector_cache_registry()
+            .prepare_hydration(
+                &source,
+                super::store::VectorMemoryAdmissionBudget::Unbounded
+            )
+            .is_ok(),
+        "no generation fence keeps the forgotten identity closed"
     );
 
     writer.close().await.expect("writer closes");

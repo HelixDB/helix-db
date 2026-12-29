@@ -13,19 +13,21 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use slatedb::object_store::memory::InMemory;
 use slatedb::IsolationLevel;
 
 use super::*;
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::index_lifecycle::IndexElementKind;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
+use crate::search::vector::hnsw::model::Candidate;
 use crate::search::vector::hnsw::mutation::{
-    FreshVectorBuildProof, MutationOpCache, MutationScratch,
+    InsertQuery, MutationContext, MutationOpCache, MutationScratch,
 };
 use crate::search::vector::storage::VectorRows;
+use crate::search::vector::test_support;
+use crate::search::vector::VectorDimension;
 use crate::search::vector::{
-    self, Candidate, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
+    self, SearchParams, ValidatedVectorGenerationHandle, VectorBuildSession,
     VectorGenerationIdentity,
 };
 
@@ -163,14 +165,7 @@ fn identity(dimension: usize) -> VectorGenerationIdentity {
 fn index<D: Distance>(dimension: usize) -> VectorIndex<D> {
     VectorIndex::from_generation(
         &ValidatedVectorGenerationHandle::create_current::<D>(identity(dimension)).unwrap(),
-    )
-}
-
-async fn database(name: &str) -> Arc<slatedb::Db> {
-    Arc::new(
-        slatedb::Db::open(name, Arc::new(InMemory::new()))
-            .await
-            .unwrap(),
+        Arc::default(),
     )
 }
 
@@ -216,23 +211,9 @@ async fn store_serially<D: Distance>(
 ) {
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    index.stage_create(&measured, config.clone()).await.unwrap();
-    let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
-    for (entity_id, vector, layer) in source {
-        index
-            .stage_known_fresh_at_layer_with_session(
-                &measured,
-                *entity_id,
-                vector,
-                *layer,
-                FreshVectorBuildProof::for_test(),
-                &mut session,
-            )
-            .await
-            .unwrap();
-        session.flush_all(&measured).unwrap();
-        session.admit_entity();
-    }
+    test_support::build_serially(index, &measured, config.clone(), source)
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
 }
 
@@ -256,18 +237,351 @@ fn exact_top(source: &[(NodeId, Vec<f32>, u16)], query: &[f32], k: usize) -> BTr
         .collect()
 }
 
+/// Nodes in the narrow-beam recall gate's index.
+const RECALL_GATE_NODES: usize = 1_000;
+/// Components of each recall gate vector.
+const RECALL_GATE_DIMENSION: usize = 16;
+/// Cluster centers the recall gate's vectors gather around.
+const RECALL_GATE_CLUSTERS: usize = 20;
+/// Largest distance of any component from its cluster center's.
+const RECALL_GATE_SPREAD: f32 = 0.15;
+/// Queries the recall gate averages over.
+const RECALL_GATE_QUERIES: usize = 100;
+/// Neighbors each recall gate query asks for, and the search beam.
+const RECALL_GATE_K: usize = 10;
+/// Lowest mean recall@10 the gate accepts for any metric. The serial build
+/// measured 0.999 (cosine), 0.999 (Euclidean) and 0.994 (Manhattan) on
+/// 2026-12-18; the build and search are deterministic, so these repeat.
+const RECALL_GATE_FLOOR: f64 = 0.98;
+
+/// Clustered source for the recall gate: `count` vectors, each component
+/// within [`RECALL_GATE_SPREAD`] of one of [`RECALL_GATE_CLUSTERS`] fixed
+/// centers, with entity IDs `10, 20, ..` and layers drawn as the lifecycle
+/// draws them. `seed` picks the points; the centers never change.
+fn clustered_source(seed: u64, count: usize, ml: f32) -> Vec<(NodeId, Vec<f32>, u16)> {
+    let mut centers = StdRng::seed_from_u64(1);
+    let centers = (0..RECALL_GATE_CLUSTERS)
+        .map(|_| {
+            (0..RECALL_GATE_DIMENSION)
+                .map(|_| centers.random_range(-1.0_f32..1.0))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut rng = StdRng::seed_from_u64(seed);
+    (0..count)
+        .map(|position| {
+            let center = &centers[rng.random_range(0..RECALL_GATE_CLUSTERS)];
+            let vector = center
+                .iter()
+                .map(|component| {
+                    component + rng.random_range(-RECALL_GATE_SPREAD..RECALL_GATE_SPREAD)
+                })
+                .collect();
+            let layer = vector::select_layer(ml, &mut rng);
+            ((position as NodeId + 1) * 10, vector, layer)
+        })
+        .collect()
+}
+
+/// Exact distance of `metric` between two vectors, in f64.
+fn exact_distance(metric: vector::VectorDistanceMetric, left: &[f32], right: &[f32]) -> f64 {
+    let pairs = left
+        .iter()
+        .zip(right)
+        .map(|(left, right)| (f64::from(*left), f64::from(*right)));
+    match metric {
+        vector::VectorDistanceMetric::Cosine => {
+            let (dot, left_norm, right_norm) = pairs.fold(
+                (0.0, 0.0, 0.0),
+                |(dot, left_norm, right_norm), (left, right)| {
+                    (
+                        dot + left * right,
+                        left_norm + left * left,
+                        right_norm + right * right,
+                    )
+                },
+            );
+            1.0 - dot / (left_norm.sqrt() * right_norm.sqrt())
+        }
+        vector::VectorDistanceMetric::Euclidean => {
+            pairs.map(|(left, right)| (left - right).powi(2)).sum()
+        }
+        vector::VectorDistanceMetric::Manhattan => {
+            pairs.map(|(left, right)| (left - right).abs()).sum()
+        }
+    }
+}
+
+/// Mean recall@10 of a serial build of the clustered source under metric
+/// `D`, searched with a beam of 10, against an exact scan in f64.
+async fn narrow_beam_recall<D: Distance>() -> f64 {
+    let config = config(RECALL_GATE_DIMENSION, 8);
+    let source = clustered_source(7, RECALL_GATE_NODES, config.ml);
+    let index = index::<D>(RECALL_GATE_DIMENSION);
+    let config = VectorIndexConfig {
+        index_name: index.name().to_string(),
+        ..config
+    };
+    let db = test_support::test_inner_db("serial-recall-gate").await;
+    store_serially(&db, &index, &source, &config).await;
+    let searchable = test_support::TestVectorIndex::<D>::new(test_support::configured_like::<D>(
+        ValidatedVectorGenerationHandle::create_current::<D>(identity(RECALL_GATE_DIMENSION))
+            .unwrap(),
+        &config,
+    ));
+    let params = SearchParams::new(RECALL_GATE_K)
+        .unwrap()
+        .with_ef(RECALL_GATE_K)
+        .unwrap();
+    let metric = D::SEMANTICS.metric();
+    let mut found = 0_usize;
+    for (_, query, _) in clustered_source(8, RECALL_GATE_QUERIES, config.ml) {
+        let mut ranked = source
+            .iter()
+            .map(|(entity_id, vector, _)| (exact_distance(metric, &query, vector), *entity_id))
+            .collect::<Vec<_>>();
+        ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+        let exact = ranked[..RECALL_GATE_K]
+            .iter()
+            .map(|(_, entity_id)| *entity_id)
+            .collect::<BTreeSet<_>>();
+        found += searchable
+            .search(db.as_ref(), &query, &params)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|result| exact.contains(&result.entity_id()))
+            .count();
+    }
+    found as f64 / (RECALL_GATE_QUERIES * RECALL_GATE_K) as f64
+}
+
+/// The PR-sized graph-quality gate: a serial build keeps recall@10 under a
+/// beam of 10 for every metric.
+///
+/// A beam as wide as public search's (at least 100) reaches nearly every
+/// node of an index this size, so it finds the answer however poor the
+/// links are. A beam of `k` follows the links, and the clustered source
+/// needs diverse ones: links that only reach a node's own cluster strand the
+/// walk. Measured with neighbor selection made worse on 2026-12-18, each
+/// variant falls below the floor for at least one metric: nearest-only
+/// links (0.84 to 0.87), a quarter of the links (0.84 to 0.96), half of the
+/// links (0.947 cosine, 0.954 Manhattan).
+#[tokio::test(flavor = "multi_thread")]
+async fn serial_build_keeps_recall_under_a_narrow_beam() {
+    let started = std::time::Instant::now();
+    let (cosine, euclidean, manhattan) = tokio::join!(
+        tokio::spawn(narrow_beam_recall::<Cosine>()),
+        tokio::spawn(narrow_beam_recall::<Euclidean>()),
+        tokio::spawn(narrow_beam_recall::<Manhattan>()),
+    );
+    let recalls = [
+        ("cosine", cosine.unwrap()),
+        ("euclidean", euclidean.unwrap()),
+        ("manhattan", manhattan.unwrap()),
+    ];
+    eprintln!(
+        "serial_recall_gate recall_at_10={recalls:?} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let failures = recalls
+        .iter()
+        .filter(|(_, recall)| *recall < RECALL_GATE_FLOOR)
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "recall@{RECALL_GATE_K} below {RECALL_GATE_FLOOR}: {failures:?}"
+    );
+}
+
+/// Vectors a cosine recall gate stores and the queries it asks.
+struct CosineGate {
+    stored: Vec<Vec<f32>>,
+    queries: Vec<Vec<f32>>,
+}
+
+impl CosineGate {
+    /// 2,000 vectors and 200 queries of 32 components: uniform noise times
+    /// `spread`, around one of 20 centers when `clustered` and around zero
+    /// otherwise.
+    fn even(clustered: bool, spread: f32) -> Self {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut uniform = |count: usize| -> Vec<Vec<f32>> {
+            (0..count)
+                .map(|_| (0..32).map(|_| rng.random_range(-1.0_f32..1.0)).collect())
+                .collect()
+        };
+        let centers = match clustered {
+            true => uniform(20),
+            false => vec![vec![0.0; 32]],
+        };
+        let mut stored = uniform(2_200)
+            .into_iter()
+            .enumerate()
+            .map(|(point, noise)| {
+                centers[point % centers.len()]
+                    .iter()
+                    .zip(noise)
+                    .map(|(center, noise)| center + spread * noise)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let queries = stored.split_off(2_000);
+        Self { stored, queries }
+    }
+
+    /// 800 vectors of 64 components in up to 11 groups, from near copies to
+    /// loose clouds and from most of the vectors to a handful, and one query
+    /// beside each group.
+    fn uneven(seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut near = |center: &[f32], spread: f32| -> Vec<f32> {
+            let noise = center
+                .iter()
+                .map(|_| rng.random_range(-1.0_f32..1.0))
+                .collect::<Vec<_>>();
+            let length = noise.iter().map(|value| value * value).sum::<f32>().sqrt();
+            center
+                .iter()
+                .zip(noise)
+                .map(|(center, noise)| center + spread * noise / length)
+                .collect()
+        };
+        let mut shape = StdRng::seed_from_u64(!seed);
+        let groups = (0..shape.random_range(2..12))
+            .map(|_| {
+                let spread = [0.001, 0.01, 0.1, 0.5, 1.5][shape.random_range(0..5)];
+                let weight = shape.random_range(0.0_f64..1.0).powi(4) + 0.002;
+                (near(&[0.0; 64], 1.0), spread, weight)
+            })
+            .collect::<Vec<_>>();
+        let total = groups.iter().map(|(.., weight)| weight).sum::<f64>();
+        let stored = (0..800)
+            .map(|_| {
+                let mut draw = shape.random_range(0.0..total);
+                let (center, spread, _) = groups
+                    .iter()
+                    .find(|(.., weight)| {
+                        draw -= weight;
+                        draw < 0.0
+                    })
+                    .unwrap_or(&groups[0]);
+                near(center, *spread)
+            })
+            .collect();
+        let queries = groups
+            .iter()
+            .map(|(center, spread, _)| {
+                let member = near(center, *spread);
+                near(&member, 0.2)
+            })
+            .collect();
+        Self { stored, queries }
+    }
+
+    /// Mean recall@10 of searches with a beam of `ef` over a one-thread build,
+    /// against an exact scan. The build and the search are deterministic, so
+    /// the result repeats.
+    async fn recall(self, m: usize, ef: usize) -> f64 {
+        let dimension = self.queries[0].len();
+        let config = config(dimension, m);
+        let mut layers = StdRng::seed_from_u64(5);
+        let source = self
+            .stored
+            .into_iter()
+            .zip(1..)
+            .map(|(vector, node)| (node, vector, vector::select_layer(config.ml, &mut layers)))
+            .collect::<Vec<_>>();
+        let index = index::<Cosine>(dimension);
+        let config = VectorIndexConfig {
+            index_name: index.name().to_string(),
+            ..config
+        };
+        let db = test_support::test_inner_db("cosine-recall-gate").await;
+        let graph = built::<Cosine>(&source, &config, ONE_THREAD);
+        store(&db, &index, &graph, &source, &config).await;
+        let searchable =
+            test_support::TestVectorIndex::<Cosine>::new(test_support::configured_like::<Cosine>(
+                ValidatedVectorGenerationHandle::create_current::<Cosine>(identity(dimension))
+                    .unwrap(),
+                &config,
+            ));
+        let params = SearchParams::new(10).unwrap().with_ef(ef).unwrap();
+        let mut found = 0;
+        for query in &self.queries {
+            let mut ranked = source
+                .iter()
+                .map(|(node, vector, _)| {
+                    let metric = vector::VectorDistanceMetric::Cosine;
+                    (exact_distance(metric, query, vector), *node)
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+            let results = searchable
+                .search(db.as_ref(), query, &params)
+                .await
+                .unwrap();
+            found += ranked[..10]
+                .iter()
+                .filter(|(_, node)| results.iter().any(|result| result.entity_id() == *node))
+                .count();
+        }
+        found as f64 / (self.queries.len() * 10) as f64
+    }
+}
+
+/// The PR-sized search-quality gate: what a cosine search leaves unread does
+/// not cost it the answer, in clustered data and in data without structure,
+/// where every neighbor looks alike.
+///
+/// Beams are narrow because a default one reads most of an index this size.
+/// The search measures 0.970 clustered and 0.880 without structure; the
+/// floors leave room for a kernel's rounding.
+#[tokio::test(flavor = "multi_thread")]
+async fn cosine_search_keeps_recall_on_easy_and_hard_data() {
+    let (clustered, hard) = tokio::join!(
+        tokio::spawn(CosineGate::even(true, 0.8).recall(8, 10)),
+        tokio::spawn(CosineGate::even(false, 1.0).recall(8, 20)),
+    );
+    let (clustered, hard) = (clustered.unwrap(), hard.unwrap());
+    eprintln!("cosine_recall_gate clustered={clustered} hard={hard}");
+    assert!(clustered >= 0.95, "clustered recall@10 {clustered}");
+    assert!(hard >= 0.86, "recall@10 without structure {hard}");
+}
+
+/// Groups that differ widely in size and tightness: what a query learns from
+/// the group it lands in must not make it skip the way to the next one.
+///
+/// On these mixtures a cut that judges every neighbor, however unlike the
+/// vectors it learned from, finds 0.84 of the answers. The search finds all.
+#[tokio::test(flavor = "multi_thread")]
+async fn cosine_search_reaches_every_group_of_an_uneven_mixture() {
+    let seeds = [27, 28, 115, 143, 146, 213, 296, 396_u64];
+    let mut searches = tokio::task::JoinSet::new();
+    for seed in seeds {
+        searches.spawn(CosineGate::uneven(seed).recall(16, 100));
+    }
+    let recalls = searches.join_all().await;
+    let mean = recalls.iter().sum::<f64>() / recalls.len() as f64;
+    eprintln!("cosine_uneven_gate mean={mean} recalls={recalls:?}");
+    assert!(mean >= 0.97, "mean recall@10 {mean}: {recalls:?}");
+}
+
 proptest! {
-    /// The ordinal selection keeps exactly the nodes the serial selection keeps.
+    /// The ordinal selection keeps exactly the nodes the serial selection
+    /// keeps, among them `copies` copies of the reference.
     #[test]
     fn diverse_selection_matches_the_serial_selection(
-        points in prop::collection::vec((-8_i8..8, -8_i8..8), 1..40),
+        mut points in prop::collection::vec((-8_i8..8, -8_i8..8), 1..40),
+        copies in 0_usize..12,
         degree in 1_usize..12,
     ) {
+        points.extend(vec![points[0]; copies]);
         let items = points
             .iter()
             .map(|(x, y)| {
                 let point = [f32::from(*x), f32::from(*y)];
-                let vector = UnalignedVector::<f32>::from_slice(&point);
+                let vector = UnalignedVector::from_slice(&point);
                 Item::<Euclidean> {
                     header: Euclidean::new_header(&vector),
                     vector: Cow::Owned(vector.into_owned()),
@@ -286,7 +600,7 @@ proptest! {
             .iter()
             .map(|(distance, node)| Candidate::try_new(NodeId::from(*node), distance.get()).unwrap())
             .collect::<Vec<_>>();
-        let serial = vector::select_diverse(
+        let serial = vector::hnsw::neighbor_set::select_diverse(
             reference,
             candidates
                 .iter()
@@ -297,6 +611,7 @@ proptest! {
 
         let mut selected = vec![u32::MAX];
         select_diverse(
+            0,
             &scored,
             degree,
             |left, right| {
@@ -323,8 +638,8 @@ enum Ties {
     None,
     /// Every vector twice: the two copies tie at every distance, so only
     /// source order ranks them, in the searches and in the selection. (Many
-    /// copies of one point would not compare: the serial build leaves the
-    /// later ones without a link, which the bulk build mends.)
+    /// copies of one point would not compare: full rows would drop links that
+    /// the serial build keeps.)
     Pairs,
     /// A square lattice searched with a narrow beam: most distances repeat,
     /// so the beam is full of ties at the distance where it stops. No two
@@ -366,9 +681,9 @@ async fn assert_one_thread_build_stores_the_serial_build_rows<D: Distance>() {
             ..config
         };
 
-        let serial = database("bulk-graph-serial").await;
+        let serial = test_support::test_inner_db("bulk-graph-serial").await;
         store_serially(&serial, &index, &source, &config).await;
-        let bulk = database("bulk-graph-one-thread").await;
+        let bulk = test_support::test_inner_db("bulk-graph-one-thread").await;
         let graph = built::<D>(&source, &config, ONE_THREAD);
         assert_graph_contract(&graph);
         store(&bulk, &index, &graph, &source, &config).await;
@@ -379,15 +694,20 @@ async fn assert_one_thread_build_stores_the_serial_build_rows<D: Distance>() {
             serial.keys().collect::<Vec<_>>(),
             bulk.keys().collect::<Vec<_>>(),
             "{} seed {seed}: same row keys",
-            D::name()
+            D::SEMANTICS.metric().as_str()
         );
-        assert!(serial == bulk, "{} seed {seed}: same row values", D::name());
+        assert!(
+            serial == bulk,
+            "{} seed {seed}: same row values",
+            D::SEMANTICS.metric().as_str()
+        );
     }
 }
 
 /// Built on one thread, the bulk path applies the serial insert's rules in the
 /// serial order under every full-precision metric, each with its own vector
-/// header and score.
+/// header and score. No full row of these sources drops a node's last link,
+/// which only the serial build keeps in place.
 #[tokio::test]
 async fn one_thread_build_stores_the_serial_build_rows() {
     assert_one_thread_build_stores_the_serial_build_rows::<Euclidean>().await;
@@ -411,9 +731,9 @@ async fn concurrent_build_is_symmetric_linked_and_searchable() {
     let graph = built::<Euclidean>(&source, &config, THREADS);
     assert_graph_contract(&graph);
 
-    let bulk = database("bulk-graph-concurrent").await;
+    let bulk = test_support::test_inner_db("bulk-graph-concurrent").await;
     store(&bulk, &index, &graph, &source, &config).await;
-    let serial = database("bulk-graph-concurrent-serial").await;
+    let serial = test_support::test_inner_db("bulk-graph-concurrent-serial").await;
     store_serially(&serial, &index, &source, &config).await;
 
     let metadata = index.get_metadata(bulk.as_ref()).await.unwrap().unwrap();
@@ -453,11 +773,18 @@ async fn concurrent_build_is_symmetric_linked_and_searchable() {
 
     let queries = self::source(8, 200, dimension, config.ml);
     let params = SearchParams::new(10).unwrap();
+    let searchable = test_support::TestVectorIndex::<Euclidean>::new(
+        test_support::configured_like::<Euclidean>(
+            ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
+                .unwrap(),
+            &config,
+        ),
+    );
     let mut found = [0_usize; 2];
     for (_, query, _) in &queries {
         let exact = exact_top(&source, query, 10);
         for (database, found) in [&bulk, &serial].into_iter().zip(found.iter_mut()) {
-            *found += index
+            *found += searchable
                 .search(database.as_ref(), query, &params)
                 .await
                 .unwrap()
@@ -615,11 +942,11 @@ async fn a_serial_beam_enters_each_entry_point_once() {
         index_name: index.name().to_string(),
         ..config
     };
-    let db = database("bulk-graph-serial-beam-starts").await;
+    let db = test_support::test_inner_db("bulk-graph-serial-beam-starts").await;
     store_serially(&db, &index, &source, &config).await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
-    let origin = UnalignedVector::<f32>::from_slice(&[0.0, 0.0]);
+    let origin = UnalignedVector::from_slice(&[0.0, 0.0]);
     let query = Item::<Euclidean> {
         header: Euclidean::new_header(&origin),
         vector: Cow::Owned(origin.into_owned()),
@@ -635,14 +962,18 @@ async fn a_serial_beam_enters_each_entry_point_once() {
             .unwrap();
             index
                 .search_layer_beam(
-                    measured,
-                    query,
+                    &mut MutationContext {
+                        txn: measured,
+                        cache: &mut cache,
+                        scratch: &mut MutationScratch::default(),
+                    },
+                    InsertQuery {
+                        node_id: 10,
+                        item: query,
+                    },
                     &entry_points,
                     0,
                     ef,
-                    10,
-                    &mut cache,
-                    &mut MutationScratch::default(),
                 )
                 .await
                 .unwrap()
@@ -725,22 +1056,23 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
         ..config
     };
     let graph = built::<Euclidean>(&source, &config, ONE_THREAD);
-    let bulk = database("bulk-graph-filament").await;
+    let bulk = test_support::test_inner_db("bulk-graph-filament").await;
     store(&bulk, &index, &graph, &source, &config).await;
-    let serial = database("bulk-graph-filament-serial").await;
+    let serial = test_support::test_inner_db("bulk-graph-filament-serial").await;
     store_serially(&serial, &index, &source, &config).await;
     assert!(
         committed_rows(&bulk).await == committed_rows(&serial).await,
         "a one-thread bulk build stores the serial build's rows"
     );
 
-    let params = SearchParams::new(1)
-        .unwrap()
-        .with_ef(source.len())
-        .unwrap()
-        .with_simhash_mode(vector::SimHashMode::Off)
-        .with_pre_simhash_sampling_ratio(1.0)
-        .unwrap();
+    let params = SearchParams::new(1).unwrap().with_ef(source.len()).unwrap();
+    let searchable = test_support::TestVectorIndex::<Euclidean>::new(
+        test_support::configured_like::<Euclidean>(
+            ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
+                .unwrap(),
+            &config,
+        ),
+    );
     for (name, db) in [("bulk", &bulk), ("serial", &serial)] {
         let rows = VectorRows::new(db.as_ref(), index.row_keyspace());
         let entry = rows.metadata().await.unwrap().unwrap().entry_point.unwrap();
@@ -761,7 +1093,10 @@ async fn clusters_joined_by_a_filament_stay_linked_and_every_node_is_found() {
 
         let mut missed = Vec::new();
         for (entity, vector, _) in &source {
-            let results = index.search(db.as_ref(), vector, &params).await.unwrap();
+            let results = searchable
+                .search(db.as_ref(), vector, &params)
+                .await
+                .unwrap();
             if results.first().map(|result| result.entity_id()) != Some(*entity) {
                 missed.push(*entity);
             }
@@ -801,7 +1136,7 @@ async fn link_changes_restage_stored_rows_to_the_unlinked_graph() {
 
     // As pass 3 does: nodes are visited in source order and either stored or
     // unlinked, and a change is restaged only for a source already stored.
-    let restaged = database("bulk-graph-restaged").await;
+    let restaged = test_support::test_inner_db("bulk-graph-restaged").await;
     for node in 0..graph.len() as u32 {
         let transaction = restaged.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&transaction);
@@ -848,7 +1183,7 @@ async fn link_changes_restage_stored_rows_to_the_unlinked_graph() {
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let direct = database("bulk-graph-direct").await;
+    let direct = test_support::test_inner_db("bulk-graph-direct").await;
     store(&direct, &index, &graph, &source, &config).await;
     assert!(committed_rows(&restaged).await == committed_rows(&direct).await);
     assert_eq!(graph.linked_len(), 400 - unlinked);
@@ -1085,8 +1420,8 @@ fn a_layer_0_insert_starts_from_a_layer_1_beam_from_the_entry() {
         .descend(
             &graph.vectors.item(5),
             5,
-            0,
-            entry,
+            InsertDescent::new(0, entry.layer),
+            entry.node,
             &mut seeds,
             &mut Scratch::default(),
         )
@@ -1399,7 +1734,7 @@ async fn staging_rejects_a_vector_of_another_dimension() {
     let source = source(1, 5, 3, config.ml);
     let graph = built::<Euclidean>(&source, &config, ONE_THREAD);
     let index = index::<Euclidean>(3);
-    let db = database("bulk-graph-dimension").await;
+    let db = test_support::test_inner_db("bulk-graph-dimension").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     assert!(index
@@ -1420,7 +1755,7 @@ async fn an_emptied_graph_stages_no_metadata() {
     graph.unlink(0, &mut changes).unwrap();
     graph.unlink(1, &mut changes).unwrap();
     let index = index::<Euclidean>(3);
-    let db = database("bulk-graph-emptied").await;
+    let db = test_support::test_inner_db("bulk-graph-emptied").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     index
@@ -1562,24 +1897,22 @@ async fn write_serially<D: Distance>(
     let measured = MeasuredVectorTransaction::new(&transaction);
     let mut session = VectorBuildSession::new(NonZeroU64::new(1 << 26).unwrap());
     for write in writes {
+        let mut staging = session.begin_entity(None);
         match write {
-            SerialWrite::Upsert(entity, vector, layer) => index
-                .stage_upsert_at_layer_with_session(
-                    &measured,
-                    *entity,
-                    vector,
-                    *layer,
-                    &mut session,
-                )
+            SerialWrite::Upsert(entity, vector, layer) => staging
+                .upsert_at_layer(index, &measured, *entity, vector, *layer)
                 .await
                 .unwrap(),
-            SerialWrite::Delete(entity) => index
-                .stage_delete_with_build_session(&measured, *entity, &mut session)
-                .await
-                .unwrap(),
+            SerialWrite::Delete(entity) => {
+                staging.delete(index, &measured, *entity).await.unwrap();
+            }
         }
-        session.flush_all(&measured).unwrap();
-        session.admit_entity();
+        staging
+            .flush(&measured)
+            .unwrap()
+            .enforce_limits(&measured)
+            .unwrap()
+            .admit();
     }
     transaction.commit().await.unwrap();
 }
@@ -1587,7 +1920,7 @@ async fn write_serially<D: Distance>(
 /// Entities of `live` a search for their own vector returns among ten.
 async fn found_by_own_vector<D: Distance>(
     db: &slatedb::Db,
-    index: &VectorIndex<D>,
+    index: &test_support::TestVectorIndex<D>,
     live: &Live,
 ) -> usize {
     let params = SearchParams::new(10).unwrap();
@@ -1629,9 +1962,9 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     };
     let graph = built::<Euclidean>(&source, &config, THREADS);
     assert_graph_contract(&graph);
-    let bulk = database("bulk-graph-host").await;
+    let bulk = test_support::test_inner_db("bulk-graph-host").await;
     store(&bulk, &index, &graph, &source, &config).await;
-    let serial = database("bulk-graph-host-serial").await;
+    let serial = test_support::test_inner_db("bulk-graph-host-serial").await;
     store_serially(&serial, &index, &source, &config).await;
 
     let mut live = source
@@ -1700,12 +2033,19 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     let gone = gone.into_iter().collect::<Vec<_>>();
     assert!(deleted.len() > 400 && gone.len() < deleted.len());
 
+    let searchable = test_support::TestVectorIndex::<Euclidean>::new(
+        test_support::configured_like::<Euclidean>(
+            ValidatedVectorGenerationHandle::create_current::<Euclidean>(identity(dimension))
+                .unwrap(),
+            &config,
+        ),
+    );
     let mut found = [0_usize; 2];
     for (database, found) in [&bulk, &serial].into_iter().zip(found.iter_mut()) {
         write_serially(database, &index, &writes).await;
         assert_stored_graph_contract(database, &index, &config, &live, &gone, Links::Repaired)
             .await;
-        *found = found_by_own_vector(database, &index, &live).await;
+        *found = found_by_own_vector(database, &searchable, &live).await;
     }
     let [bulk_found, serial_found] = found;
     assert!(

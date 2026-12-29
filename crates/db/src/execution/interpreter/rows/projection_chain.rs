@@ -323,6 +323,8 @@ impl ExecutionContext<'_> {
                 move |(mut batches, mut stages, mut stack, memory, mut input_started)| async move {
                     'input: loop {
                         self.check_execution_deadline()?;
+                        // The stages spend for the rows they work through.
+                        tokio::task::consume_budget().await;
                         // Continuation stages strictly increase up the stack.
                         // Rows pending below an exhausted proven window can only
                         // die there, and the proof admits only stages that cannot

@@ -37,6 +37,7 @@ mod unwind;
 mod values;
 mod where_windows;
 mod write_batching;
+mod yielding;
 
 #[tokio::test]
 async fn cancellation_at_execution_checkpoints_rolls_back_rows() {

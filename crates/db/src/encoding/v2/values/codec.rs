@@ -13,19 +13,21 @@ use crate::encoding::error::EncodingError;
 use crate::encoding::indexes::range::RangeIndexDirection as StorageRangeIndexDirection;
 use crate::encoding::v2::keys::scope::{DataScope, TenantId};
 use crate::encoding::v2::keys::{CanonicalSecondaryValue, SecondaryEntryLane};
+use crate::encoding::v2::values::indexes::vector::{
+    ActiveScoreSemantic, ActiveVectorCodec, CosineNormPolicyId,
+};
 use crate::index_lifecycle::work::{BlobRef, SplitPruning, SplitRef, SPLIT_PRUNING_BLOOM_WORDS};
 use crate::index_lifecycle::{
-    ActiveVectorCodecV2, ClaimSequence, CosineNormPolicyV2, IndexComponent, IndexCursor,
-    IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, IndexIdentity,
-    IndexIdentityFamily, IndexOperationBlocker, IndexOperationId, IndexOperationRevision,
-    IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration, SubstringSource,
-    TextLogicalVersion, TextManifestRevision, TextPartition, ValidatedDynamicIndexDefinition,
-    ValidatedSecondaryIndexDefinition, ValidatedSubstringIndexDefinition,
-    ValidatedTextIndexDefinition, ValidatedVectorIndexDefinition, VectorGenerationDescriptor,
-    VectorPhysicalIndexId, VectorPhysicalLayout, VectorRoutingLayoutV2, VectorScoreSemanticV2,
-    WriterEpoch,
+    ClaimSequence, IndexComponent, IndexCursor, IndexElementKind, IndexEntityId, IndexGenerationId,
+    IndexId, IndexIdentity, IndexIdentityFamily, IndexOperationBlocker, IndexOperationId,
+    IndexOperationRevision, IndexRevision, OperationClaim, OperationCounters, PhysicalGeneration,
+    SubstringSource, TextLogicalVersion, TextManifestRevision, TextPartition,
+    ValidatedDynamicIndexDefinition, ValidatedSecondaryIndexDefinition,
+    ValidatedSubstringIndexDefinition, ValidatedTextIndexDefinition,
+    ValidatedVectorIndexDefinition, VectorGenerationDescriptor, VectorPhysicalIndexId,
+    VectorPhysicalLayout, VectorRoutingLayoutV2, WriterEpoch,
 };
-use crate::search::vector::VectorDistanceMetric;
+use crate::vector_model::VectorDistanceMetric;
 
 pub(super) const ENCODING_TYPE_LEN: usize = core::mem::size_of::<u8>();
 pub(super) const U8_LEN: usize = core::mem::size_of::<u8>();
@@ -397,7 +399,7 @@ pub(super) fn put_definition(
             );
             encoder.put_u32(definition.dimension());
             put_metric(encoder, definition.metric());
-            encoder.put_u8(definition.codec() as u8);
+            encoder.put_u8(vector_codec_byte(definition.codec()));
             encoder.put_u32(definition.m());
             encoder.put_u32(definition.m0());
             encoder.put_u32(definition.ef_construction());
@@ -479,11 +481,12 @@ pub(super) fn take_definition(
             })?;
             let dimension = decoder.take_u32()?;
             let metric = take_metric(decoder)?;
-            if decoder.take_u8()? != ActiveVectorCodecV2::F32V1 as u8 {
+            // The definition constructor builds this codec only.
+            let Some(ActiveVectorCodec::F32V1) = vector_codec_from_byte(decoder.take_u8()?) else {
                 return Err(EncodingError::Custom(
                     "unsupported V2 production vector codec".to_string(),
                 ));
-            }
+            };
             let definition = ValidatedVectorIndexDefinition::try_new(
                 element_kind,
                 label,
@@ -614,15 +617,39 @@ pub(super) fn take_physical_generation(
     }
 }
 
+/// Stored vector codec byte, in definitions and generation descriptors: 0x01
+/// is the `f32` payload codec.
+const fn vector_codec_byte(codec: ActiveVectorCodec) -> u8 {
+    match codec {
+        ActiveVectorCodec::F32V1 => 0x01,
+    }
+}
+
+const fn vector_codec_from_byte(byte: u8) -> Option<ActiveVectorCodec> {
+    match byte {
+        0x01 => Some(ActiveVectorCodec::F32V1),
+        _ => None,
+    }
+}
+
+/// Writes `dimension metric codec score cosine_norm`. The score and norm
+/// bytes are written here and read back in [`take_vector_descriptor`].
 fn put_vector_descriptor_semantics(
     encoder: &mut ValueEncoder,
     descriptor: VectorGenerationDescriptor,
 ) {
     encoder.put_u32(descriptor.dimension());
     put_metric(encoder, descriptor.metric());
-    encoder.put_u8(descriptor.codec() as u8);
-    encoder.put_u8(descriptor.score_semantic() as u8);
-    encoder.put_u8(descriptor.cosine_norm_policy() as u8);
+    encoder.put_u8(vector_codec_byte(descriptor.codec()));
+    encoder.put_u8(match descriptor.score_semantic() {
+        ActiveScoreSemantic::CosineHalfF32V1 => 0x01,
+        ActiveScoreSemantic::SquaredEuclideanF32V1 => 0x02,
+        ActiveScoreSemantic::ManhattanF32V1 => 0x03,
+    });
+    encoder.put_u8(match descriptor.cosine_norm_policy() {
+        CosineNormPolicyId::NotApplicable => 0x00,
+        CosineNormPolicyId::RejectZeroScaledL2V1 => 0x01,
+    });
 }
 
 fn take_vector_descriptor(
@@ -631,19 +658,19 @@ fn take_vector_descriptor(
 ) -> Result<VectorGenerationDescriptor, EncodingError> {
     let dimension = decoder.take_u32()?;
     let metric = take_metric(decoder)?;
-    let codec = match decoder.take_u8()? {
-        0x01 => ActiveVectorCodecV2::F32V1,
-        unknown => return Err(unknown_discriminant("active vector codec", unknown)),
+    let codec = decoder.take_u8()?;
+    let Some(codec) = vector_codec_from_byte(codec) else {
+        return Err(unknown_discriminant("active vector codec", codec));
     };
     let score = match decoder.take_u8()? {
-        0x01 => VectorScoreSemanticV2::CosineHalfF32V1,
-        0x02 => VectorScoreSemanticV2::SquaredEuclideanF32V1,
-        0x03 => VectorScoreSemanticV2::ManhattanF32V1,
+        0x01 => ActiveScoreSemantic::CosineHalfF32V1,
+        0x02 => ActiveScoreSemantic::SquaredEuclideanF32V1,
+        0x03 => ActiveScoreSemantic::ManhattanF32V1,
         unknown => return Err(unknown_discriminant("vector score semantic", unknown)),
     };
     let norm = match decoder.take_u8()? {
-        0x00 => CosineNormPolicyV2::NotApplicable,
-        0x01 => CosineNormPolicyV2::RejectZeroScaledL2V1,
+        0x00 => CosineNormPolicyId::NotApplicable,
+        0x01 => CosineNormPolicyId::RejectZeroScaledL2V1,
         unknown => return Err(unknown_discriminant("cosine norm policy", unknown)),
     };
     VectorGenerationDescriptor::try_new_with_routing(
@@ -657,14 +684,35 @@ fn take_vector_descriptor(
     .map_err(model_error)
 }
 
-pub(super) fn put_partition(encoder: &mut ValueEncoder, partition: &TextPartition) {
+/// Passes `put` a partition's canonical bytes in order: `0x01` when
+/// unpartitioned, else `0x02`, the tenant value's length as a big-endian
+/// `u32`, and the value.
+///
+/// Stored values embed these bytes and their SHA-256 is the partition
+/// fingerprint in keys, so this is their only definition.
+/// `partition_bytes_in_values_and_fingerprints_are_frozen` pins them.
+pub(crate) fn partition_canonical_parts(partition: &TextPartition, mut put: impl FnMut(&[u8])) {
     match partition {
-        TextPartition::Unpartitioned => encoder.put_u8(0x01),
+        TextPartition::Unpartitioned => put(&[0x01]),
         TextPartition::TenantValue(value) => {
-            encoder.put_u8(0x02);
-            encoder.put_bytes(value);
+            put(&[0x02]);
+            put(&u32::try_from(value.len())
+                .expect("bounded V2 field fits u32")
+                .to_be_bytes());
+            put(value);
         }
     }
+}
+
+/// Collects [`partition_canonical_parts`] into one buffer.
+pub(crate) fn partition_canonical_bytes(partition: &TextPartition) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    partition_canonical_parts(partition, |part| bytes.extend_from_slice(part));
+    bytes
+}
+
+pub(super) fn put_partition(encoder: &mut ValueEncoder, partition: &TextPartition) {
+    partition_canonical_parts(partition, |part| encoder.put_raw(part));
 }
 
 pub(super) fn take_partition(
@@ -1009,6 +1057,8 @@ fn take_range_direction(
     }
 }
 
+/// Stored metric byte: 0x01 cosine, 0x02 Euclidean, 0x03 Manhattan. 0x04 is
+/// reserved for a Hamming metric; no stored row carries it.
 fn put_metric(encoder: &mut ValueEncoder, metric: VectorDistanceMetric) {
     encoder.put_u8(match metric {
         VectorDistanceMetric::Cosine => 0x01,
@@ -1066,6 +1116,71 @@ mod tests {
             version: INDEX_V2_VALUE_VERSION,
             kind: 0,
             remaining: bytes,
+        }
+    }
+
+    /// A stored value embeds a partition as the same bytes whose SHA-256 is
+    /// the partition fingerprint in keys. Covers no tenant value, an empty
+    /// one, a short one, a non-ASCII one, and lengths that need the second
+    /// and third length byte.
+    #[test]
+    fn partition_bytes_in_values_and_fingerprints_are_frozen() {
+        let patterned = |len: usize| {
+            Bytes::from(
+                (0..len)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (partition, header, fingerprint) in [
+            (
+                TextPartition::Unpartitioned,
+                [0x01].as_slice(),
+                "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+            ),
+            (
+                TextPartition::TenantValue(Bytes::new()),
+                [0x02, 0, 0, 0, 0].as_slice(),
+                "395c2f5598a1643a205154c6f4c46ce36895b28e6c35660a95e5c6fd5ef9aeab",
+            ),
+            (
+                TextPartition::TenantValue(Bytes::from_static(b"acme")),
+                [0x02, 0, 0, 0, 4].as_slice(),
+                "471528df1d0afd18a73b1a51f91ed66638720b31aa3307cf5126a7ebcef79299",
+            ),
+            (
+                TextPartition::TenantValue(Bytes::from_static(
+                    "t\u{e9}nant-\u{65e5}\u{672c}".as_bytes(),
+                )),
+                [0x02, 0, 0, 0, 14].as_slice(),
+                "79a6a12107fe764f00a844102e2be251e2b3344985dc60890f3cdb6bbb60b7f5",
+            ),
+            (
+                TextPartition::TenantValue(patterned(300)),
+                [0x02, 0, 0, 0x01, 0x2c].as_slice(),
+                "dc6b17a4bd329125c56417c7c572f42c1480005ef15fbc77d66fd56297b63494",
+            ),
+            (
+                TextPartition::TenantValue(patterned(70_000)),
+                [0x02, 0, 0x01, 0x11, 0x70].as_slice(),
+                "167052fb09e9e113111529181a3b743f9b8a8a16704b77b1348f2155db35dee3",
+            ),
+        ] {
+            let expected = match &partition {
+                TextPartition::Unpartitioned => header.to_vec(),
+                TextPartition::TenantValue(value) => [header, value.as_ref()].concat(),
+            };
+            let mut encoder = ValueEncoder { bytes: Vec::new() };
+            put_partition(&mut encoder, &partition);
+            assert_eq!(encoder.finish().as_ref(), expected);
+            assert_eq!(partition_canonical_bytes(&partition), expected);
+            let hex = partition
+                .fingerprint()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(hex, fingerprint);
         }
     }
 
@@ -1186,11 +1301,294 @@ mod tests {
             VectorGenerationDescriptor::try_new(
                 1,
                 VectorDistanceMetric::Manhattan,
-                ActiveVectorCodecV2::F32V1,
-                VectorScoreSemanticV2::ManhattanF32V1,
-                CosineNormPolicyV2::NotApplicable,
+                ActiveVectorCodec::F32V1,
+                ActiveScoreSemantic::ManhattanF32V1,
+                CosineNormPolicyId::NotApplicable,
             )
             .unwrap()
+        );
+    }
+
+    /// Definition tag `0x02`, then `elem label property tenant? dimension
+    /// metric codec m m0 ef_construction ml simhash_threshold sampling_ratio
+    /// adaptive adaptive_failure_probability`, integers and float bits
+    /// big-endian.
+    #[test]
+    fn vector_definitions_have_frozen_bytes_and_round_trip() {
+        let definition = |element_kind, tenant_property: Option<&str>, metric, adaptive| {
+            ValidatedVectorIndexDefinition::try_new(
+                element_kind,
+                "L",
+                "p",
+                tenant_property,
+                3,
+                metric,
+                16,
+                32,
+                64,
+                0.5,
+                4,
+                0.75,
+                adaptive,
+                0.25,
+            )
+            .unwrap()
+        };
+        for (definition, frozen) in [
+            (
+                definition(
+                    IndexElementKind::Node,
+                    None,
+                    VectorDistanceMetric::Cosine,
+                    false,
+                ),
+                [
+                    0x02, 0x01, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x00, 0, 0, 0, 3, 0x01, 0x01,
+                    0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 64, 0x3F, 0x00, 0, 0, 0, 0, 0, 4, 0x3F,
+                    0x40, 0, 0, 0x00, 0x3E, 0x80, 0, 0,
+                ]
+                .as_slice(),
+            ),
+            (
+                definition(
+                    IndexElementKind::Edge,
+                    Some("t"),
+                    VectorDistanceMetric::Euclidean,
+                    true,
+                ),
+                [
+                    0x02, 0x02, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x01, 0, 0, 0, 1, b't', 0, 0,
+                    0, 3, 0x02, 0x01, 0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 64, 0x3F, 0x00, 0, 0, 0,
+                    0, 0, 4, 0x3F, 0x40, 0, 0, 0x01, 0x3E, 0x80, 0, 0,
+                ]
+                .as_slice(),
+            ),
+            (
+                definition(
+                    IndexElementKind::Node,
+                    None,
+                    VectorDistanceMetric::Manhattan,
+                    false,
+                ),
+                [
+                    0x02, 0x01, 0, 0, 0, 1, b'L', 0, 0, 0, 1, b'p', 0x00, 0, 0, 0, 3, 0x03, 0x01,
+                    0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 64, 0x3F, 0x00, 0, 0, 0, 0, 0, 4, 0x3F,
+                    0x40, 0, 0, 0x00, 0x3E, 0x80, 0, 0,
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let definition = ValidatedDynamicIndexDefinition::Vector(definition);
+            let mut encoder = ValueEncoder::with_header(0x01);
+            put_definition(&mut encoder, &definition);
+            let encoded = encoder.finish();
+            assert_eq!(&encoded[U8_LEN + U8_LEN..], frozen);
+            let mut decoded = decoder(frozen);
+            assert_eq!(take_definition(&mut decoded).unwrap(), definition);
+            decoded.finish().unwrap();
+        }
+    }
+
+    /// Generation tag `0x02` (HNSW routing) or `0x04` (SimHash directory),
+    /// then `generation layout descriptor`, where `layout := 0x01
+    /// physical_index_id | 0x02` and `descriptor := dimension metric codec
+    /// score cosine_norm`.
+    #[test]
+    fn vector_physical_generations_have_frozen_bytes_and_round_trip() {
+        let generation = IndexGenerationId::new(5).unwrap();
+        let unpartitioned = VectorPhysicalLayout::Unpartitioned {
+            physical_index_id: VectorPhysicalIndexId::new(7).unwrap(),
+        };
+        let descriptor = |metric, score, norm, routing| {
+            VectorGenerationDescriptor::try_new_with_routing(
+                3,
+                metric,
+                ActiveVectorCodec::F32V1,
+                score,
+                norm,
+                routing,
+            )
+            .unwrap()
+        };
+        for (layout, descriptor, frozen) in [
+            (
+                unpartitioned,
+                descriptor(
+                    VectorDistanceMetric::Cosine,
+                    ActiveScoreSemantic::CosineHalfF32V1,
+                    CosineNormPolicyId::RejectZeroScaledL2V1,
+                    VectorRoutingLayoutV2::LegacyHnsw,
+                ),
+                [
+                    0x02, 0, 0, 0, 0, 0, 0, 0, 5, 0x01, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0x01,
+                    0x01, 0x01, 0x01,
+                ]
+                .as_slice(),
+            ),
+            (
+                VectorPhysicalLayout::Partitioned,
+                descriptor(
+                    VectorDistanceMetric::Euclidean,
+                    ActiveScoreSemantic::SquaredEuclideanF32V1,
+                    CosineNormPolicyId::NotApplicable,
+                    VectorRoutingLayoutV2::SimHashDirectoryV1,
+                ),
+                [
+                    0x04, 0, 0, 0, 0, 0, 0, 0, 5, 0x02, 0, 0, 0, 3, 0x02, 0x01, 0x02, 0x00,
+                ]
+                .as_slice(),
+            ),
+            (
+                unpartitioned,
+                descriptor(
+                    VectorDistanceMetric::Manhattan,
+                    ActiveScoreSemantic::ManhattanF32V1,
+                    CosineNormPolicyId::NotApplicable,
+                    VectorRoutingLayoutV2::SimHashDirectoryV1,
+                ),
+                [
+                    0x04, 0, 0, 0, 0, 0, 0, 0, 5, 0x01, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0x03,
+                    0x01, 0x03, 0x00,
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let physical = PhysicalGeneration::Vector {
+                generation,
+                layout,
+                descriptor,
+            };
+            let mut encoder = ValueEncoder::with_header(0x01);
+            put_physical_generation(&mut encoder, &physical);
+            let encoded = encoder.finish();
+            assert_eq!(&encoded[U8_LEN + U8_LEN..], frozen);
+            let mut decoded = decoder(frozen);
+            assert_eq!(take_physical_generation(&mut decoded).unwrap(), physical);
+            decoded.finish().unwrap();
+        }
+    }
+
+    /// The stored number of every vector identity variant: metric, codec,
+    /// score semantic, cosine norm policy, routing layout (the generation
+    /// tag) and physical layout. Each match is exhaustive, so a new variant
+    /// does not compile until its number is pinned here.
+    #[test]
+    fn vector_identity_bytes_are_pinned_for_every_variant() {
+        let generation = IndexGenerationId::new(5).unwrap();
+        let mut stored = Vec::new();
+        for metric in [
+            VectorDistanceMetric::Cosine,
+            VectorDistanceMetric::Euclidean,
+            VectorDistanceMetric::Manhattan,
+        ] {
+            let definition = ValidatedVectorIndexDefinition::try_new(
+                IndexElementKind::Node,
+                "L",
+                "p",
+                None::<&str>,
+                3,
+                metric,
+                16,
+                32,
+                64,
+                0.5,
+                4,
+                0.75,
+                false,
+                0.25,
+            )
+            .unwrap();
+            let metric_byte = match metric {
+                VectorDistanceMetric::Cosine => 0x01,
+                VectorDistanceMetric::Euclidean => 0x02,
+                VectorDistanceMetric::Manhattan => 0x03,
+            };
+            let codec_byte = match definition.codec() {
+                ActiveVectorCodec::F32V1 => 0x01,
+            };
+            let mut encoder = ValueEncoder { bytes: Vec::new() };
+            put_definition(
+                &mut encoder,
+                &ValidatedDynamicIndexDefinition::Vector(definition.clone()),
+            );
+            // Tag, element kind, label, property, no tenant and the dimension
+            // come first.
+            assert_eq!(encoder.finish()[17..19], [metric_byte, codec_byte]);
+
+            for descriptor in [
+                VectorGenerationDescriptor::for_definition(&definition),
+                VectorGenerationDescriptor::legacy_for_definition(&definition),
+            ] {
+                let generation_tag = match descriptor.routing_layout() {
+                    VectorRoutingLayoutV2::LegacyHnsw => 0x02,
+                    VectorRoutingLayoutV2::SimHashDirectoryV1 => 0x04,
+                };
+                let codec_byte = match descriptor.codec() {
+                    ActiveVectorCodec::F32V1 => 0x01,
+                };
+                let score_byte = match descriptor.score_semantic() {
+                    ActiveScoreSemantic::CosineHalfF32V1 => 0x01,
+                    ActiveScoreSemantic::SquaredEuclideanF32V1 => 0x02,
+                    ActiveScoreSemantic::ManhattanF32V1 => 0x03,
+                };
+                let norm_byte = match descriptor.cosine_norm_policy() {
+                    CosineNormPolicyId::NotApplicable => 0x00,
+                    CosineNormPolicyId::RejectZeroScaledL2V1 => 0x01,
+                };
+                for layout in [
+                    VectorPhysicalLayout::Unpartitioned {
+                        physical_index_id: VectorPhysicalIndexId::new(7).unwrap(),
+                    },
+                    VectorPhysicalLayout::Partitioned,
+                ] {
+                    let layout_bytes = match layout {
+                        VectorPhysicalLayout::Unpartitioned { .. } => {
+                            [0x01, 0, 0, 0, 0, 0, 0, 0, 7].as_slice()
+                        }
+                        VectorPhysicalLayout::Partitioned => [0x02].as_slice(),
+                    };
+                    let physical = PhysicalGeneration::Vector {
+                        generation,
+                        layout,
+                        descriptor,
+                    };
+                    let mut encoder = ValueEncoder { bytes: Vec::new() };
+                    put_physical_generation(&mut encoder, &physical);
+                    let encoded = encoder.finish();
+                    assert_eq!(
+                        encoded.as_ref(),
+                        [
+                            [generation_tag, 0, 0, 0, 0, 0, 0, 0, 5].as_slice(),
+                            layout_bytes,
+                            [0, 0, 0, 3, metric_byte, codec_byte, score_byte, norm_byte].as_slice(),
+                        ]
+                        .concat()
+                    );
+                    let mut decoded = decoder(&encoded);
+                    assert_eq!(take_physical_generation(&mut decoded).unwrap(), physical);
+                    decoded.finish().unwrap();
+                }
+                stored.push([
+                    generation_tag,
+                    metric_byte,
+                    codec_byte,
+                    score_byte,
+                    norm_byte,
+                ]);
+            }
+        }
+        // Generation tag, metric, codec, score, norm: every variant above is
+        // reached.
+        assert_eq!(
+            stored,
+            [
+                [0x04, 0x01, 0x01, 0x01, 0x01],
+                [0x02, 0x01, 0x01, 0x01, 0x01],
+                [0x04, 0x02, 0x01, 0x02, 0x00],
+                [0x02, 0x02, 0x01, 0x02, 0x00],
+                [0x04, 0x03, 0x01, 0x03, 0x00],
+                [0x02, 0x03, 0x01, 0x03, 0x00],
+            ]
         );
     }
 

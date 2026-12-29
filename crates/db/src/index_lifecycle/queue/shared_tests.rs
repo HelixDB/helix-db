@@ -1162,7 +1162,7 @@ async fn enqueue_recorded(
             operations,
         )
         .unwrap();
-    commit_recorded(transaction, store.shared().begin_commit(changes))
+    applied::commit(transaction, store.shared().begin_commit(changes))
         .await
         .unwrap()
         .unwrap()
@@ -1607,7 +1607,7 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     // Applied: recorded at its sequence.
     let applied = begin().await;
     applied.put(b"a", b"value").unwrap();
-    let handle = commit_recorded(
+    let handle = applied::commit(
         applied,
         shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
     )
@@ -1623,7 +1623,7 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     loser.get(b"b").await.unwrap();
     loser.put(b"b", b"loser").unwrap();
     db.put(b"b", b"winner").await.unwrap();
-    let error = commit_recorded(
+    let error = applied::commit(
         loser,
         shared.begin_commit(enqueue(target(), &[operation(2, 2, 4)])),
     )
@@ -1638,7 +1638,7 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     let pending = begin().await;
     pending.put(b"c", b"value").unwrap();
     db.close().await.unwrap();
-    let error = commit_recorded(
+    let error = applied::commit(
         pending,
         shared.begin_commit(enqueue(target(), &[operation(3, 3, 4)])),
     )
@@ -1651,8 +1651,8 @@ async fn real_commits_resolve_their_queue_changes_by_outcome() {
     ));
 }
 
-#[test]
-fn every_error_but_a_conflict_leaves_the_outcome_unknown() {
+#[tokio::test]
+async fn every_error_but_a_conflict_leaves_the_outcome_unknown() {
     for (error, unknown) in [
         (slatedb::Error::transaction("conflict".to_string()), false),
         (slatedb::Error::internal("lost".to_string()), true),
@@ -1660,15 +1660,109 @@ fn every_error_but_a_conflict_leaves_the_outcome_unknown() {
     ] {
         let shared = Arc::new(SharedQueues::default());
         build(&shared, target(), 1, &[]);
-        record_applied(
+        applied::Participant::resolve(
             shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
-            &Err(error),
-        );
+            applied::ApplyOutcome::of(&Err(error)),
+        )
+        .await;
         assert_eq!(
             matches!(plan_now(&shared, target(), 1), Plan::Fallback),
             unknown
         );
     }
+}
+
+/// A queue commit records its changes as soon as the batch applies, while
+/// the WAL upload is still held, and returns only once that upload is
+/// durable, with the handle of the sequence it recorded at.
+#[tokio::test]
+async fn a_queue_commit_records_once_applied_and_returns_once_durable() {
+    let gate = Arc::new(helix_db_testkit::gated_wal::GatedWalStore::default());
+    let db = slatedb::Db::builder(
+        "shared-commit-durable",
+        Arc::clone(&gate) as Arc<dyn slatedb::object_store::ObjectStore>,
+    )
+    .build()
+    .await
+    .unwrap();
+    let shared = Arc::new(SharedQueues::default());
+    let _reader = shared.pin();
+    build(&shared, target(), 0, &[]);
+    let transaction = db
+        .begin(slatedb::IsolationLevel::SerializableSnapshot)
+        .unwrap();
+    transaction.put(b"a", b"value").unwrap();
+    gate.hold();
+    let mut commit = Box::pin(applied::commit(
+        transaction,
+        shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
+    ));
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut commit => panic!("a held WAL upload cannot finish: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            // A search waits while the commit is in flight.
+            if futures::FutureExt::now_or_never(shared.plan(target(), 0)).is_some() {
+                let applied = db.snapshot().unwrap().seq();
+                break (
+                    applied,
+                    ids(&shared_read(&shared, target(), applied).select(u64::MAX)),
+                );
+            }
+        }
+    })
+    .await
+    .expect("the queue records the commit while its WAL upload is held");
+    let (applied, recorded) = recorded;
+    assert_eq!(recorded, vec![1]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut commit)
+            .await
+            .is_err(),
+        "the caller still waits for the write to become durable"
+    );
+    gate.release();
+    let handle = commit
+        .await
+        .unwrap()
+        .expect("a batch with writes has a handle");
+    assert_eq!(handle.seqnum(), applied);
+    assert_eq!(
+        ids(&shared_read(&shared, target(), applied).select(u64::MAX)),
+        vec![1]
+    );
+    db.close().await.unwrap();
+}
+
+/// A transaction with nothing to write applies nothing: the commit returns
+/// no handle and its queue changes are released as aborted, not unsettled.
+#[tokio::test]
+async fn an_empty_queue_commit_applies_nothing_and_aborts_its_changes() {
+    let db = slatedb::Db::open(
+        "shared-commit-empty",
+        Arc::new(slatedb::object_store::memory::InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let shared = Arc::new(SharedQueues::default());
+    let _reader = shared.pin();
+    build(&shared, target(), 0, &[]);
+    let transaction = db
+        .begin(slatedb::IsolationLevel::SerializableSnapshot)
+        .unwrap();
+    assert!(applied::commit(
+        transaction,
+        shared.begin_commit(enqueue(target(), &[operation(1, 1, 4)])),
+    )
+    .await
+    .unwrap()
+    .is_none());
+    let snapshot = db.snapshot().unwrap().seq();
+    assert!(ids(&shared_read(&shared, target(), snapshot).select(u64::MAX)).is_empty());
+    db.close().await.unwrap();
 }
 
 /// Storage of the concurrency model: every committed operand in sequence

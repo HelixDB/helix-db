@@ -8,9 +8,37 @@
 //! retained-cache contracts prove that failed, stale, blocked, and aborted
 //! steps never let planning state outlive the rows it mirrors.
 
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use slatedb::object_store::memory::InMemory;
+use slatedb::{Db, IsolationLevel};
+
+use super::super::test_support::{
+    create_build, drive_one, drive_to_terminal, driver, mapping_values, read_index, read_operation,
+    source_cursor, source_key, test_db,
+};
+use super::super::VectorIndexDriver;
 use super::*;
+use crate::config::{SearchIndexBackfillLimits, SearchIndexBatchLimits, VectorIndexDefinition};
+use crate::encoding::property::property_value::PropertyValue;
+use crate::encoding::property::Property;
+use crate::encoding::v2::keys::indexes::vector::VectorStorageLane;
+use crate::encoding::v2::keys::scope::DataScope;
+use crate::encoding::v2::keys::{DataKey, DataKeyKind, IndexEntity};
+use crate::encoding::v2::values::property::encode_properties;
+use crate::index_lifecycle::lifecycle::drop_index_operation;
+use crate::index_lifecycle::outbox::{DriverPreparation, IndexOperationDriver};
+use crate::index_lifecycle::{
+    IndexCursor, IndexDdlReceipt, IndexElementKind, IndexEntityId, IndexId, IndexScopeGates,
+    IndexStateV2, OperationCounters, PhysicalGeneration, SourceScanProgress, TextPartition,
+    ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorBuildProgress,
+    VectorBuildStage, VectorPhysicalIndexId, VectorPhysicalLayout,
+};
+use crate::migrations::startup::bootstrap_writer;
+use crate::search::vector::VectorDistanceMetric;
 
 /// Source entities in [`euclidean_golden_fixture`].
 const GOLDEN_ENTITIES: u64 = 320;
@@ -23,18 +51,10 @@ const EUCLIDEAN_GOLDEN_DIGEST: &str =
 /// Physical row count of [`euclidean_golden_fixture`].
 const EUCLIDEAN_GOLDEN_ROWS: usize = 11_686;
 
-/// Deterministic 64-bit mixer used to derive fixture components.
-fn splitmix64(state: u64) -> u64 {
-    let mut mixed = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^ (mixed >> 31)
-}
-
 /// Returns one fixture component seed for an entity and dimension.
 fn component_seed(entity_id: u64, component: usize) -> u64 {
-    splitmix64(
-        entity_id
+    crate::search::vector::test_support::splitmix64(
+        &mut entity_id
             .wrapping_mul(1_000_003)
             .wrapping_add(component as u64),
     )
@@ -419,9 +439,8 @@ fn retained_euclidean_bytes(driver: &VectorIndexDriver) -> Option<usize> {
         .builds
         .last()
         .map(|retained| {
-            let session: &dyn Any = retained.session.as_ref();
             assert!(
-                session.is::<VectorBuildSession<vector::distance::Euclidean>>(),
+                matches!(retained.session, RetainedSession::Euclidean(_)),
                 "golden fixture retains a Euclidean session"
             );
             retained.session.retained_bytes()
@@ -486,6 +505,7 @@ async fn uncommitted_step_drops_its_session_and_the_retry_matches_golden() {
             &transaction,
             build.scope,
             &operation,
+            DriverPreparation::Nothing,
             limits_with_output_operations(2_048),
         )
         .await
@@ -523,7 +543,7 @@ async fn uncommitted_step_drops_its_session_and_the_retry_matches_golden() {
 /// mirrors rows that no longer exist, and its checkpoint never matches again.
 #[tokio::test]
 async fn a_lost_wal_tail_is_redone_to_the_golden_graph() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
 
     for keep_driver in [false, true] {
         let name = format!("vector-build-lost-wal-tail-{keep_driver}");
@@ -535,7 +555,7 @@ async fn a_lost_wal_tail_is_redone_to_the_golden_graph() {
             .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
             .build()
         };
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = open(&store).await.expect("lost-tail database opens");
         bootstrap_writer(&db)
             .await
@@ -559,7 +579,7 @@ async fn a_lost_wal_tail_is_redone_to_the_golden_graph() {
         db.flush().await.expect("the first steps upload");
         let durable = read_operation(&db, scope, operation_id).await;
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         for _ in 0..3 {
             let step = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -752,7 +772,7 @@ async fn queued_writes_to_a_building_generation_leave_the_retained_session_sound
             &operations,
         )
         .expect("fixture operations stage");
-    queue::shared::commit_recorded(transaction, store.shared().begin_commit(changes))
+    crate::transaction::applied::commit(transaction, store.shared().begin_commit(changes))
         .await
         .expect("fixture operations commit");
 
@@ -1130,7 +1150,7 @@ fn committed_session(
         OfferedVectorBuild::for_tests(
             cache,
             VectorPlanningCheckpoint::Build(checkpoint.clone()),
-            Box::new(session),
+            session,
         ),
     )))
 }
@@ -1364,7 +1384,9 @@ async fn retained_sessions_share_the_budget_max_min_fairly() {
         )
     };
     assert_eq!(
-        RetainedBuildSession::retained_bytes(&session(400)),
+        session(400)
+            .retained_bytes()
+            .expect("the fixture session is measurable"),
         namespace + 400 * per_simhash
     );
     const BUDGET: usize = 64 * 1024;
@@ -1520,17 +1542,16 @@ fn retained_summaries(driver: &VectorIndexDriver) -> Vec<(IndexOperationId, usiz
         .expect("no commit is trimming the retained sessions")
         .iter()
         .map(|retained| {
-            let session: &dyn Any = retained.session.as_ref();
-            let session = session
-                .downcast_ref::<VectorBuildSession<vector::distance::Euclidean>>()
-                .expect("golden builds retain Euclidean sessions");
+            let RetainedSession::Euclidean(session) = &retained.session else {
+                unreachable!("golden builds retain Euclidean sessions");
+            };
             let stats = session.stats();
             (
                 retained
                     .build_checkpoint()
                     .expect("golden builds retain build sessions")
                     .operation_id,
-                RetainedBuildSession::retained_bytes(session),
+                retained.session.retained_bytes(),
                 session.max_payload_bytes(),
                 stats.item_evictions() + stats.neighbor_evictions() + stats.simhash_evictions(),
             )
@@ -1603,138 +1624,116 @@ async fn interleaved_builds_step_within_their_max_min_shares() {
     assert_golden(second.finish(&driver).await, "second shared-budget build");
 }
 
-/// Budget bytes that admit one [`ShrinkProbe`] entry.
-const PROBE_BYTES_PER_ENTRY: usize = 100;
-
-/// Retained session of a fixed charged size that records the threads shrinking it.
-///
-/// Like a real session, it caps its one entry class at one entry per
-/// [`PROBE_BYTES_PER_ENTRY`] bytes of its budget, so rebinding it to a smaller
-/// share can leave it over its class cap while its bytes still fit.
-struct ShrinkProbe {
-    bytes: usize,
-    entries: usize,
-    max_entries: usize,
-    shrunk_on: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
+/// Bytes a session of `simhashes` fixture SimHashes charges: its namespace
+/// plus one SimHash entry each.
+const fn simhash_session_bytes(simhashes: usize) -> usize {
+    4_096 + simhashes * (104 + core::mem::size_of::<u64>())
 }
 
-impl RetainedBuildSession for ShrinkProbe {
-    fn retained_bytes(&self) -> usize {
-        self.bytes
-    }
-
-    fn shrink_to(&mut self, max_bytes: usize) -> Result<()> {
-        self.shrunk_on.lock().push(std::thread::current().id());
-        self.bytes = self.bytes.min(max_bytes);
-        self.entries = self.entries.min(self.max_entries);
-        Ok(())
-    }
-
-    fn set_max_retained_bytes(&mut self, max_bytes: NonZeroU64) {
-        self.max_entries = usize::try_from(max_bytes.get()).expect("probe budget fits usize")
-            / PROBE_BYTES_PER_ENTRY;
-    }
-
-    fn exceeds_limits(&self) -> bool {
-        self.entries > self.max_entries
-    }
-}
-
-/// Offers a [`ShrinkProbe`] bound to `budget` under a lease of `cache` as a
-/// progressed step's committed state.
-fn committed_probe(
+/// Offers a session of `simhashes` fixture SimHashes, created under
+/// `budget`, as a progressed step's committed state. The session records the
+/// threads shrinking it through `shrunk_on`, a seam recording them.
+fn committed_recording<D: Distance>(
     cache: &VectorBuildCache,
     checkpoint: &VectorBuildCheckpoint,
-    budget: usize,
-    bytes: usize,
-    entries: usize,
-    shrunk_on: &Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
+    budget: u64,
+    simhashes: u64,
+    shrunk_on: &vector::seam::VectorSeam,
 ) -> Option<CommittedStepState> {
+    let session = VectorBuildSession::<D>::with_test_simhashes(
+        NonZeroU64::new(budget).expect("session budget is positive"),
+        simhashes,
+    )
+    .observed_by(shrunk_on.clone());
     Some(CommittedStepState::VectorBuild(Box::new(
         OfferedVectorBuild::for_tests(
             cache,
             VectorPlanningCheckpoint::Build(checkpoint.clone()),
-            Box::new(ShrinkProbe {
-                bytes,
-                entries,
-                max_entries: budget / PROBE_BYTES_PER_ENTRY,
-                shrunk_on: Arc::clone(shrunk_on),
-            }),
+            session,
         ),
     )))
 }
 
 #[tokio::test]
 async fn commits_trim_retained_sessions_off_the_executor_thread() {
+    type Cosine = vector::distance::Cosine;
     type Euclidean = vector::distance::Euclidean;
+    const BUDGET: usize = 64 * 1024;
     let build = GoldenBuild::start("vector-build-cache-trim-thread").await;
     let record = read_index(&build.db, build.scope, &build.definition).await;
     let operation = build.operation().await;
     let first = VectorBuildCheckpoint::new(&operation, &record, operation.progress().clone());
     let second = another_operation(&first);
-    let cache = VectorBuildCache::new(NonZeroU64::new(1_000).expect("budget is positive"));
-    let shrunk_on = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let probe = |checkpoint: &VectorBuildCheckpoint, bytes| {
-        committed_probe(&cache, checkpoint, 1_000, bytes, 0, &shrunk_on)
+    let cache = VectorBuildCache::new(
+        NonZeroU64::new(u64::try_from(BUDGET).expect("budget fits u64")).expect("positive"),
+    );
+    let shrunk_on = vector::seam::VectorSeam::armed();
+    shrunk_on.record_shrink_threads();
+    // 440 SimHashes charge over half the budget and under all of it. The
+    // session's own budget is far larger, so only the cache's limits bind.
+    let session = |checkpoint: &VectorBuildCheckpoint| {
+        committed_recording::<Cosine>(&cache, checkpoint, 1 << 40, 440, &shrunk_on)
     };
+    let sizes = || {
+        cache
+            .retained
+            .try_lock()
+            .expect("the trim released the retained sessions")
+            .iter()
+            .map(|retained| retained.session.retained_bytes())
+            .collect::<Vec<_>>()
+    };
+    assert!((BUDGET / 2 + 1..=BUDGET).contains(&simhash_session_bytes(440)));
 
     cache
         .after_commit(
             first.operation_id,
             CommittedOperationStep::Progressed,
-            probe(&first, 800),
+            session(&first),
         )
         .await;
     assert!(
-        shrunk_on.lock().is_empty(),
+        shrunk_on.shrink_threads().is_empty(),
         "sessions that fit the budget are not trimmed"
     );
     cache
         .after_commit(
             second.operation_id,
             CommittedOperationStep::Progressed,
-            probe(&second, 800),
+            session(&second),
         )
         .await;
     let executor = std::thread::current().id();
-    let threads = shrunk_on.lock().clone();
+    let threads = shrunk_on.shrink_threads();
     assert_eq!(threads.len(), 2, "both sessions over their share shrink");
     assert!(
         threads.iter().all(|thread| *thread != executor),
         "trimming never runs on the executor thread"
     );
-    assert_eq!(
-        cache
-            .retained
-            .try_lock()
-            .expect("the trim released the retained sessions")
-            .iter()
-            .map(|retained| retained.session.retained_bytes())
-            .collect::<Vec<_>>(),
-        vec![500, 500]
-    );
+    // Half the budget holds exactly 256 SimHashes beside the namespace.
+    assert_eq!(simhash_session_bytes(256), BUDGET / 2);
+    assert_eq!(sizes(), vec![BUDGET / 2, BUDGET / 2]);
 
     // A checkout is bound to its max-min share beside the retained and the
-    // other checked-out sessions, and trims the retained ones to it.
+    // other checked-out sessions, and trims the retained ones to it: a third
+    // of the budget holds 158 SimHashes.
     assert_eq!(
         cache
             .checkout::<Euclidean>(&another_operation(&first))
             .await
             .max_payload_bytes(),
-        333,
+        BUDGET / 3,
         "a third build splits the budget three ways"
     );
-    assert_eq!(
-        cache
-            .retained
-            .try_lock()
-            .expect("the trim released the retained sessions")
-            .iter()
-            .map(|retained| retained.session.retained_bytes())
-            .collect::<Vec<_>>(),
-        vec![333, 333]
+    assert!(
+        (BUDGET / 3 - 111..=BUDGET / 3).contains(&simhash_session_bytes(158)),
+        "the largest session within a third of the budget"
     );
-    let threads = shrunk_on.lock().clone();
+    assert_eq!(
+        sizes(),
+        vec![simhash_session_bytes(158), simhash_session_bytes(158)]
+    );
+    let threads = shrunk_on.shrink_threads();
     assert_eq!(
         threads.len(),
         4,
@@ -1746,25 +1745,28 @@ async fn commits_trim_retained_sessions_off_the_executor_thread() {
     );
 
     // The third session was released, so `first` takes what `second` leaves.
-    let reused = cache.checkout::<Euclidean>(&first).await;
+    // Its retained session is a cosine one, which a Euclidean step cannot
+    // plan with: the checkout takes it out and returns a fresh session.
+    let fresh = cache.checkout::<Euclidean>(&first).await;
     assert_eq!(
-        (reused.simhash_count(), reused.max_payload_bytes()),
-        (0, 667),
-        "a session of another type is never reused"
+        (fresh.simhash_count(), fresh.max_payload_bytes()),
+        (0, BUDGET - simhash_session_bytes(158)),
+        "a session of another distance kernel is never reused"
     );
+    assert_eq!(sizes(), vec![simhash_session_bytes(158)]);
     let other = cache.checkout::<Euclidean>(&second).await;
     assert_eq!(
-        other.max_payload_bytes(),
-        500,
+        (other.simhash_count(), other.max_payload_bytes()),
+        (0, BUDGET / 2),
         "checked-out sessions split the budget"
     );
-    drop((reused, other));
+    drop((fresh, other));
     assert_eq!(
         cache
             .checkout_fresh::<Euclidean>()
             .await
             .max_payload_bytes(),
-        1_000,
+        BUDGET,
         "the only session is bound to the whole budget"
     );
     build.db.close().await.expect("trim thread database closes");
@@ -1773,7 +1775,7 @@ async fn commits_trim_retained_sessions_off_the_executor_thread() {
 #[tokio::test]
 async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
     type Euclidean = vector::distance::Euclidean;
-    const BUDGET: usize = 1_000;
+    const BUDGET: usize = 64 * 1024;
     let build = GoldenBuild::start("vector-build-cache-checkout-thread").await;
     let record = read_index(&build.db, build.scope, &build.definition).await;
     let operation = build.operation().await;
@@ -1782,32 +1784,33 @@ async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
     let cache = VectorBuildCache::new(
         NonZeroU64::new(u64::try_from(BUDGET).expect("budget fits u64")).expect("positive"),
     );
-    let shrunk_on = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let shrunk_on = vector::seam::VectorSeam::armed();
+    shrunk_on.record_shrink_threads();
 
-    // `first` holds 8 of the 10 entries the whole budget allows, in 300 bytes,
-    // and `second` 600 bytes: both fit, so no commit trims.
-    for (checkpoint, bytes, entries) in [(&first, 300, 8), (&second, 600, 0)] {
+    // Under the whole budget `first` holds its cap of 64 SimHashes in about a
+    // sixth of the bytes, and `second` retains most of the rest: both fit, so
+    // no commit trims.
+    let whole = u64::try_from(BUDGET).expect("budget fits u64");
+    for (checkpoint, budget, simhashes) in [(&first, whole, 64), (&second, 1 << 40, 440)] {
         cache
             .after_commit(
                 checkpoint.operation_id,
                 CommittedOperationStep::Progressed,
-                committed_probe(&cache, checkpoint, BUDGET, bytes, entries, &shrunk_on),
+                committed_recording::<Euclidean>(&cache, checkpoint, budget, simhashes, &shrunk_on),
             )
             .await;
     }
-    assert!(shrunk_on.lock().is_empty());
+    assert!(shrunk_on.shrink_threads().is_empty());
 
     // Its share halves beside `second`, which the checkout trims to that
-    // share, and caps it at 5 entries: its bytes still fit, its entries do
+    // share, and caps it at 32 SimHashes: its bytes still fit, its entries do
     // not, and checkout evicts them off the executor.
+    let reused = cache.checkout::<Euclidean>(&first).await;
     assert_eq!(
-        cache
-            .checkout::<Euclidean>(&first)
-            .await
-            .max_payload_bytes(),
-        BUDGET / 2
+        (reused.simhash_count(), reused.max_payload_bytes()),
+        (32, BUDGET / 2)
     );
-    let threads = shrunk_on.lock().clone();
+    let threads = shrunk_on.shrink_threads();
     assert_eq!(
         threads.len(),
         2,
@@ -1825,11 +1828,14 @@ async fn checkouts_evict_class_cap_excess_off_the_executor_thread() {
         .after_commit(
             first.operation_id,
             CommittedOperationStep::Progressed,
-            committed_probe(&cache, &first, BUDGET, 300, 5, &shrunk_on),
+            committed_checkout(&first, reused),
         )
         .await;
-    cache.checkout::<Euclidean>(&first).await;
-    assert_eq!(shrunk_on.lock().len(), 2);
+    assert_eq!(
+        cache.checkout::<Euclidean>(&first).await.simhash_count(),
+        32
+    );
+    assert_eq!(shrunk_on.shrink_threads().len(), 2);
     build
         .db
         .close()
@@ -1861,9 +1867,13 @@ async fn reused_sessions_are_checked_out_within_their_rebound_class_caps() {
     // the commits trim nothing.
     let dense = simhashes(BUDGET, 64);
     assert!(!dense.exceeds_limits());
-    let dense_bytes = RetainedBuildSession::retained_bytes(&dense);
+    let dense_bytes = dense
+        .retained_bytes()
+        .expect("the fixture session is measurable");
     let large = simhashes(1 << 40, 440);
-    let large_bytes = RetainedBuildSession::retained_bytes(&large);
+    let large_bytes = large
+        .retained_bytes()
+        .expect("the fixture session is measurable");
     assert!(dense_bytes + large_bytes <= BUDGET);
     for (checkpoint, session) in [(&first, dense), (&second, large)] {
         cache
@@ -1923,10 +1933,9 @@ async fn check_out_within_limits(
                 retained.checkpoint.owner() == VectorPlanningOwner::Build(operation_id)
             })
             .map(|own| {
-                let session: &dyn Any = own.session.as_ref();
-                let session = session
-                    .downcast_ref::<VectorBuildSession<vector::distance::Euclidean>>()
-                    .expect("golden builds retain Euclidean sessions");
+                let RetainedSession::Euclidean(session) = &own.session else {
+                    unreachable!("golden builds retain Euclidean sessions");
+                };
                 (
                     own.build_checkpoint()
                         .expect("a build owns a build checkpoint")
@@ -2171,7 +2180,9 @@ fn fill<D: Distance>(session: &mut CheckedOutSession<D>, simhashes: u64) -> usiz
         NonZeroU64::new(1 << 40).expect("positive"),
         simhashes,
     );
-    RetainedBuildSession::retained_bytes(&**session)
+    session
+        .retained_bytes()
+        .expect("the fixture session is measurable")
 }
 
 /// A session offered for retention keeps its lease until its commit settles,
@@ -2446,7 +2457,9 @@ async fn publication_shares_the_planning_budget_with_a_retained_build() {
         NonZeroU64::new(1 << 40).expect("positive"),
         500,
     );
-    let held_bytes = RetainedBuildSession::retained_bytes(&held);
+    let held_bytes = held
+        .retained_bytes()
+        .expect("the fixture session is measurable");
     assert!((BUDGET / 2 + ENTRY_SLACK..=BUDGET).contains(&held_bytes));
     driver
         .build_cache
@@ -2499,7 +2512,7 @@ async fn publication_shares_the_planning_budget_with_a_retained_build() {
             &operations,
         )
         .expect("fixture operation stages");
-    queue::shared::commit_recorded(transaction, store.shared().begin_commit(changes))
+    crate::transaction::applied::commit(transaction, store.shared().begin_commit(changes))
         .await
         .expect("fixture operations commit");
     let publisher = publication::QueuePublisher::new(

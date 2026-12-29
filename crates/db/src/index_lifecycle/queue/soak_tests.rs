@@ -57,6 +57,8 @@ use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind, ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::encoding::v2::values::indexes::vector::decode_layer0_neighbors;
+use crate::encoding::v2::values::indexes::vector::entry_candidate::decode_entry_candidate_layer;
+use crate::encoding::v2::values::indexes::vector::metadata::decode_metadata;
 use crate::encoding::v2::values::indexes::vector::neighbors::decode_upper_neighbors;
 use crate::encoding::v2::values::property::encode_index_partition_value;
 use crate::encoding::v2::values::property::property_value::PropertyValue as StoredValue;
@@ -84,11 +86,7 @@ pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        mixed ^ (mixed >> 31)
+        crate::search::vector::test_support::splitmix64(&mut self.0)
     }
 
     pub(super) fn below(&mut self, bound: usize) -> usize {
@@ -1336,7 +1334,7 @@ impl Namespace {
         };
         match vector_key {
             VectorKey::IndexMetadata(_) => {
-                let metadata = crate::search::vector::decode_metadata(value).unwrap();
+                let metadata = decode_metadata(value).unwrap();
                 self.count = Some(metadata.count);
                 self.entry_point = metadata.entry_point;
                 self.max_layer = Some(metadata.max_layer);
@@ -1385,10 +1383,8 @@ impl Namespace {
             }
             VectorKey::EntryCandidateNode(key) => {
                 self.candidates.insert(key.node_id());
-                self.layers.insert(
-                    key.node_id(),
-                    crate::search::vector::decode_entry_candidate_layer(value).unwrap(),
-                );
+                self.layers
+                    .insert(key.node_id(), decode_entry_candidate_layer(value).unwrap());
             }
             VectorKey::TxnGuard(_) => {}
             key @ (VectorKey::IndexPrefix(_)

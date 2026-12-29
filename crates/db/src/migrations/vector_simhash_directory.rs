@@ -25,10 +25,10 @@ use crate::index_lifecycle::{
     ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition, VectorPhysicalIndexId,
     VectorPhysicalLayout, VectorRoutingLayoutV2,
 };
-use crate::search::vector::{
-    self, Distance, ValidatedVectorGenerationHandle, VectorIndex, VectorWriteMeasurement,
-    VectorWriteRecorder,
-};
+#[cfg(test)]
+use crate::search::vector::VectorIndex;
+use crate::search::vector::{self, Distance, ValidatedVectorGenerationHandle, VectorWriteRecorder};
+use crate::transaction::recording;
 use crate::transaction::Mutation;
 
 use super::{
@@ -58,7 +58,7 @@ impl MigrationCounters {
         canonical_payloads: u64,
         marker_count: u64,
         input_bytes: u64,
-        writes: VectorWriteMeasurement,
+        writes: recording::WriteMeasurement,
     ) -> Result<Self> {
         Ok(Self {
             validated_rows: self
@@ -354,24 +354,10 @@ async fn process_once(
             };
             let metric = definition.metric();
             transaction.rollback();
-            match metric {
-                vector::VectorDistanceMetric::Cosine => {
-                    process_vector_stage::<vector::distance::Cosine>(db, scope, limits, job, target)
-                        .await
-                }
-                vector::VectorDistanceMetric::Euclidean => {
-                    process_vector_stage::<vector::distance::Euclidean>(
-                        db, scope, limits, job, target,
-                    )
-                    .await
-                }
-                vector::VectorDistanceMetric::Manhattan => {
-                    process_vector_stage::<vector::distance::Manhattan>(
-                        db, scope, limits, job, target,
-                    )
-                    .await
-                }
-            }
+            vector::distance::with_distance!(
+                metric,
+                D => process_vector_stage::<D>(db, scope, limits, job, target).await
+            )
         }
         MigrationState::Publish { .. } => publish(db, scope, job).await,
         MigrationState::Completed => Ok(()),
@@ -433,7 +419,7 @@ async fn select_target(
         0,
         0,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
     )?;
     let target_selected = selected.is_some();
     let has_cursor = last_key.is_some();
@@ -538,11 +524,10 @@ async fn preflight<D: Distance>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
+    let (record, definition, keyspace) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
-    let outcome = index
-        .validate_simhash_directory(
-            &transaction,
+    let outcome = vector::VectorRows::new(&transaction, &keyspace)
+        .validate_simhash_directory::<D>(
             cursor.as_ref().map(MigrationResumeKey::as_bytes),
             &definition,
             vector::SimHashDirectoryValidationMode::PreflightCanonicalCorrespondence,
@@ -567,7 +552,7 @@ async fn preflight<D: Distance>(
         0,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
     )?;
     job.state = if exhausted {
         MigrationState::Backfill {
@@ -601,7 +586,7 @@ async fn preflight<D: Distance>(
         markers,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
         exhausted,
         cursor.is_some(),
         started,
@@ -627,14 +612,16 @@ async fn backfill<D: Distance>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
+    let (record, definition, keyspace) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
-    let outcome = index
-        .backfill_missing_simhash_directory(
-            &transaction,
+    let outcome = vector::VectorRows::new(&transaction, &keyspace)
+        .backfill_missing_simhash_directory::<D>(
             cursor.as_ref().map(MigrationResumeKey::as_bytes),
             &definition,
-            limits,
+            limits.max_entities().get(),
+            limits.max_input_bytes().get(),
+            limits.max_output_operations(),
+            limits.max_output_bytes(),
         )
         .await?;
     let vector::CanonicalVectorDirectoryBackfillOutcome::Valid {
@@ -652,7 +639,8 @@ async fn backfill<D: Distance>(
     let recorder = VectorWriteRecorder::new();
     let measured_transaction = recorder.bind(&transaction);
     for entry in &directory_entries {
-        index.stage_simhash_directory_entry(&measured_transaction, entry)?;
+        vector::VectorWriteRows::new(&measured_transaction, &keyspace)
+            .put_simhash_directory_entry(entry)?;
     }
     let actual_writes = measured_transaction.measurement().map_err(|error| {
         HelixDbError::InvariantViolation(format!(
@@ -743,11 +731,10 @@ async fn verify<D: Distance>(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let transaction = db.begin(IsolationLevel::SerializableSnapshot)?;
-    let (record, definition, index) = target_index::<D>(&transaction, scope, &target).await?;
+    let (record, definition, keyspace) = target_index::<D>(&transaction, scope, &target).await?;
     validate_reservation(&transaction, &record, &target).await?;
-    let outcome = index
-        .validate_simhash_directory(
-            &transaction,
+    let outcome = vector::VectorRows::new(&transaction, &keyspace)
+        .validate_simhash_directory::<D>(
             cursor.as_ref().map(MigrationResumeKey::as_bytes),
             &definition,
             vector::SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint,
@@ -777,7 +764,7 @@ async fn verify<D: Distance>(
         0,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
     )?;
     job.state = if exhausted {
         if verified_markers != canonical_vectors {
@@ -816,7 +803,7 @@ async fn verify<D: Distance>(
         markers,
         markers,
         input_bytes,
-        VectorWriteMeasurement::zero(),
+        recording::WriteMeasurement::zero(),
         exhausted,
         cursor.is_some(),
         started,
@@ -880,7 +867,7 @@ async fn publish(db: &Db, scope: DataScope, mut job: MigrationJob) -> Result<()>
         .ok_or_else(|| overflow("completed target count"))?;
     job.counters = job
         .counters
-        .checked_add(0, 0, 0, 0, VectorWriteMeasurement::zero())?;
+        .checked_add(0, 0, 0, 0, recording::WriteMeasurement::zero())?;
     job.state = MigrationState::SelectTarget {
         after_index_key: Some(target.index_key.clone()),
     };
@@ -1017,7 +1004,7 @@ async fn target_index<D: Distance>(
 ) -> Result<(
     IndexRecordV2,
     ValidatedVectorIndexDefinition,
-    VectorIndex<D>,
+    vector::VectorRowKeyspace,
 )> {
     let record = load_target_record(transaction, scope, target).await?;
     let ValidatedDynamicIndexDefinition::Vector(definition) = record.definition() else {
@@ -1037,8 +1024,7 @@ async fn target_index<D: Distance>(
     let generation =
         ValidatedVectorGenerationHandle::try_from_active::<D>(&active, physical_index_id)
             .map_err(|error| corruption(error.to_string()))?;
-    let index = VectorIndex::<D>::from_generation(&generation);
-    Ok((record, definition, index))
+    Ok((record, definition, generation.row_keyspace()))
 }
 
 async fn validate_reservation(
@@ -1168,7 +1154,7 @@ fn log_batch(
     validated_rows: u64,
     marker_count: u64,
     input_bytes: u64,
-    writes: VectorWriteMeasurement,
+    writes: recording::WriteMeasurement,
     exhausted: bool,
     resumed_from_cursor: bool,
     started: std::time::Instant,
@@ -1431,13 +1417,13 @@ mod tests {
         let validated =
             ValidatedVectorGenerationHandle::try_from_active::<D>(&active, physical_index_id)
                 .expect("active legacy generation validates");
-        let index = VectorIndex::<D>::from_generation(&validated);
+        let index = VectorIndex::<D>::from_generation(&validated, Arc::default());
         let create = db
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("create transaction opens");
         index
-            .create(
-                &create,
+            .stage_create(
+                &crate::search::vector::MeasuredVectorTransaction::new(&create),
                 VectorIndexConfig::from_v2_definition(&definition, validated.physical_name()),
             )
             .await
@@ -1447,10 +1433,15 @@ mod tests {
             let insert = db
                 .begin(IsolationLevel::SerializableSnapshot)
                 .expect("insert transaction opens");
-            index
-                .insert(&insert, *entity_id, vector)
-                .await
-                .expect("legacy vector inserts");
+            crate::search::vector::test_support::upsert(
+                &index,
+                &crate::search::vector::MeasuredVectorTransaction::new(&insert),
+                *entity_id,
+                vector,
+                None,
+            )
+            .await
+            .expect("legacy vector inserts");
             insert.commit().await.expect("legacy insert commits");
         }
 
@@ -1548,9 +1539,17 @@ mod tests {
     }
 
     async fn stage_one_existing_marker<D: Distance>(db: &Db, fixture: &LegacyFixture<D>) {
-        let outcome = fixture
-            .index
-            .backfill_missing_simhash_directory(db, None, &fixture.definition, one_row_limits())
+        let limits = one_row_limits();
+        let keyspace = fixture.index.row_keyspace();
+        let outcome = vector::VectorRows::new(db, keyspace)
+            .backfill_missing_simhash_directory::<D>(
+                None,
+                &fixture.definition,
+                limits.max_entities().get(),
+                limits.max_input_bytes().get(),
+                limits.max_output_operations(),
+                limits.max_output_bytes(),
+            )
             .await
             .expect("canonical backfill plans");
         let CanonicalVectorDirectoryBackfillOutcome::Valid {
@@ -1566,9 +1565,8 @@ mod tests {
             .begin(IsolationLevel::SerializableSnapshot)
             .expect("marker transaction opens");
         let recorder = VectorWriteRecorder::new();
-        fixture
-            .index
-            .stage_simhash_directory_entry(&recorder.bind(&transaction), entry)
+        vector::VectorWriteRows::new(&recorder.bind(&transaction), keyspace)
+            .put_simhash_directory_entry(entry)
             .expect("existing marker stages");
         transaction.commit().await.expect("existing marker commits");
     }
@@ -1728,10 +1726,8 @@ mod tests {
                 fixture.physical_index_id,
             )
             .expect("published generation validates");
-        let current = VectorIndex::<vector::distance::Cosine>::from_generation(&generation);
-        let verification = current
-            .validate_simhash_directory(
-                &db,
+        let verification = vector::VectorRows::new(&db, &generation.row_keyspace())
+            .validate_simhash_directory::<vector::distance::Cosine>(
                 None,
                 &fixture.definition,
                 SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint,
@@ -1748,14 +1744,16 @@ mod tests {
                 ..
             }
         ));
-        let hits = current
-            .search(
-                &db,
-                &[1.0, 0.0, 0.0],
-                &SearchParams::new(3).expect("search limit validates"),
-            )
-            .await
-            .expect("unfiltered search remains available");
+        let hits = vector::test_support::TestVectorIndex::<vector::distance::Cosine>::new(
+            generation.clone(),
+        )
+        .search(
+            &db,
+            &[1.0, 0.0, 0.0],
+            &SearchParams::new(3).expect("search limit validates"),
+        )
+        .await
+        .expect("unfiltered search remains available");
         assert_eq!(hits.len(), 3);
     }
 

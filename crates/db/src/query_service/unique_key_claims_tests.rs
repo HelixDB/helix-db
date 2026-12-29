@@ -11,7 +11,6 @@ use helix_ast::{batch, expr, index, query, traversal, value};
 use helix_planner::{context, planning};
 
 use crate::encoding::keys::scope::DataScope;
-use crate::error::HelixDbError;
 use crate::{HelixDB, HelixDbSource};
 
 const JOBS: i64 = 60;
@@ -366,7 +365,9 @@ async fn concurrent_unique_key_claims_let_exactly_one_through() {
                         Ok(response) => {
                             break response["claim"].as_array().unwrap().len();
                         }
-                        Err(HelixDbError::TransactionConflict(_)) => tokio::task::yield_now().await,
+                        Err(error) if error.is_transaction_conflict() => {
+                            tokio::task::yield_now().await;
+                        }
                         Err(error) => panic!("claim failed: {error}"),
                     }
                 }

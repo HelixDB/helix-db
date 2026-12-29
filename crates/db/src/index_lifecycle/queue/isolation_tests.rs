@@ -34,6 +34,7 @@ use crate::config::{DbConfig, IndexOperationQueueTuning, TextIndexDefinition};
 use crate::encoding::v2::values::indexes::operation_queue::{QueueFamily, QueuedOperationId};
 use crate::error::HelixDbError;
 use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
+use crate::search::vector;
 use crate::HelixDB;
 
 /// Paused publication, and eventual searches that overlay no queued work, so
@@ -182,10 +183,12 @@ fn failures_are_classified_by_what_retrying_can_change() {
             FailureKind::Deterministic,
         ),
         (
-            HelixDbError::InvalidDimension {
-                expected: 2,
-                got: 3,
-            },
+            HelixDbError::InvalidVector(vector::VectorValidationError::DimensionMismatch(
+                vector::VectorDimensionMismatch {
+                    expected: 2,
+                    actual: 3,
+                },
+            )),
             FailureKind::Deterministic,
         ),
     ] {

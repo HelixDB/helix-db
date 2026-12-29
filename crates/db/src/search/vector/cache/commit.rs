@@ -3,9 +3,9 @@
 //! [`VectorCacheWriteSet`] groups the one post-commit cache effect for each
 //! complete validated generation identity. Ordinary writes track dirty rows;
 //! physical partition reclamation replaces that effect with exact retirement.
-//! The set itself performs no shared-cache mutation. [`commit_fenced`] commits
-//! storage and resolves the dirty-row fences from the storage outcome, while
-//! abort drops the set.
+//! The set itself performs no shared-cache mutation. A commit's
+//! [`VectorCacheFences`] resolve the dirty-row fences from the storage
+//! outcome, while abort drops the set.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,73 +16,64 @@ use super::registry::{VectorCacheCommitOutcome, VectorCacheIdentity, VectorCache
 use super::store::VectorMemoryDirtyRows;
 use crate::encoding::v2::keys::indexes::vector::VectorKey;
 use crate::error::HelixDbError;
-use crate::search::vector::{PlannedVectorMutation, ValidatedVectorGenerationHandle};
+use crate::search::vector::ValidatedVectorGenerationHandle;
+use crate::transaction::applied;
+use crate::transaction::recording;
 
-/// Commits one storage transaction and resolves its vector cache fences.
+/// The vector cache fences one storage commit holds, resolved from its apply
+/// outcome by [`crate::transaction::applied::commit`].
 ///
 /// SlateDB applies a batch it has accepted even when the caller drops the
-/// commit future, so a commit carrying fences runs on a detached task that
-/// keeps them pending until the storage outcome is known. A definite pre-apply
-/// rejection (a transaction conflict or an empty batch) releases them
-/// unchanged; every other outcome, including an error returned after the batch
-/// may have been applied, evicts their dirty rows. Commits without fences run
-/// inline.
+/// commit future, so a commit carrying fences resolves them on a detached
+/// task that keeps them pending until the storage outcome is known. A
+/// definite pre-apply rejection (a transaction conflict or an empty batch)
+/// releases them unchanged; every other outcome, including an error returned
+/// after the batch may have been applied, evicts their dirty rows. Commits
+/// without fences resolve inline.
 ///
 /// The fences resolve as soon as the batch is applied and visible, before its
 /// WAL upload is durable: request snapshots read the memtable, so holding the
 /// fence through the flush would only detach the store from every newer
-/// snapshot for that long. The caller still returns only once the write is
-/// durable, and a durability failure after the fences resolved is reported
-/// like any other post-apply error, whose rows were already evicted.
-///
-/// `on_applied` sees the apply outcome right after the fences resolve and
-/// before the durability wait, on the same task, so the publisher records its
-/// acknowledgement in the shared search views
-/// ([`crate::index_lifecycle::queue::shared`]) at the moment snapshots can
-/// see it. A commit without fences runs it inline; dropping that commit
-/// future drops it unrun.
-pub(crate) async fn commit_fenced(
-    transaction: slatedb::DbTransaction,
-    fences: Vec<VectorCachePendingCommit>,
-    on_applied: impl FnOnce(&Result<Option<slatedb::WriteHandle>, slatedb::Error>) + Send + 'static,
-) -> Result<Option<slatedb::WriteHandle>, slatedb::Error> {
-    let fenced = !fences.is_empty();
-    let commit = async move {
-        let applied = transaction
-            .commit_with_options(&slatedb::config::WriteOptions {
-                await_durable: false,
-                ..slatedb::config::WriteOptions::default()
-            })
-            .await;
-        let outcome = match &applied {
-            Ok(Some(_)) => VectorCacheCommitOutcome::MaybeApplied,
-            Ok(None) => VectorCacheCommitOutcome::Rejected,
-            Err(error) if error.kind() == slatedb::ErrorKind::Transaction => {
-                VectorCacheCommitOutcome::Rejected
+/// snapshot for that long. A durability failure after the fences resolved is
+/// reported like any other post-apply error, whose rows were already evicted.
+/// A participant paired after the fences resolves after them, on the same
+/// task, so the publisher records its acknowledgement in its shared search
+/// views once the cache can no longer serve the rows it replaced.
+#[derive(Default)]
+pub(crate) struct VectorCacheFences(Vec<VectorCachePendingCommit>);
+
+impl VectorCacheFences {
+    /// Whether this commit holds no fence.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<VectorCachePendingCommit> for VectorCacheFences {
+    fn from_iter<I: IntoIterator<Item = VectorCachePendingCommit>>(fences: I) -> Self {
+        Self(fences.into_iter().collect())
+    }
+}
+
+impl applied::Participant for VectorCacheFences {
+    fn settling(&self) -> applied::Settling {
+        if self.0.is_empty() {
+            applied::Settling::Inline
+        } else {
+            applied::Settling::Detached
+        }
+    }
+
+    async fn resolve(self, outcome: applied::ApplyOutcome) {
+        let outcome = match outcome {
+            applied::ApplyOutcome::Rejected => VectorCacheCommitOutcome::Rejected,
+            applied::ApplyOutcome::Applied(_) | applied::ApplyOutcome::Uncertain => {
+                VectorCacheCommitOutcome::MaybeApplied
             }
-            Err(_) => VectorCacheCommitOutcome::MaybeApplied,
         };
-        for fence in fences {
+        for fence in self.0 {
             fence.resolve(outcome).await;
         }
-        on_applied(&applied);
-        let Ok(Some(handle)) = applied else {
-            return applied;
-        };
-        handle.await_durable().await.map(|()| Some(handle))
-    };
-    if !fenced {
-        return commit.await;
-    }
-    let commit = tokio::spawn(commit);
-    match commit.await {
-        Ok(committed) => committed,
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(error) => Err(slatedb::Error::internal(format!(
-                "vector cache commit task stopped before resolving its fences: {error}"
-            ))),
-        },
     }
 }
 
@@ -103,7 +94,6 @@ enum VectorCacheCommitEffect {
 }
 
 impl VectorCacheWriteEntry {
-    /// Returns the descriptor proof used to locate the registry entry.
     pub(crate) const fn handle(&self) -> &ValidatedVectorGenerationHandle {
         &self.handle
     }
@@ -165,7 +155,7 @@ impl VectorCacheWriteSet {
     pub(crate) fn record_planned(
         &self,
         handle: &ValidatedVectorGenerationHandle,
-        plan: &PlannedVectorMutation,
+        plan: &recording::PlannedWrites,
     ) -> Result<(), HelixDbError> {
         let dirty_rows = self.dirty_rows_for(handle);
         for key in plan.keys() {
@@ -230,14 +220,23 @@ impl VectorCacheWriteSet {
 }
 
 #[cfg(test)]
-mod contract_tests {
+mod tests {
     use std::num::NonZeroU64;
-    use std::panic::AssertUnwindSafe;
 
+    use bytes::Bytes;
+    use helix_db_testkit::gated_wal::GatedWalStore;
+    use slatedb::object_store::ObjectStore;
+    use slatedb::{DbTransaction, IsolationLevel};
+
+    use super::super::registry::{VectorCacheRegistry, VectorCacheRole};
+    use super::super::store::{
+        VectorMemoryPendingDirtyRows, VectorMemoryStore, VectorMemoryStoreBuilder,
+    };
     use super::*;
     use crate::encoding::keys::scope::DataScope;
     use crate::search::vector::distance::Cosine;
     use crate::search::vector::{VectorDimension, VectorGenerationIdentity};
+    use std::panic::AssertUnwindSafe;
 
     /// Proves retirement closes the transaction-local physical-write state.
     #[test]
@@ -263,161 +262,131 @@ mod contract_tests {
         }));
         assert!(result.is_err(), "retired generations reject later writes");
     }
-}
 
-/// Object store that holds or fails WAL uploads, shared by fenced-commit tests.
-#[cfg(test)]
-pub(crate) mod gated_wal {
-    use std::sync::Arc;
+    /// Verifies a plan dirties only its namespace's resident rows and fails closed
+    /// on a write outside the handle's data scope or with a non-vector key.
+    #[tokio::test]
+    async fn planned_cache_contract() {
+        use crate::encoding::keys::scope::DataScope;
+        use crate::encoding::v2::keys::indexes::vector::{
+            VectorIndexMetadataKey, VectorKey, VectorLayer0NeighborsKey, VectorSimHashKey,
+            VectorUpperNeighborsKey, VectorUpperVectorKey,
+        };
+        use crate::encoding::v2::keys::scope::TenantId;
+        use crate::encoding::v2::keys::{DataKey, DataKeyKind};
+        use crate::error::HelixDbError;
+        use crate::search::vector::distance::Cosine;
+        use crate::search::vector::{
+            ValidatedVectorGenerationHandle, VectorCacheWriteSet, VectorDimension,
+            VectorGenerationIdentity,
+        };
 
-    use futures::stream::BoxStream;
-    use slatedb::object_store::memory::InMemory;
-    use slatedb::object_store::{
-        path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as ObjectStoreResult,
-    };
-    use tokio::sync::watch;
-
-    /// How the gated object store treats WAL uploads.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum WalUploads {
-        /// Uploads pass through.
-        Open,
-        /// Uploads wait until the policy changes.
-        Held,
-        /// Uploads fail, as an unavailable object store would.
-        Failing,
-    }
-
-    /// In-memory object store that can hold or fail WAL uploads, which lets a
-    /// test observe a batch that reached the memtable but is not yet durable.
-    #[derive(Debug)]
-    pub(crate) struct GatedWalStore {
-        inner: Arc<InMemory>,
-        /// Current WAL upload policy; tests switch it with `send_replace`.
-        pub(crate) uploads: watch::Sender<WalUploads>,
-    }
-
-    impl GatedWalStore {
-        /// Creates an empty store whose WAL uploads are open.
-        pub(crate) fn new() -> Self {
-            Self {
-                inner: Arc::new(InMemory::new()),
-                uploads: watch::Sender::new(WalUploads::Open),
+        let handle = |scope| {
+            ValidatedVectorGenerationHandle::create_current::<Cosine>(
+                VectorGenerationIdentity::try_new(
+                    scope,
+                    8,
+                    "production-planned-cache-rows".to_string(),
+                    80,
+                    std::num::NonZeroU64::MIN,
+                    1,
+                    crate::index_lifecycle::IndexElementKind::Node,
+                    VectorDimension::try_new(3).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let key = |key| {
+            DataKey::Data {
+                scope: DataScope::LegacyUnscoped,
+                kind: DataKeyKind::Vector(key),
             }
-        }
+            .to_bytes()
+        };
+        let db = slatedb::Db::open(
+            "production-vector-planned-cache-rows",
+            Arc::new(slatedb::object_store::memory::InMemory::new()),
+        )
+        .await
+        .unwrap();
+        let txn = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
+        let recorder = crate::search::vector::VectorWriteRecorder::new();
+        let write = recorder.bind(&txn);
+        let checkpoint = write.checkpoint();
+        write
+            .put(key(VectorKey::SimHash(VectorSimHashKey::new(80, 1))), b"s")
+            .unwrap();
+        write
+            .delete(key(VectorKey::UpperVector(VectorUpperVectorKey::new(
+                80, 2,
+            ))))
+            .unwrap();
+        write
+            .put(
+                key(VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(
+                    80, 3, 4,
+                ))),
+                b"n",
+            )
+            .unwrap();
+        write
+            .put(
+                key(VectorKey::Layer0Neighbors(VectorLayer0NeighborsKey::new(
+                    80, 5,
+                ))),
+                b"l",
+            )
+            .unwrap();
+        write
+            .put(
+                key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(80))),
+                b"m",
+            )
+            .unwrap();
+        write
+            .put(key(VectorKey::SimHash(VectorSimHashKey::new(81, 6))), b"o")
+            .unwrap();
+        let plan = write.plan_since(checkpoint).unwrap();
 
-        /// A store over `memory`'s objects whose WAL uploads are open.
-        pub(crate) fn from_memory(memory: InMemory) -> Self {
-            Self {
-                inner: Arc::new(memory),
-                uploads: watch::Sender::new(WalUploads::Open),
-            }
-        }
+        let writes = VectorCacheWriteSet::default();
+        writes
+            .record_planned(&handle(DataScope::LegacyUnscoped), &plan)
+            .unwrap();
+        let entries = writes.entries();
+        assert_eq!(entries.len(), 1, "one namespace was recorded");
+        let rows = entries[0].dirty_rows().expect("recorded rows are evicted");
+        let mut nodes = rows.dirty_nodes();
+        nodes.sort_unstable();
+        assert_eq!(
+            nodes,
+            [1, 2],
+            "only SimHash and upper-vector rows are resident"
+        );
+        assert_eq!(rows.dirty_upper_neighbors(), [(3, 4)]);
 
-        /// The same objects as a restarted process sees them, with open
-        /// uploads. Uploads this store holds never land, so a database it
-        /// served loses its WAL tail as a crash would.
-        pub(crate) fn restarted(&self) -> Self {
-            Self {
-                inner: Arc::clone(&self.inner),
-                uploads: watch::Sender::new(WalUploads::Open),
-            }
-        }
+        let tenant = DataScope::Tenant(TenantId::from_u128(1));
+        assert!(
+            matches!(
+                VectorCacheWriteSet::default().record_planned(&handle(tenant), &plan),
+                Err(HelixDbError::InvariantViolation(_))
+            ),
+            "a write outside the handle's data scope fails closed"
+        );
+        let checkpoint = write.checkpoint();
+        write.put(b"not a vector key", b"x").unwrap();
+        assert!(
+            matches!(
+                VectorCacheWriteSet::default().record_planned(
+                    &handle(DataScope::LegacyUnscoped),
+                    &write.plan_since(checkpoint).unwrap()
+                ),
+                Err(HelixDbError::InvariantViolation(_))
+            ),
+            "a non-vector key fails closed"
+        );
+        txn.rollback();
     }
-
-    impl std::fmt::Display for GatedWalStore {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("gated-wal-memory")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for GatedWalStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            options: PutOptions,
-        ) -> ObjectStoreResult<PutResult> {
-            if location.as_ref().contains("/wal/") {
-                let uploads = *self
-                    .uploads
-                    .subscribe()
-                    .wait_for(|uploads| *uploads != WalUploads::Held)
-                    .await
-                    .expect("the gate outlives its store");
-                if uploads == WalUploads::Failing {
-                    return Err(slatedb::object_store::Error::NotImplemented {
-                        operation: "put".to_string(),
-                        implementer: self.to_string(),
-                    });
-                }
-            }
-            self.inner.put_opts(location, payload, options).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            options: PutMultipartOptions,
-        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, options).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> ObjectStoreResult<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, ObjectStoreResult<Path>>,
-        ) -> BoxStream<'static, ObjectStoreResult<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> ObjectStoreResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> ObjectStoreResult<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use bytes::Bytes;
-    use slatedb::object_store::ObjectStore;
-    use slatedb::{DbTransaction, IsolationLevel};
-
-    use super::super::registry::{VectorCacheRegistry, VectorCacheVisibility};
-    use super::super::store::VectorMemoryStore;
-    use super::gated_wal::{GatedWalStore, WalUploads};
-    use super::*;
-    use crate::encoding::keys::scope::DataScope;
-    use crate::search::vector::distance::Cosine;
-    use crate::search::vector::{VectorDimension, VectorGenerationIdentity};
 
     /// Builds a distinct descriptor identity for write-set isolation tests.
     fn handle(generation: u64) -> ValidatedVectorGenerationHandle {
@@ -581,23 +550,22 @@ mod tests {
 
     impl FencedWriter {
         async fn open(name: &str) -> Self {
-            let gate = Arc::new(GatedWalStore::new());
+            let gate = Arc::new(GatedWalStore::default());
             let db = slatedb::Db::builder(name, Arc::clone(&gate) as Arc<dyn ObjectStore>)
                 .build()
                 .await
                 .unwrap();
-            let registry = VectorCacheRegistry::new(VectorCacheVisibility::CommitFenced);
+            let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
             let handle = handle(1);
-            let resident = Arc::new(VectorMemoryStore::new(
+            let mut builder = VectorMemoryStoreBuilder::new(
                 DataScope::LegacyUnscoped,
                 handle.physical_index_id(),
                 db.snapshot().unwrap().seq(),
-            ));
-            resident.insert_upper_vector(7, Bytes::from_static(b"stale"));
-            resident.insert_upper_vector(8, Bytes::from_static(b"untouched"));
-            let (entry, owns_hydration) = registry.entry_for(&handle);
-            assert!(owns_hydration);
-            assert!(entry.finish_hydration(Arc::clone(&resident)));
+            );
+            builder.insert_upper_vector(7, Bytes::from_static(b"stale"));
+            builder.insert_upper_vector(8, Bytes::from_static(b"untouched"));
+            assert!(registry.publish_hydrated(&handle, builder.build()).await);
+            let resident = Arc::clone(registry.resident_guard_for(&handle).unwrap().store());
             Self {
                 gate,
                 db,
@@ -641,7 +609,7 @@ mod tests {
             .put(b"inline-key", Bytes::from_static(b"value"))
             .unwrap();
 
-        assert!(commit_fenced(transaction, Vec::new(), |_| {})
+        assert!(applied::commit(transaction, VectorCacheFences::default())
             .await
             .unwrap()
             .is_some());
@@ -653,8 +621,8 @@ mod tests {
     async fn fenced_commit_resolves_once_applied_and_returns_once_durable() {
         let writer = FencedWriter::open("fenced-commit-durable").await;
         let (transaction, fences) = writer.fenced_transaction().await;
-        writer.gate.uploads.send_replace(WalUploads::Held);
-        let mut commit = Box::pin(commit_fenced(transaction, fences, |_| {}));
+        writer.gate.hold();
+        let mut commit = Box::pin(applied::commit(transaction, VectorCacheFences(fences)));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 tokio::select! {
@@ -686,7 +654,7 @@ mod tests {
             "the caller still waits for the write to become durable"
         );
 
-        writer.gate.uploads.send_replace(WalUploads::Open);
+        writer.gate.release();
         assert!(commit.await.unwrap().is_some());
         writer.db.close().await.unwrap();
     }
@@ -695,8 +663,8 @@ mod tests {
     async fn cancelled_fenced_commit_still_resolves_its_fence_on_the_detached_task() {
         let writer = FencedWriter::open("fenced-commit-cancelled").await;
         let (transaction, fences) = writer.fenced_transaction().await;
-        writer.gate.uploads.send_replace(WalUploads::Held);
-        let mut commit = Box::pin(commit_fenced(transaction, fences, |_| {}));
+        writer.gate.hold();
+        let mut commit = Box::pin(applied::commit(transaction, VectorCacheFences(fences)));
         assert!(futures::poll!(commit.as_mut()).is_pending());
         drop(commit);
 
@@ -716,7 +684,7 @@ mod tests {
         assert!(guard.store().get_upper_vector(8).is_some());
         drop(guard);
 
-        writer.gate.uploads.send_replace(WalUploads::Open);
+        writer.gate.release();
         writer.db.close().await.unwrap();
     }
 
@@ -724,9 +692,9 @@ mod tests {
     async fn fenced_commit_evicts_when_storage_fails_after_applying_the_batch() {
         let writer = FencedWriter::open("fenced-commit-post-apply-error").await;
         let (transaction, fences) = writer.fenced_transaction().await;
-        writer.gate.uploads.send_replace(WalUploads::Failing);
+        writer.gate.fail();
 
-        let error = commit_fenced(transaction, fences, |_| {})
+        let error = applied::commit(transaction, VectorCacheFences(fences))
             .await
             .unwrap_err();
 
@@ -753,7 +721,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = commit_fenced(transaction, fences, |_| {})
+        let error = applied::commit(transaction, VectorCacheFences(fences))
             .await
             .unwrap_err();
 
@@ -770,6 +738,176 @@ mod tests {
             "a rejected batch changes no row"
         );
         drop(guard);
+        writer.db.close().await.unwrap();
+    }
+
+    /// What a fenced commit's apply observer saw: whether the fence still
+    /// counted an unresolved commit, then the applied sequence, if any.
+    type Observed = Arc<Mutex<Option<(bool, Option<u64>)>>>;
+
+    /// An apply participant that records what it saw into its slot.
+    struct Observer {
+        fence: Arc<VectorMemoryPendingDirtyRows>,
+        slot: Observed,
+    }
+
+    impl applied::Participant for Observer {
+        fn settling(&self) -> applied::Settling {
+            applied::Settling::Inline
+        }
+
+        async fn resolve(self, outcome: applied::ApplyOutcome) {
+            let sequence = match outcome {
+                applied::ApplyOutcome::Applied(sequence) => Some(sequence),
+                applied::ApplyOutcome::Rejected | applied::ApplyOutcome::Uncertain => None,
+            };
+            *self.slot.lock() = Some((self.fence.has_pending_commits(), sequence));
+        }
+    }
+
+    impl FencedWriter {
+        /// An apply observer recording what it saw into the returned slot.
+        fn observer(&self) -> (Observed, Observer) {
+            let observed = Observed::default();
+            let fence = Arc::clone(
+                self.registry
+                    .resident_guard_for(&self.handle)
+                    .unwrap()
+                    .pending_dirty(),
+            );
+            let slot = Arc::clone(&observed);
+            (observed, Observer { fence, slot })
+        }
+    }
+
+    /// The apply observer runs once every fence resolved and before the
+    /// durability wait ends; the caller returns the handle it saw.
+    #[tokio::test]
+    async fn fenced_commit_observes_the_apply_after_its_fences_and_before_durability() {
+        let writer = FencedWriter::open("fenced-commit-observed").await;
+        let (transaction, fences) = writer.fenced_transaction().await;
+        let (observed, observer) = writer.observer();
+        writer.gate.hold();
+        let mut commit = Box::pin(applied::commit(
+            transaction,
+            (VectorCacheFences(fences), observer),
+        ));
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut commit => panic!("a held WAL upload cannot finish: {result:?}"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+                if let Some(seen) = *observed.lock() {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .expect("the observer runs while the WAL upload is still held");
+        let applied_seq = writer.db.snapshot().unwrap().seq();
+        assert_eq!(seen, (false, Some(applied_seq)));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut commit)
+                .await
+                .is_err(),
+            "the caller still waits for the write to become durable"
+        );
+        writer.gate.release();
+        let handle = commit
+            .await
+            .unwrap()
+            .expect("a batch with writes has a handle");
+        assert_eq!(handle.seqnum(), applied_seq);
+        writer.db.close().await.unwrap();
+    }
+
+    /// A caller that drops a fenced commit still has its apply observed, on
+    /// the detached task that resolves the fences.
+    #[tokio::test]
+    async fn cancelled_fenced_commit_still_observes_its_apply() {
+        let writer = FencedWriter::open("fenced-commit-cancelled-observed").await;
+        let (transaction, fences) = writer.fenced_transaction().await;
+        let (observed, observer) = writer.observer();
+        writer.gate.hold();
+        let mut commit = Box::pin(applied::commit(
+            transaction,
+            (VectorCacheFences(fences), observer),
+        ));
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        drop(commit);
+
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(seen) = *observed.lock() {
+                    break seen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the detached commit observes its apply after the caller is gone");
+        assert_eq!(seen, (false, Some(writer.db.snapshot().unwrap().seq())));
+        writer.gate.release();
+        writer.db.close().await.unwrap();
+    }
+
+    /// A fenced transaction with nothing to write applies nothing: no
+    /// handle, its fences released without eviction, and the observer told
+    /// nothing applied.
+    #[tokio::test]
+    async fn empty_fenced_commit_releases_its_fences_without_eviction() {
+        let writer = FencedWriter::open("fenced-commit-empty").await;
+        let writes = VectorCacheWriteSet::default();
+        writes.dirty_rows_for(&writer.handle).mark_node_dirty(7);
+        let fences = writes
+            .entries()
+            .iter()
+            .filter_map(|write| writer.registry.prepare_commit(write))
+            .collect::<Vec<_>>();
+        assert_eq!(fences.len(), 1);
+        let transaction = writer.db.begin(IsolationLevel::Snapshot).unwrap();
+        let (observed, observer) = writer.observer();
+
+        assert!(
+            applied::commit(transaction, (VectorCacheFences(fences), observer))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(*observed.lock(), Some((false, None)));
+        assert!(writer.resident.get_upper_vector(7).is_some());
+        let guard = writer
+            .registry
+            .read_guard_for(&writer.handle, u64::MAX)
+            .expect("an empty commit leaves the store current");
+        assert_eq!(guard.pending_dirty().generation(), 0);
+        drop(guard);
+        writer.db.close().await.unwrap();
+    }
+
+    /// A conflict applies nothing: the observer is told so once the fences
+    /// are released.
+    #[tokio::test]
+    async fn conflicting_fenced_commit_observes_nothing_applied() {
+        let writer = FencedWriter::open("fenced-commit-conflict-observed").await;
+        let (transaction, fences) = writer.fenced_transaction().await;
+        writer
+            .db
+            .put(b"fenced-key", Bytes::from_static(b"competing"))
+            .await
+            .unwrap();
+        let (observed, observer) = writer.observer();
+
+        let error = applied::commit(transaction, (VectorCacheFences(fences), observer))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), slatedb::ErrorKind::Transaction);
+        assert_eq!(*observed.lock(), Some((false, None)));
+        assert!(writer.resident.get_upper_vector(7).is_some());
         writer.db.close().await.unwrap();
     }
 

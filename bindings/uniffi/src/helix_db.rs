@@ -489,6 +489,55 @@ mod tests {
         db.close().await.expect("DB should close");
     }
 
+    /// Both database error shapes for a conflict carry the same code, so only a
+    /// write that really loses its commit shows which category callers get.
+    #[tokio::test]
+    async fn a_write_that_loses_its_commit_is_a_transaction_failure() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "uniffi-write-conflict".to_string(),
+        })
+        .await
+        .expect("in-memory DB should open");
+        db.cypher_json(br#"{"query":"CREATE (:Counter {n: 0})"}"#.to_vec())
+            .await
+            .expect("counter should be created");
+
+        let mut committed = 0;
+        let mut conflicts = 0;
+        for _ in 0..200 {
+            let mut writes = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let db = std::sync::Arc::clone(&db);
+                writes.spawn(async move {
+                    db.cypher_json(br#"{"query":"MATCH (c:Counter) SET c.n = c.n + 1"}"#.to_vec())
+                        .await
+                });
+            }
+            while let Some(write) = writes.join_next().await {
+                match write.expect("write task should not panic") {
+                    Ok(_) => committed += 1,
+                    Err(HelixError::Transaction { error, .. }) => {
+                        assert_eq!(error, "transaction_conflict");
+                        conflicts += 1;
+                    }
+                    Err(error) => panic!("unexpected write failure: {error:?}"),
+                }
+            }
+            if conflicts > 0 {
+                break;
+            }
+        }
+        assert!(conflicts > 0, "no write lost its commit");
+
+        let count = db
+            .cypher_json(br#"{"query":"MATCH (c:Counter) RETURN c.n AS n"}"#.to_vec())
+            .await
+            .expect("counter should read");
+        let count: serde_json::Value = serde_json::from_slice(&count).expect("rows are JSON");
+        assert_eq!(count["rows"], serde_json::json!([[committed]]));
+        db.close().await.expect("DB should close");
+    }
+
     #[tokio::test]
     async fn sql_json_executes_and_explains_without_writing() {
         let db = HelixDB::open(HelixDbSource::InMemory {
@@ -644,6 +693,177 @@ mod tests {
                 if error == "invalid_query_json"
                     && msg.starts_with("Query error: invalid query JSON:")
         ));
+    }
+
+    /// A query vector or a written vector property that an Active vector
+    /// index rejects is the caller's mistake, with a fixed code and message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rejected_vectors_are_invalid_requests_with_a_fixed_code_and_message() {
+        use helix_ast::batch::write_batch;
+        use helix_ast::index::{IndexSpec, VectorDistanceMetric};
+        use helix_ast::query::QueryValue;
+        use helix_ast::value::PropertyInput;
+
+        const LABEL: &str = "PinnedVector";
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "uniffi-vector-validation-errors".to_string(),
+        })
+        .await
+        .expect("in-memory DB should open");
+        for (property, metric) in [
+            ("euclidean", VectorDistanceMetric::Euclidean),
+            ("cosine", VectorDistanceMetric::Cosine),
+            ("manhattan", VectorDistanceMetric::Manhattan),
+        ] {
+            let receipt = db
+                .inner
+                .query(QueryRequest::write(
+                    write_batch()
+                        .var_as(
+                            "operation",
+                            g().create_index_if_not_exists(IndexSpec::node_vector(
+                                LABEL,
+                                property,
+                                std::num::NonZeroUsize::new(3).unwrap(),
+                                metric,
+                                None::<String>,
+                            )),
+                        )
+                        .returning(["operation"]),
+                ))
+                .await
+                .expect("vector index build is accepted");
+            let operation_id = receipt["operation"]["operation_id"]
+                .as_str()
+                .expect("an accepted build names its operation")
+                .to_owned();
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let status = db
+                        .inner
+                        .query(QueryRequest::read(
+                            read_batch()
+                                .var_as("status", g().get_index_operation(operation_id.as_str()))
+                                .returning(["status"]),
+                        ))
+                        .await
+                        .expect("operation status reads");
+                    match status["status"]["status"].as_str() {
+                        Some("succeeded") => break,
+                        Some("queued" | "running") => tokio::task::yield_now().await,
+                        state => panic!("{property} build reached {state:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("an empty vector index activates within thirty seconds");
+        }
+
+        let search = |property: &str, vector: &[f32]| {
+            QueryRequest::read(
+                read_batch()
+                    .var_as(
+                        "ids",
+                        g().vector_search_nodes_with(
+                            LABEL,
+                            property,
+                            PropertyInput::param("query"),
+                            1_usize,
+                            None,
+                        )
+                        .id(),
+                    )
+                    .returning(["ids"]),
+            )
+            .with_parameter_value(
+                "query",
+                QueryValue::Array(vector.iter().copied().map(QueryValue::F32).collect()),
+            )
+        };
+        let insert = |property: &str, vector: &[f32]| {
+            QueryRequest::write(
+                write_batch()
+                    .var_as(
+                        "id",
+                        g().add_n(
+                            LABEL,
+                            vec![(property, PropertyInput::from(vector.to_vec()))],
+                        )
+                        .id(),
+                    )
+                    .returning(["id"]),
+            )
+        };
+        let vectors: [(&str, &str, &[f32], &str, &str); 6] = [
+            (
+                "dimension mismatch",
+                "euclidean",
+                &[1.0, 2.0],
+                "invalid_vector_dimension",
+                "Invalid vector dimension: expected 3, got 2",
+            ),
+            (
+                "not a number",
+                "euclidean",
+                &[1.0, f32::NAN, 3.0],
+                "invalid_vector_component",
+                "Invalid vector component at index 1: value must be finite",
+            ),
+            (
+                "infinite",
+                "cosine",
+                &[1.0, 2.0, f32::NEG_INFINITY],
+                "invalid_vector_component",
+                "Invalid vector component at index 2: value must be finite",
+            ),
+            (
+                "zero-norm cosine",
+                "cosine",
+                &[0.0, -0.0, 0.0],
+                "zero_norm_cosine_vector",
+                "Invalid cosine vector: norm must be non-zero",
+            ),
+            (
+                "Euclidean magnitude",
+                "euclidean",
+                &[1.0, -1e19, 0.0],
+                "vector_component_magnitude_exceeded",
+                "Euclidean vector dimension 3 component 1 magnitude 10000000000000000000 exceeds \
+                 inclusive maximum 3765425700000000000",
+            ),
+            (
+                "Manhattan magnitude",
+                "manhattan",
+                &[3e37, 0.0, 0.0],
+                "vector_component_magnitude_exceeded",
+                "Manhattan vector dimension 3 component 0 magnitude \
+                 30000000000000000000000000000000000000 exceeds inclusive maximum \
+                 28356862000000000000000000000000000000",
+            ),
+        ];
+
+        for (path, request) in [
+            ("search", &search as &dyn Fn(&str, &[f32]) -> QueryRequest),
+            ("insert", &insert),
+        ] {
+            for (case, property, vector, code, message) in vectors {
+                // A non-finite query vector cannot be bound as a parameter.
+                if path == "search" && !vector.iter().all(|value| value.is_finite()) {
+                    continue;
+                }
+                let name = format!("{path}: {case}");
+                let error = db
+                    .inner
+                    .query(request(property, vector))
+                    .await
+                    .expect_err(&name);
+                let HelixError::InvalidRequest { error, msg } = HelixError::from(error) else {
+                    panic!("{name}: not an invalid request");
+                };
+                assert_eq!((error.as_str(), msg.as_str()), (code, message), "{name}");
+            }
+        }
+        db.close().await.expect("DB should close");
     }
 
     #[tokio::test]
