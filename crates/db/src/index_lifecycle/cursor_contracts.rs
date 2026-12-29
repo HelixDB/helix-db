@@ -164,11 +164,13 @@ fn physical_vector_id(element_kind: IndexElementKind) -> u64 {
         IndexElementKind::Node => crate::config::VectorElementType::Node,
         IndexElementKind::Edge => crate::config::VectorElementType::Edge,
     };
-    crate::search::vector::index_id_from_name(&crate::search::vector_index_name(
-        element_type,
-        "Document",
-        "value",
-    ))
+    crate::encoding::v2::keys::indexes::vector::names::index_id_from_name(
+        &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+            element_type,
+            "Document",
+            "value",
+        ),
+    )
 }
 
 fn vector_cursor(scope: DataScope, key: VectorKey) -> IndexCursor {
@@ -417,7 +419,7 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 node,
                 IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                     VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                        lane: LegacyVectorValidationLane::Core,
+                        lane: VectorStorageLane::Core,
                         cursor: Some(legacy_core),
                         counters: OperationCounters::default(),
                     }),
@@ -433,7 +435,7 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 node,
                 IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                     VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                        lane: LegacyVectorValidationLane::Hot,
+                        lane: VectorStorageLane::Hot,
                         cursor: Some(legacy_hot),
                         counters: OperationCounters::default(),
                     }),
@@ -449,7 +451,7 @@ fn valid_stage_cases(scope: DataScope) -> Vec<CursorStageCase> {
                 node,
                 IndexOperationProgress::VectorBuild(VectorBuildProgress::Constructing(
                     VectorBuildStage::AdoptLegacy(LegacyVectorValidationProgress {
-                        lane: LegacyVectorValidationLane::Layer0,
+                        lane: VectorStorageLane::Layer0,
                         cursor: Some(legacy_layer_zero),
                         counters: OperationCounters::default(),
                     }),

@@ -303,6 +303,12 @@ impl<'db> ExecutionContext<'db> {
             for (row, ids) in window.iter().zip(parents) {
                 for id in ids? {
                     self.check_execution_deadline()?;
+                    if expanded
+                        .len()
+                        .is_multiple_of(crate::cooperate::ITEMS_PER_UNIT)
+                    {
+                        tokio::task::consume_budget().await;
+                    }
                     let mut next = row.clone();
                     next.set_current(match plan.output {
                         ir::ExpandOutput::Nodes => ElementRef::Node(id),

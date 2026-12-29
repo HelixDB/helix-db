@@ -1004,22 +1004,23 @@ mod whole_value {
                         .collect::<Vec<_>>();
                     for row_bytes in [0, 1, sizes[0], sizes[0] + sizes[1], 512, usize::MAX] {
                         let before = budget.reads();
-                        let expanded = context
-                            .expansion_batch(
-                                rows,
-                                &plan,
-                                label.as_ref(),
-                                Some(Bound {
-                                    ids: usize::MAX,
-                                    row_bytes,
-                                }),
-                                &Scans::default(),
-                            )
-                            .await
-                            .unwrap()
-                            .into_iter()
-                            .map(Result::unwrap)
-                            .collect::<Vec<_>>();
+                        // Without pauses: one lets concurrent point gets past
+                        // the bound start, which are read and dropped.
+                        let expanded = tokio::task::unconstrained(context.expansion_batch(
+                            rows,
+                            &plan,
+                            label.as_ref(),
+                            Some(Bound {
+                                ids: usize::MAX,
+                                row_bytes,
+                            }),
+                            &Scans::default(),
+                        ))
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                        .collect::<Vec<_>>();
                         let reads = budget.reads();
                         let case = format!("{plan:?} {write_scope} {row_bytes}");
                         assert!(!expanded.is_empty(), "{case}");

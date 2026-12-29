@@ -427,7 +427,7 @@ impl MutationIndexCatalog {
                     );
                 }
                 ValidatedDynamicIndexDefinition::Vector(definition) => {
-                    let ordinal = vector.include_catalog_entry(entry)?;
+                    let ordinal = vector.include_catalog_entry(entry, definition)?;
                     routes.register(
                         definition.element_kind(),
                         definition.label().as_str(),
@@ -594,7 +594,7 @@ mod tests {
         PhysicalGeneration, VectorGenerationDescriptor, VectorPhysicalIndexId,
         VectorPhysicalLayout,
     };
-    use crate::search::vector::VectorDistanceMetric;
+    use crate::vector_model::VectorDistanceMetric;
 
     struct CountingCatalogRead<'a> {
         transaction: &'a slatedb::DbTransaction,

@@ -210,12 +210,9 @@ async fn build(store: Arc<dyn ObjectStore>) {
                     &batch,
                 )
                 .unwrap();
-            crate::index_lifecycle::queue::shared::commit_recorded(
-                transaction,
-                queues.shared().begin_commit(changes),
-            )
-            .await
-            .unwrap();
+            crate::transaction::applied::commit(transaction, queues.shared().begin_commit(changes))
+                .await
+                .unwrap();
         }
     }
     storage

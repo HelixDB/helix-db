@@ -1,12 +1,12 @@
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
-
+use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
-    distance::Distance,
+    distance::{ActiveVectorSemantics, Distance},
     item::Item,
-    spaces::simple::{dot_product, manhattan_distance},
+    kernel::{dot_product, manhattan_distance},
     unaligned_vector::UnalignedVector,
+    VectorDistanceMetric,
 };
 
 /// A taxicab geometry or a Manhattan geometry is a geometry whose usual distance function
@@ -16,8 +16,7 @@ use crate::search::vector::{
 pub enum Manhattan {}
 
 /// The header of Manhattan item nodes.
-#[repr(C)]
-#[derive(Pod, Zeroable, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct NodeHeaderManhattan {
     /// An extra constant term to determine the offset of the plane
     bias: f32,
@@ -32,21 +31,27 @@ impl fmt::Debug for NodeHeaderManhattan {
 
 impl Distance for Manhattan {
     type Header = NodeHeaderManhattan;
-    type VectorCodec = f32;
 
-    fn name() -> &'static str {
-        "manhattan"
+    const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
+        metric: VectorDistanceMetric::Manhattan,
+        codec: vector_values::ActiveVectorCodec::F32V1,
+        score: vector_values::ActiveScoreSemantic::ManhattanF32V1,
+        cosine_norm: vector_values::CosineNormPolicyId::NotApplicable,
+    };
+
+    fn new_header(_vector: &UnalignedVector) -> Self::Header {
+        NodeHeaderManhattan { bias: 0.0 }
     }
 
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
-        NodeHeaderManhattan { bias: 0.0 }
+    fn stored_header(header: &Self::Header) -> f32 {
+        header.bias
     }
 
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32 {
         manhattan_distance(&p.vector, &q.vector)
     }
 
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(v: &UnalignedVector) -> f32 {
         dot_product(v, v).sqrt()
     }
 }

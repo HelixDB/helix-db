@@ -1,0 +1,813 @@
+//! A borrowed transaction view that records its final write set with
+//! SlateDB's last-write-wins semantics.
+//!
+//! [`Recording`] forwards each put and delete to the caller-owned
+//! transaction while retaining only the latest operation for each encoded
+//! key, as a SlateDB `WriteBatch` does. A builder can stage a deterministic
+//! mutation in an uncommitted planning transaction, read its
+//! [`WriteMeasurement`], admit or reject it, and then apply the captured
+//! [`PlannedWrites`] to the transaction that commits it, without staging the
+//! mutation twice.
+//!
+//! Keys and values are opaque here: measurement counts their encoded bytes
+//! and nothing wraps or changes them. A [`Hooks`] value supplied by the
+//! caller observes or fails each storage call; it never sees the bytes.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+
+use super::{Mutation, ReadKind};
+
+/// What a recording view runs around each storage call, for callers that
+/// observe or fail them.
+pub(crate) trait Hooks: Clone + Send + Sync + 'static {
+    /// Runs before a write is staged; an error fails the write unstaged.
+    fn before_write(&self) -> Result<(), slatedb::Error>;
+
+    /// Runs once a write is staged in the transaction.
+    fn staged(&self, write: StagedWrite);
+
+    /// Runs before a read reaches the transaction, once its frame is
+    /// admitted; an error fails the read before it starts.
+    fn before_read(&self, kind: ReadKind) -> Result<(), slatedb::Error>;
+}
+
+/// The encoded sizes of one staged write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagedWrite {
+    Put {
+        key_bytes: usize,
+        value_bytes: usize,
+    },
+    Delete {
+        key_bytes: usize,
+    },
+}
+
+/// Exact final writes staged in one SlateDB transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct WriteMeasurement {
+    operations: u64,
+    encoded_bytes: u64,
+}
+
+impl WriteMeasurement {
+    /// Returns the identity measurement for a transaction with no writes.
+    pub(crate) const fn zero() -> Self {
+        Self {
+            operations: 0,
+            encoded_bytes: 0,
+        }
+    }
+
+    /// Returns the unique final put/delete count after same-key replacement.
+    pub(crate) const fn operations(self) -> u64 {
+        self.operations
+    }
+
+    /// Returns final encoded key bytes plus put-value bytes.
+    ///
+    /// Deletes contribute their encoded key bytes and no value bytes, matching
+    /// the measurement convention used by the lifecycle backfill budget.
+    pub(crate) const fn encoded_bytes(self) -> u64 {
+        self.encoded_bytes
+    }
+
+    /// Constructs an exact prediction produced by a typed storage boundary.
+    pub(crate) const fn from_exact_parts(operations: u64, encoded_bytes: u64) -> Self {
+        Self {
+            operations,
+            encoded_bytes,
+        }
+    }
+}
+
+/// Borrowed SlateDB transaction that records its final write set.
+///
+/// Read methods keep the borrowed transaction's admission contract, so reads
+/// observe earlier staged writes exactly as normal. Callers must use this
+/// type's `put`, `put_bytes`, and `delete` methods for every write that
+/// belongs to the measured invariant.
+pub(crate) struct Recording<'txn, H: Hooks> {
+    inner: super::View<'txn>,
+    recorder: Recorder<H>,
+}
+
+impl<'txn, H: Hooks + Default> Recording<'txn, H> {
+    /// Starts empty measurement around an existing caller-owned transaction.
+    pub(crate) fn new(inner: &'txn impl Mutation) -> Self {
+        Recorder::new().bind(inner)
+    }
+}
+
+impl<'txn, H: Hooks> Recording<'txn, H> {
+    /// Starts empty measurement whose storage calls run `hooks`.
+    #[cfg(test)]
+    pub(crate) fn with_hooks(inner: &'txn impl Mutation, hooks: H) -> Self {
+        Recorder::with_hooks(hooks).bind(inner)
+    }
+
+    /// The hooks every storage call of this view runs.
+    #[cfg(test)]
+    pub(crate) fn hooks(&self) -> &H {
+        &self.recorder.hooks
+    }
+
+    /// Captures an opaque boundary before one indivisible mutation.
+    ///
+    /// Pass the returned value to [`Self::plan_since`] after staging the
+    /// mutation. Checkpoints belong only to this recorder and are monotonic
+    /// in write-call order.
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            recorder_identity: Arc::clone(&self.recorder.identity),
+            revision: self.recorder.writes.lock().revision,
+        }
+    }
+
+    /// Stages one put and records its final encoded key/value size.
+    pub(crate) fn put<K, V>(&self, key: K, value: V) -> Result<(), slatedb::Error>
+    where
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        self.put_bytes(
+            Bytes::copy_from_slice(key.as_ref()),
+            Bytes::copy_from_slice(value.as_ref()),
+        )
+    }
+
+    /// Stages an owned-byte put without changing its current encoded bytes.
+    pub(crate) fn put_bytes(&self, key: Bytes, value: Bytes) -> Result<(), slatedb::Error> {
+        self.recorder.hooks.before_write()?;
+        self.inner.put_bytes(key.clone(), value.clone())?;
+        self.recorder.hooks.staged(StagedWrite::Put {
+            key_bytes: key.len(),
+            value_bytes: value.len(),
+        });
+        self.recorder
+            .writes
+            .lock()
+            .record(key, FinalWriteKind::Put { value });
+        Ok(())
+    }
+
+    /// Stages one delete and replaces any earlier measured operation for its key.
+    pub(crate) fn delete<K>(&self, key: K) -> Result<(), slatedb::Error>
+    where
+        K: AsRef<[u8]>,
+    {
+        self.recorder.hooks.before_write()?;
+        let key = Bytes::copy_from_slice(key.as_ref());
+        self.inner.delete(key.clone())?;
+        self.recorder.hooks.staged(StagedWrite::Delete {
+            key_bytes: key.len(),
+        });
+        self.recorder
+            .writes
+            .lock()
+            .record(key, FinalWriteKind::Delete);
+        Ok(())
+    }
+
+    /// Calculates the exact final unique operation and encoded-byte totals.
+    ///
+    /// Call this only after the complete invariant has been staged. The
+    /// returned result ignores superseded same-key operations exactly as the
+    /// underlying SlateDB batch does.
+    pub(crate) fn measurement(&self) -> Result<WriteMeasurement, MeasurementError> {
+        self.recorder.writes.lock().measurement_after(None)
+    }
+
+    /// Atomically snapshots final unique writes touched after a checkpoint.
+    ///
+    /// A key written multiple times after `checkpoint` contributes only its
+    /// final operation. A key staged by an earlier entity and rewritten by this
+    /// entity is included, which makes this the indivisible current-entity
+    /// mutation rather than a numeric difference between two cumulative totals.
+    /// The returned write order is deterministic encoded-key order and an empty
+    /// mutation remains a valid plan.
+    pub(crate) fn plan_since(
+        &self,
+        checkpoint: Checkpoint,
+    ) -> Result<PlannedWrites, MeasurementError> {
+        let writes = self.recorder.writes.lock();
+        if !Arc::ptr_eq(&checkpoint.recorder_identity, &self.recorder.identity)
+            || checkpoint.revision > writes.revision
+        {
+            return Err(MeasurementError::ForeignCheckpoint);
+        }
+        writes.plan_after(&checkpoint)
+    }
+}
+
+/// Exact encoded write retained by one plan.
+#[derive(Debug)]
+enum PlannedWrite {
+    Put { key: Bytes, value: Bytes },
+    Delete { key: Bytes },
+}
+
+/// Opaque exact mutation captured from one recorder.
+#[derive(Debug)]
+pub(crate) struct PlannedWrites {
+    writes: Vec<PlannedWrite>,
+    measurement: WriteMeasurement,
+}
+
+impl PlannedWrites {
+    /// Returns the exact last-write-wins measurement captured with this plan.
+    pub(crate) const fn measurement(&self) -> WriteMeasurement {
+        self.measurement
+    }
+
+    /// Iterates the encoded keys this plan writes, in encoded-key order.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.writes.iter().map(|write| match write {
+            PlannedWrite::Put { key, .. } | PlannedWrite::Delete { key } => key.as_ref(),
+        })
+    }
+
+    /// Consumes this plan and stages its encoded writes in the target transaction.
+    ///
+    /// The planning and target transactions must begin from the same committed
+    /// state. Lifecycle callers establish that contract only while they are the
+    /// sole writer of what they planned: a hidden generation's build, or the
+    /// queue publisher of an Active one. Any staging failure must abort the
+    /// target transaction.
+    pub(crate) fn apply_to(self, target: &impl Mutation) -> Result<(), slatedb::Error> {
+        self.apply_with(|write| match write {
+            PlannedWrite::Put { key, value } => target.put_bytes(key, value),
+            PlannedWrite::Delete { key } => target.delete(key),
+        })
+    }
+
+    fn apply_with(
+        self,
+        mut apply: impl FnMut(PlannedWrite) -> Result<(), slatedb::Error>,
+    ) -> Result<(), slatedb::Error> {
+        for write in self.writes {
+            apply(write)?;
+        }
+        Ok(())
+    }
+}
+
+/// Shareable measurement state for successive planning calls on one transaction.
+///
+/// A streaming planner owns one recorder for its one-shot planning
+/// transaction and calls [`Self::bind`] for each bounded source chunk. This
+/// retains cumulative last-write-wins identity without storing a transaction
+/// reference inside the planner or extending its lifetime.
+#[derive(Clone)]
+pub(crate) struct Recorder<H: Hooks> {
+    identity: Arc<()>,
+    writes: Arc<Mutex<WriteState>>,
+    /// What every transaction bound to this recorder runs around each
+    /// storage call.
+    hooks: H,
+}
+
+impl<H: Hooks + Default> Recorder<H> {
+    /// Creates an empty transaction-local write recorder.
+    pub(crate) fn new() -> Self {
+        Self::with_hooks(H::default())
+    }
+}
+
+impl<H: Hooks> Recorder<H> {
+    /// Creates an empty recorder whose bound transactions run `hooks`.
+    pub(crate) fn with_hooks(hooks: H) -> Self {
+        Self {
+            identity: Arc::new(()),
+            writes: Arc::new(Mutex::new(WriteState::default())),
+            hooks,
+        }
+    }
+
+    /// Borrows a SlateDB transaction while sharing this recorder's write state.
+    pub(crate) fn bind<'txn>(&self, inner: &'txn impl Mutation) -> Recording<'txn, H> {
+        Recording {
+            inner: inner.mutation_view(),
+            recorder: self.clone(),
+        }
+    }
+}
+
+impl<H: Hooks> super::ReadSource for Recording<'_, H> {
+    fn read_context(&self) -> super::ReadContext<'_> {
+        super::ReadSource::read_context(&self.inner)
+    }
+
+    fn before_read(&self, kind: ReadKind) -> Result<(), slatedb::Error> {
+        self.recorder.hooks.before_read(kind)
+    }
+}
+
+/// Opaque write-order boundary owned by one shared recorder.
+///
+/// Recorder identity prevents a numerically plausible checkpoint from another
+/// planning transaction from silently producing an incomplete measurement.
+#[derive(Debug, Clone)]
+pub(crate) struct Checkpoint {
+    recorder_identity: Arc<()>,
+    revision: u64,
+}
+
+/// Final same-key operation and its most recent write-call revision.
+struct FinalWrite {
+    kind: FinalWriteKind,
+    revision: u64,
+}
+
+/// Current final operation retained for one encoded key.
+enum FinalWriteKind {
+    Put { value: Bytes },
+    Delete,
+}
+impl FinalWriteKind {
+    /// Returns encoded key bytes plus put-value bytes using lossless accounting.
+    fn encoded_bytes(&self, key_bytes: usize) -> u128 {
+        let value_bytes = match self {
+            Self::Put { value } => value.len() as u128,
+            Self::Delete => 0,
+        };
+        (key_bytes as u128)
+            .checked_add(value_bytes)
+            .expect("one in-memory write fits u128")
+    }
+}
+
+/// Last-write-wins map plus final-key order and cached exact byte accounting.
+///
+/// The map is hashed rather than ordered: every staged write looks its key
+/// up, a plan sorts the keys it takes, and nothing reads the map in key order.
+#[derive(Default)]
+struct WriteState {
+    writes: foldhash::HashMap<Bytes, FinalWrite>,
+    writes_by_revision: BTreeMap<u64, Bytes>,
+    encoded_bytes: u128,
+    revision: u64,
+}
+
+impl WriteState {
+    /// Replaces one final key operation and advances the local write order.
+    fn record(&mut self, key: Bytes, kind: FinalWriteKind) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("one transaction cannot stage more than u64 write calls");
+        let encoded_bytes = kind.encoded_bytes(key.len());
+        if let Some(previous) = self.writes.insert(
+            key.clone(),
+            FinalWrite {
+                kind,
+                revision: self.revision,
+            },
+        ) {
+            let removed = self.writes_by_revision.remove(&previous.revision);
+            assert_eq!(
+                removed.as_ref(),
+                Some(&key),
+                "write revision index matches the final-write map"
+            );
+            self.encoded_bytes = self
+                .encoded_bytes
+                .checked_sub(previous.kind.encoded_bytes(key.len()))
+                .expect("write measurement contains the replaced write");
+        }
+        self.encoded_bytes = self
+            .encoded_bytes
+            .checked_add(encoded_bytes)
+            .expect("one in-memory transaction measurement fits u128");
+        let previous_revision = self.writes_by_revision.insert(self.revision, key);
+        assert!(
+            previous_revision.is_none(),
+            "monotonic write revision is unique"
+        );
+    }
+
+    /// Measures all final writes or only keys touched after one checkpoint.
+    fn measurement_after(
+        &self,
+        checkpoint: Option<&Checkpoint>,
+    ) -> Result<WriteMeasurement, MeasurementError> {
+        let Some(checkpoint) = checkpoint else {
+            return Ok(WriteMeasurement {
+                operations: u64::try_from(self.writes.len())
+                    .map_err(|_| MeasurementError::ArithmeticOverflow)?,
+                encoded_bytes: u64::try_from(self.encoded_bytes)
+                    .map_err(|_| MeasurementError::ArithmeticOverflow)?,
+            });
+        };
+        self.writes_by_revision
+            .range((Bound::Excluded(checkpoint.revision), Bound::Unbounded))
+            .try_fold(WriteMeasurement::zero(), |measurement, (_, key)| {
+                let write = self
+                    .writes
+                    .get(key)
+                    .expect("revision index references one final write");
+                Ok(WriteMeasurement {
+                    operations: measurement
+                        .operations
+                        .checked_add(1)
+                        .ok_or(MeasurementError::ArithmeticOverflow)?,
+                    encoded_bytes: measurement
+                        .encoded_bytes
+                        .checked_add(
+                            u64::try_from(write.kind.encoded_bytes(key.len()))
+                                .map_err(|_| MeasurementError::ArithmeticOverflow)?,
+                        )
+                        .ok_or(MeasurementError::ArithmeticOverflow)?,
+                })
+            })
+    }
+
+    /// Captures one sorted plan and its measurement under the same state lock.
+    ///
+    /// Only keys whose final write is newer than `checkpoint` are visited, so
+    /// successive per-entity plans cost their own write count rather than the
+    /// cumulative batch size. The revision index holds each final key exactly
+    /// once; sorting restores the deterministic encoded-key plan order.
+    fn plan_after(&self, checkpoint: &Checkpoint) -> Result<PlannedWrites, MeasurementError> {
+        let mut touched = self
+            .writes_by_revision
+            .range((Bound::Excluded(checkpoint.revision), Bound::Unbounded))
+            .map(|(_, key)| {
+                let write = self
+                    .writes
+                    .get(key)
+                    .expect("revision index references one final write");
+                (key, write)
+            })
+            .collect::<Vec<_>>();
+        touched.sort_unstable_by_key(|&(key, _)| key);
+        let mut measurement = WriteMeasurement::zero();
+        let mut planned = Vec::with_capacity(touched.len());
+        for (key, write) in touched {
+            let key_bytes =
+                u64::try_from(key.len()).map_err(|_| MeasurementError::ArithmeticOverflow)?;
+            let planned_write = match &write.kind {
+                FinalWriteKind::Put { value } => {
+                    let value_bytes = u64::try_from(value.len())
+                        .map_err(|_| MeasurementError::ArithmeticOverflow)?;
+                    measurement.encoded_bytes = measurement
+                        .encoded_bytes
+                        .checked_add(key_bytes)
+                        .and_then(|total| total.checked_add(value_bytes))
+                        .ok_or(MeasurementError::ArithmeticOverflow)?;
+                    PlannedWrite::Put {
+                        key: key.clone(),
+                        value: value.clone(),
+                    }
+                }
+                FinalWriteKind::Delete => {
+                    measurement.encoded_bytes = measurement
+                        .encoded_bytes
+                        .checked_add(key_bytes)
+                        .ok_or(MeasurementError::ArithmeticOverflow)?;
+                    PlannedWrite::Delete { key: key.clone() }
+                }
+            };
+            measurement.operations = measurement
+                .operations
+                .checked_add(1)
+                .ok_or(MeasurementError::ArithmeticOverflow)?;
+            planned.push(planned_write);
+        }
+        Ok(PlannedWrites {
+            writes: planned,
+            measurement,
+        })
+    }
+}
+
+/// Checked conversion or accumulation failure during final measurement.
+///
+/// The messages still name vector writes, the only recorded writes: they
+/// reach clients inside index catalog corruption errors, so they stay as
+/// they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum MeasurementError {
+    /// Operation count or encoded key/value byte accumulation exceeded `u64`.
+    #[error("vector transaction write measurement overflowed u64")]
+    ArithmeticOverflow,
+    /// Checkpoint revision is newer than this measured transaction.
+    #[error("vector write checkpoint does not belong to the measured transaction state")]
+    ForeignCheckpoint,
+}
+
+/// No hooks: what the view's own tests run.
+#[cfg(test)]
+impl Hooks for () {
+    fn before_write(&self) -> Result<(), slatedb::Error> {
+        Ok(())
+    }
+
+    fn staged(&self, _: StagedWrite) {}
+
+    fn before_read(&self, _: ReadKind) -> Result<(), slatedb::Error> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/recording_transaction.rs"]
+mod contract_tests;
+
+#[cfg(test)]
+mod read_admission_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use slatedb::object_store::memory::InMemory;
+    use slatedb::{DbReadOps, IsolationLevel};
+
+    use super::*;
+
+    /// A recording view with no hooks.
+    type Measured<'txn> = Recording<'txn, ()>;
+
+    #[tokio::test]
+    async fn measurement_matches_final_same_key_replacement_semantics() {
+        let db = slatedb::Db::open("vector-write-measurement", Arc::new(InMemory::new()))
+            .await
+            .unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+        let measured = Measured::new(&txn);
+
+        measured.put(b"old", b"stable").unwrap();
+        let checkpoint = measured.checkpoint();
+        measured.put(b"first", b"superseded").unwrap();
+        measured.put(b"first", b"final").unwrap();
+        measured
+            .put_bytes(Bytes::from_static(b"second"), Bytes::from_static(b"value"))
+            .unwrap();
+        measured.delete(b"second").unwrap();
+
+        assert_eq!(
+            measured.measurement().unwrap(),
+            WriteMeasurement {
+                operations: 3,
+                encoded_bytes: (b"old".len()
+                    + b"stable".len()
+                    + b"first".len()
+                    + b"final".len()
+                    + b"second".len()) as u64,
+            }
+        );
+        let plan = measured.plan_since(checkpoint).unwrap();
+        assert_eq!(
+            plan.measurement(),
+            WriteMeasurement {
+                operations: 2,
+                encoded_bytes: (b"first".len() + b"final".len() + b"second".len()) as u64,
+            }
+        );
+        let foreign = Measured::new(&txn).checkpoint();
+        assert!(matches!(
+            measured.plan_since(foreign),
+            Err(MeasurementError::ForeignCheckpoint)
+        ));
+        assert_eq!(measured.get(b"first").await.unwrap().unwrap(), b"final"[..]);
+        assert_eq!(measured.get(b"second").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn recorder_preserves_cumulative_identity_across_short_borrows() {
+        let db = slatedb::Db::open("vector-write-recorder", Arc::new(InMemory::new()))
+            .await
+            .unwrap();
+        let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+        let recorder = Recorder::<()>::new();
+
+        let first = recorder.bind(&txn);
+        first.put(b"shared", b"first").unwrap();
+        let checkpoint = first.checkpoint();
+        drop(first);
+
+        let second = recorder.bind(&txn);
+        second.put(b"shared", b"replacement").unwrap();
+        second.put(b"new", b"value").unwrap();
+
+        assert_eq!(
+            second.measurement().unwrap(),
+            WriteMeasurement {
+                operations: 2,
+                encoded_bytes: (b"shared".len()
+                    + b"replacement".len()
+                    + b"new".len()
+                    + b"value".len()) as u64,
+            }
+        );
+        assert_eq!(
+            second.plan_since(checkpoint).unwrap().measurement(),
+            second.measurement().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn recorder_applies_only_the_final_writes_after_its_checkpoint() {
+        let db = slatedb::Db::open("vector-write-apply", Arc::new(InMemory::new()))
+            .await
+            .unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let target = db.begin(IsolationLevel::Snapshot).unwrap();
+        let recorder = Recorder::<()>::new();
+        let measured = recorder.bind(&planning);
+
+        measured.put(b"before", b"planning-only").unwrap();
+        target.put(b"before", b"already-applied").unwrap();
+        let checkpoint = measured.checkpoint();
+        measured.put(b"replace", b"old").unwrap();
+        measured.put(b"replace", b"final").unwrap();
+        measured.put(b"deleted", b"temporary").unwrap();
+        measured.delete(b"deleted").unwrap();
+
+        let plan = measured.plan_since(checkpoint).unwrap();
+        plan.apply_to(&target).unwrap();
+
+        assert_eq!(
+            target.get(b"before").await.unwrap().unwrap(),
+            b"already-applied"[..]
+        );
+        assert_eq!(target.get(b"replace").await.unwrap().unwrap(), b"final"[..]);
+        assert_eq!(target.get(b"deleted").await.unwrap(), None);
+
+        let foreign = Measured::new(&planning).checkpoint();
+        assert!(matches!(
+            measured.plan_since(foreign),
+            Err(MeasurementError::ForeignCheckpoint)
+        ));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_excludes_final_writes_last_touched_before_it() {
+        let db = slatedb::Db::open("vector-write-checkpoint-window", Arc::new(InMemory::new()))
+            .await
+            .unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let target = db.begin(IsolationLevel::Snapshot).unwrap();
+        let measured = Measured::new(&planning);
+
+        measured.put(b"earlier", b"superseded").unwrap();
+        measured.put(b"earlier", b"final").unwrap();
+        target.put(b"earlier", b"unchanged").unwrap();
+        let checkpoint = measured.checkpoint();
+        measured.put(b"later", b"value").unwrap();
+
+        let plan = measured.plan_since(checkpoint).unwrap();
+        assert_eq!(
+            plan.measurement(),
+            WriteMeasurement {
+                operations: 1,
+                encoded_bytes: (b"later".len() + b"value".len()) as u64,
+            }
+        );
+        plan.apply_to(&target).unwrap();
+        assert_eq!(
+            target.get(b"earlier").await.unwrap().unwrap(),
+            b"unchanged"[..]
+        );
+        assert_eq!(target.get(b"later").await.unwrap().unwrap(), b"value"[..]);
+    }
+
+    #[tokio::test]
+    async fn plans_are_empty_or_encoded_key_sorted_with_final_replacements() {
+        let db = slatedb::Db::open("vector-write-plan-order", Arc::new(InMemory::new()))
+            .await
+            .unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let measured = Measured::new(&planning);
+        let empty = measured.plan_since(measured.checkpoint()).unwrap();
+        assert!(empty.writes.is_empty());
+        assert_eq!(empty.measurement(), WriteMeasurement::zero());
+
+        let checkpoint = measured.checkpoint();
+        measured.put(b"z", b"old").unwrap();
+        measured.put(b"a", b"value").unwrap();
+        measured.delete(b"m").unwrap();
+        measured.put(b"z", b"final").unwrap();
+        let plan = measured.plan_since(checkpoint).unwrap();
+        let keys = plan
+            .writes
+            .iter()
+            .map(|write| match write {
+                PlannedWrite::Put { key, .. } | PlannedWrite::Delete { key } => key.as_ref(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [b"a".as_slice(), b"m".as_slice(), b"z".as_slice()]);
+        assert!(matches!(
+            plan.writes.last(),
+            Some(PlannedWrite::Put { value, .. }) if value.as_ref() == b"final"
+        ));
+    }
+
+    proptest::proptest! {
+        /// The revision-range plan equals a brute-force last-write-wins model
+        /// for every checkpoint, including keys rewritten across checkpoints.
+        #[test]
+        fn revision_range_plans_match_the_last_write_wins_model(
+            operations in proptest::collection::vec((0_u8..6, 0_u8..3, proptest::bool::ANY), 0..64),
+            checkpoint_positions in proptest::collection::vec(0_usize..65, 1..6),
+        ) {
+            let mut state = WriteState::default();
+            let mut model = Vec::<(u64, Bytes, Option<Bytes>)>::new();
+            let mut checkpoints = Vec::new();
+            for (position, (key, value, delete)) in operations.iter().copied().enumerate() {
+                if checkpoint_positions.contains(&position) {
+                    checkpoints.push(state.revision);
+                }
+                let key = Bytes::from(vec![b'k', key]);
+                let kind = if delete {
+                    FinalWriteKind::Delete
+                } else {
+                    FinalWriteKind::Put {
+                        value: Bytes::from(vec![b'v'; usize::from(value) + 1]),
+                    }
+                };
+                let value = match &kind {
+                    FinalWriteKind::Put { value } => Some(value.clone()),
+                    FinalWriteKind::Delete => None,
+                };
+                state.record(key.clone(), kind);
+                model.retain(|(_, existing, _)| existing != &key);
+                model.push((state.revision, key, value));
+            }
+            checkpoints.push(state.revision);
+            let identity = Arc::new(());
+            for revision in checkpoints {
+                let plan = state
+                    .plan_after(&Checkpoint {
+                        recorder_identity: Arc::clone(&identity),
+                        revision,
+                    })
+                    .unwrap();
+                let mut expected = model
+                    .iter()
+                    .filter(|(written, _, _)| *written > revision)
+                    .map(|(_, key, value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>();
+                expected.sort();
+                let actual = plan
+                    .writes
+                    .iter()
+                    .map(|write| match write {
+                        PlannedWrite::Put { key, value } => (key.clone(), Some(value.clone())),
+                        PlannedWrite::Delete { key } => (key.clone(), None),
+                    })
+                    .collect::<Vec<_>>();
+                let expected_bytes = expected
+                    .iter()
+                    .map(|(key, value)| (key.len() + value.as_ref().map_or(0, Bytes::len)) as u64)
+                    .sum::<u64>();
+                proptest::prop_assert_eq!(&actual, &expected);
+                proptest::prop_assert_eq!(
+                    plan.measurement(),
+                    WriteMeasurement::from_exact_parts(expected.len() as u64, expected_bytes)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn target_apply_failure_leaves_the_outbox_transaction_abortable() {
+        let db = slatedb::Db::open(
+            "vector-write-plan-target-failure",
+            Arc::new(InMemory::new()),
+        )
+        .await
+        .unwrap();
+        let planning = db.begin(IsolationLevel::Snapshot).unwrap();
+        let target = db.begin(IsolationLevel::Snapshot).unwrap();
+        let measured = Measured::new(&planning);
+        let checkpoint = measured.checkpoint();
+        measured.put(b"a", b"first").unwrap();
+        measured.put(b"b", b"second").unwrap();
+        let plan = measured.plan_since(checkpoint).unwrap();
+        target.put(b"lifecycle-progress", b"next").unwrap();
+        let mut applied = 0_usize;
+        let result = plan.apply_with(|write| {
+            if applied == 1 {
+                return Err(slatedb::Error::unavailable(
+                    "injected target apply failure".to_string(),
+                ));
+            }
+            applied += 1;
+            match write {
+                PlannedWrite::Put { key, value } => target.put_bytes(key, value),
+                PlannedWrite::Delete { key } => target.delete(key),
+            }
+        });
+        assert!(result.is_err());
+        target.rollback();
+        assert!(db.get(b"a").await.unwrap().is_none());
+        assert!(db.get(b"lifecycle-progress").await.unwrap().is_none());
+    }
+}

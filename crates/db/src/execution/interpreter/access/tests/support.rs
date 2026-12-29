@@ -329,11 +329,13 @@ pub(super) fn parameterized_i64_between(
     )
 }
 
+/// Commits an Active unpartitioned generation of `definition` holding
+/// `vectors`, and returns it.
 pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vector::Distance>(
     db: &HelixDB,
     definition: &config::VectorIndexDefinition,
     vectors: &[(u64, Vec<f32>)],
-) {
+) -> search::vector::ValidatedVectorGenerationHandle {
     let definition =
         crate::index_lifecycle::ValidatedVectorIndexDefinition::try_from_runtime(definition)
             .expect("test vector definition satisfies V2 validation");
@@ -377,10 +379,10 @@ pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vect
         physical_index_id,
     )
     .expect("test distance matches the canonical vector definition");
-    let index = search::vector::VectorIndex::<D>::from_generation(&generation);
+    let index = search::vector::VectorIndex::<D>::from_generation(&generation, Arc::default());
     index
-        .create(
-            &transaction,
+        .stage_create(
+            &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
             search::vector::VectorIndexConfig::from_v2_definition(
                 &definition,
                 generation.physical_name(),
@@ -389,10 +391,15 @@ pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vect
         .await
         .expect("V2 vector index creates");
     for (entity_id, vector) in vectors {
-        index
-            .insert(&transaction, *entity_id, vector)
-            .await
-            .expect("vector inserts");
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+            *entity_id,
+            vector,
+            None,
+        )
+        .await
+        .expect("vector inserts");
     }
     let key = crate::encoding::v2::keys::ManagedIndexKey::Data {
         scope: crate::encoding::v2::keys::scope::DataScope::LegacyUnscoped,
@@ -409,6 +416,7 @@ pub(in crate::execution::interpreter) async fn seed_vector_index<D: search::vect
         .commit()
         .await
         .expect("active generation seed commits");
+    generation
 }
 
 pub(super) async fn seed_text_manifest(

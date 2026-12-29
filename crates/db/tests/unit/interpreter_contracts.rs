@@ -36,7 +36,7 @@ use crate::index_lifecycle::IndexOperationId;
 use crate::search::vector::distance::{Cosine, Distance, Manhattan};
 use crate::search::vector::{
     DistanceScore, RestrictedVectorCandidates, SearchParams, SearchResult, TypedVectorSearchResult,
-    VectorIndex, VectorIndexConfig,
+    VectorIndexConfig,
 };
 use crate::{HelixDbSource, ProcessLocalDatabaseToken};
 
@@ -556,11 +556,21 @@ async fn text_blob_paths(object_store: &Arc<dyn ObjectStore>) -> BTreeSet<String
 
 async fn exercise_stable_restricted_metric<D: Distance>(db: &Db, name: &str) {
     // The directory makes the filtered walk probe it through the request view.
-    let index = VectorIndex::<D>::new(name).with_simhash_directory();
+    let index = crate::search::vector::test_support::TestVectorIndex::<D>::new(
+        crate::search::vector::test_support::configured::<D>(
+            crate::search::vector::test_support::handle::<D>(
+                name,
+                crate::encoding::keys::scope::DataScope::LegacyUnscoped,
+                2,
+            ),
+            |definition| definition.with_m(2)?.with_m0(4)?.with_ef_construction(8),
+        ),
+    )
+    .map(crate::search::vector::VectorIndex::with_simhash_directory);
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &transaction,
+        .stage_create(
+            &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
             VectorIndexConfig::new(index.name(), "embedding", 2)
                 .with_m(2)
                 .with_m0(4)
@@ -576,7 +586,15 @@ async fn exercise_stable_restricted_metric<D: Distance>(db: &Db, name: &str) {
         (4, [-1.0, 0.0]),
     ] {
         let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-        index.insert(&transaction, node_id, &vector).await.unwrap();
+        crate::search::vector::test_support::upsert(
+            &index,
+            &crate::search::vector::MeasuredVectorTransaction::new(&transaction),
+            node_id,
+            &vector,
+            None,
+        )
+        .await
+        .unwrap();
         transaction.commit().await.unwrap();
     }
 

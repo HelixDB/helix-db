@@ -624,7 +624,7 @@ async fn writes_racing_the_scan_converge() {
 /// steps alike, and converges on the rows that survived.
 #[tokio::test]
 async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
 
     let scope = DataScope::LegacyUnscoped;
     let node = IndexElementKind::Node;
@@ -638,7 +638,7 @@ async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
             .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
             .build()
         };
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = open(&store).await.expect("lost-tail database opens");
         bootstrap_writer(&db)
             .await
@@ -661,7 +661,7 @@ async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
             .await
             .expect("operation is readable");
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         // Id 3, which the durable steps read, leaves the label; id 590, a row
         // of another label they have not reached, joins it. Neither upload
         // lands.

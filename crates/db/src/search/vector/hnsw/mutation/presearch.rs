@@ -43,20 +43,20 @@ use tokio::sync::Notify;
 
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::hnsw::index::VectorIndex;
 use crate::search::vector::item::Item;
-use crate::search::vector::unaligned_vector::UnalignedVector;
-use crate::search::vector::{
-    MeasuredVectorTransaction, ValidatedMetricVector, VectorDimension, VectorIndexMetadata,
-    VectorIndexState,
-};
+use crate::search::vector::seam::VectorSeam;
+use crate::search::vector::{MeasuredVectorTransaction, VectorIndexMetadata, VectorIndexState};
 
-use super::{
-    MutationDegreeLimits, MutationOpCache, MutationScratch, NeighborRowId, NeighborRowValue,
+use super::cache::{MutationOpCache, MutationScratch};
+use super::insert::InsertDescent;
+use super::neighbor_row::{NeighborRowId, NeighborRowValue};
+use super::session::{
     VectorBuildSession, VECTOR_BUILD_SESSION_ITEM_OVERHEAD_BYTES,
     VECTOR_BUILD_SESSION_NEIGHBOR_OVERHEAD_BYTES,
 };
+use super::{validated_insert_vector, InsertQuery, MutationContext, MutationDegreeLimits};
 
 /// Workers that keep the planner supplied.
 ///
@@ -87,7 +87,6 @@ pub(crate) fn default_presearch_workers() -> Option<NonZeroUsize> {
 pub(crate) struct PresearchJob {
     /// The inserted entity.
     pub(crate) node_id: NodeId,
-    /// Its vector.
     pub(crate) vector: Vec<f32>,
     /// Its deterministic layer.
     pub(crate) layer: u16,
@@ -107,11 +106,6 @@ impl DistanceMemo {
     }
 }
 
-/// Lookups served from a memo, proving a test's planner replayed some.
-#[cfg(test)]
-pub(crate) static MEMOIZED_LOOKUPS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 /// What one beam does with the distances it scores.
 #[derive(Debug, Default)]
 pub(super) enum BeamDistances {
@@ -121,7 +115,12 @@ pub(super) enum BeamDistances {
     /// Scores every neighbor, keeping each distance a worker may share.
     Capture(DistanceCapture),
     /// Scores only what a worker's memo lacks.
-    Replay(DistanceMemo),
+    Replay {
+        memo: DistanceMemo,
+        /// Lookups the memo served, then those it lacked, handed to the
+        /// session's seam once the entity is planned.
+        lookups: [u64; 2],
+    },
 }
 
 /// The state of one worker's beams for one job.
@@ -137,25 +136,22 @@ pub(super) struct DistanceCapture {
 impl BeamDistances {
     /// Returns the memoized distance from the query to `node_id` at `layer`.
     #[inline]
-    pub(super) fn memoized(&self, layer: u16, node_id: NodeId) -> Option<f32> {
-        let Self::Replay(memo) = self else {
+    pub(super) fn memoized(&mut self, layer: u16, node_id: NodeId) -> Option<f32> {
+        let Self::Replay { memo, lookups } = self else {
             return None;
         };
         let distance = memo.distances.get(&(layer, node_id)).copied();
-        #[cfg(test)]
-        {
-            if distance.is_some() {
-                MEMOIZED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
-            }
-            let _outside_scope = REPLAYED_LOOKUPS.try_with(|counts| {
-                let [served, missed] = counts.get();
-                counts.set(match distance {
-                    Some(_) => [served + 1, missed],
-                    None => [served, missed + 1],
-                });
-            });
-        }
+        lookups[usize::from(distance.is_none())] += 1;
         distance
+    }
+
+    /// Lookups a replaying beam served from its memo, then those it lacked;
+    /// none for a beam that does not replay.
+    pub(super) const fn replayed_lookups(&self) -> [u64; 2] {
+        match self {
+            Self::Replay { lookups, .. } => *lookups,
+            Self::Compute | Self::Capture(_) => [0, 0],
+        }
     }
 
     /// Keeps a distance this beam scored, if it is capturing and may share it.
@@ -174,7 +170,7 @@ impl BeamDistances {
     pub(super) fn cancelled(&self) -> bool {
         match self {
             Self::Capture(capture) => capture.cancelled.load(Ordering::Relaxed),
-            Self::Compute | Self::Replay(_) => false,
+            Self::Compute | Self::Replay { .. } => false,
         }
     }
 }
@@ -246,26 +242,22 @@ impl<D: Distance> Default for SharedGraph<D> {
 }
 
 impl<D: Distance> SharedGraph<D> {
-    /// Returns one retained item.
     pub(super) fn item(&self, layer: u16, node_id: NodeId) -> Option<&SharedItem<D>> {
         let item = self.items.get(&(layer, node_id))?;
         mark_referenced(&item.referenced);
         Some(item)
     }
 
-    /// Returns whether a neighbor row is retained.
     pub(super) fn holds_neighbors(&self, row: NeighborRowId) -> bool {
         self.neighbors.contains_key(&row)
     }
 
-    /// Returns one retained neighbor row.
     pub(super) fn neighbors(&self, row: NeighborRowId) -> Option<&NeighborRowValue> {
         let shared = self.neighbors.get(&row)?;
         mark_referenced(&shared.referenced);
         Some(&shared.value)
     }
 
-    /// Returns the bytes charged to the session budget.
     pub(super) const fn charged_bytes(&self) -> usize {
         self.charged_bytes
     }
@@ -578,31 +570,6 @@ impl RunState {
     }
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    /// Makes the planner wait for every job in scope, so each insert replays a
-    /// complete memo, however a run happens to interleave.
-    pub(crate) static AWAIT_WORKERS: ();
-    /// Fails every other attempt in scope before its workers start.
-    pub(crate) static PRESEARCH_START_FAILS: std::cell::Cell<bool>;
-    /// Counts the lookups replaying beams in scope served from a memo and
-    /// the ones it lacked, in that order.
-    pub(crate) static REPLAYED_LOOKUPS: std::cell::Cell<[u64; 2]>;
-}
-
-/// Whether the planner may score a job no worker has started.
-#[cfg(not(test))]
-const fn planner_may_overtake() -> bool {
-    true
-}
-
-/// Whether the planner may score a job no worker has started: outside an
-/// [`AWAIT_WORKERS`] scope.
-#[cfg(test)]
-fn planner_may_overtake() -> bool {
-    AWAIT_WORKERS.try_with(|()| ()).is_err()
-}
-
 /// Reports a job as failed if its worker unwinds, so the planner never waits
 /// on a job nobody is running.
 struct JobGuard<'run> {
@@ -630,6 +597,9 @@ impl Drop for JobGuard<'_> {
 /// into the session.
 pub(crate) struct PresearchRun<D: Distance> {
     run: Arc<RunState>,
+    /// The planning session's seam, which says whether the planner may
+    /// overtake a job no worker has started.
+    seam: VectorSeam,
     /// Each worker's overlay, which never arrives if the worker panicked.
     workers: Vec<tokio::sync::oneshot::Receiver<MutationOpCache<D>>>,
     changed: Arc<foldhash::HashSet<NodeId>>,
@@ -646,7 +616,7 @@ impl<D: Distance> PresearchRun<D> {
             let mut progress = self.run.progress.lock();
             progress.planned = job;
             self.run.planner_advanced.notify_all();
-            if planner_may_overtake() && matches!(progress.slots[job], JobSlot::Waiting) {
+            if self.seam.planner_may_overtake() && matches!(progress.slots[job], JobSlot::Waiting) {
                 progress.slots[job] = JobSlot::Planned;
                 return None;
             }
@@ -727,14 +697,8 @@ impl<D: Distance + 'static> VectorIndex<D> {
         ) {
             return Ok(None);
         }
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
         let degree_limits = MutationDegreeLimits::try_from_metadata(&metadata)?;
-        let identity = self.build_session_identity()?.clone();
+        let identity = self.build_session_identity().clone();
         let changed = Arc::new(changed);
         let (graph, overlay_budget) = session.begin_presearch(identity, &changed);
         let overlay_budget = overlay_budget / workers.get();
@@ -758,7 +722,6 @@ impl<D: Distance + 'static> VectorIndex<D> {
             jobs,
             changed: Arc::clone(&changed),
             metadata,
-            semantics,
             degree_limits,
             graph,
             overlay_budget,
@@ -767,6 +730,7 @@ impl<D: Distance + 'static> VectorIndex<D> {
         let workers = spawn_workers(workers, move || Arc::clone(&context).run_worker());
         Ok(Some(PresearchRun {
             run,
+            seam: session.seam.clone(),
             workers,
             changed,
         }))
@@ -819,7 +783,6 @@ struct WorkerContext<D: Distance> {
     jobs: Vec<Option<PresearchJob>>,
     changed: Arc<foldhash::HashSet<NodeId>>,
     metadata: VectorIndexMetadata,
-    semantics: ActiveVectorSemantics,
     degree_limits: MutationDegreeLimits,
     graph: Arc<SharedGraph<D>>,
     overlay_budget: usize,
@@ -863,14 +826,7 @@ impl<D: Distance> WorkerContext<D> {
         overlay: &mut MutationOpCache<D>,
         scratch: &mut MutationScratch<D>,
     ) -> Result<DistanceMemo, HelixDbError> {
-        let dimension = VectorDimension::try_new(self.metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(&job.vector),
-            self.semantics.distance_metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
+        let vector = validated_insert_vector::<D>(self.metadata.config.dimension, &job.vector)?;
         let item = Item::<D> {
             header: D::new_header(vector.values()),
             vector: std::borrow::Cow::Borrowed(vector.values()),
@@ -896,58 +852,31 @@ impl<D: Distance> WorkerContext<D> {
             cancelled: Arc::clone(&self.run.cancelled),
         });
         // The insert's descent (`VectorIndex::insert_hnsw`).
-        let seed_width = self.degree_limits.seed_width();
-        let mut current = entry_point;
-        for layer in (job.layer.max(1) + 1..=max_layer).rev() {
-            current = self
-                .index
-                .search_layer_greedy_for_mutation(
-                    txn,
-                    &item,
-                    current,
+        let query = InsertQuery {
+            node_id: job.node_id,
+            item: &item,
+        };
+        let descent = InsertDescent::new(job.layer, max_layer);
+        let mut cx = MutationContext {
+            txn,
+            cache: overlay,
+            scratch: &mut *scratch,
+        };
+        let mut seeds = self
+            .index
+            .insert_seeds(&mut cx, query, entry_point, descent, self.degree_limits)
+            .await?;
+        for layer in descent.joined_layers() {
+            self.index
+                .search_joined_layer(
+                    &mut cx,
+                    query,
+                    &mut seeds,
                     layer,
-                    job.node_id,
-                    overlay,
-                    scratch,
+                    self.degree_limits,
+                    self.metadata.config.ef_construction,
                 )
                 .await?;
-        }
-        let mut seeds = vec![current];
-        if job.layer == 0 && max_layer > 0 {
-            let found = self
-                .index
-                .search_layer_beam(
-                    txn,
-                    &item,
-                    &seeds,
-                    1,
-                    seed_width,
-                    job.node_id,
-                    overlay,
-                    scratch,
-                )
-                .await?;
-            if !found.is_empty() {
-                seeds = found.iter().map(|candidate| candidate.node_id).collect();
-            }
-        }
-        for layer in (0..=max_layer.min(job.layer)).rev() {
-            let ef = self
-                .degree_limits
-                .search_width(layer, self.metadata.config.ef_construction);
-            let candidates = self
-                .index
-                .search_layer_beam(txn, &item, &seeds, layer, ef, job.node_id, overlay, scratch)
-                .await?;
-            if !candidates.is_empty() {
-                seeds.clear();
-                seeds.extend(
-                    candidates
-                        .iter()
-                        .take(seed_width)
-                        .map(|candidate| candidate.node_id),
-                );
-            }
         }
         let BeamDistances::Capture(capture) = core::mem::take(&mut scratch.beam_distances) else {
             unreachable!("a pre-search beam keeps capturing");

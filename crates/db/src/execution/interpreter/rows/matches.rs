@@ -161,6 +161,9 @@ impl ExecutionContext<'_> {
                                 if next.len().is_multiple_of(limits.batch_rows) {
                                     self.check_execution_deadline()?;
                                 }
+                                if next.len().is_multiple_of(crate::cooperate::ITEMS_PER_UNIT) {
+                                    tokio::task::consume_budget().await;
+                                }
                                 next.push_replacing(
                                     &row,
                                     *slot,
@@ -231,6 +234,12 @@ impl ExecutionContext<'_> {
                                     for id in ids.iter() {
                                         if next.len().is_multiple_of(limits.batch_rows) {
                                             self.check_execution_deadline()?;
+                                        }
+                                        if next
+                                            .len()
+                                            .is_multiple_of(crate::cooperate::ITEMS_PER_UNIT)
+                                        {
+                                            tokio::task::consume_budget().await;
                                         }
                                         next.push_replacing(
                                             row,

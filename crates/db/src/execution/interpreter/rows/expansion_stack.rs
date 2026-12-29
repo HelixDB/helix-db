@@ -216,6 +216,7 @@ impl<'a> ExpansionStack<'a> {
         };
         loop {
             context.check_execution_deadline()?;
+            tokio::task::consume_budget().await;
             let Some(frame) = self.frames.last_mut() else {
                 return Ok(None);
             };
@@ -242,6 +243,8 @@ impl<'a> ExpansionStack<'a> {
                 self.frames.pop();
                 continue;
             };
+            // Frames that replay cached IDs never wait.
+            crate::cooperate::spend(batch.len()).await;
             let depth = frame.depth;
             if depth == self.plan.steps.len() {
                 return Ok(Some(batch));

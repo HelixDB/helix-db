@@ -84,6 +84,7 @@ V2_SOURCE_FILES = {
     "keys/indexes/direction.rs",
     "keys/indexes/prefix.rs",
     "keys/indexes/property.rs",
+    "keys/indexes/component_hash.rs",
     "keys/indexes/label.rs",
     "keys/indexes/text.rs",
     "keys/indexes/equality/mod.rs",
@@ -96,6 +97,7 @@ V2_SOURCE_FILES = {
     "keys/indexes/range/scans.rs",
     "keys/indexes/vector/mod.rs",
     "keys/indexes/vector/metadata.rs",
+    "keys/indexes/vector/names.rs",
     "keys/indexes/vector/layer0.rs",
     "keys/indexes/vector/items.rs",
     "keys/indexes/vector/entry_candidates.rs",
@@ -839,7 +841,7 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/fuzzing.rs",
                 "crates/db/src/index_lifecycle/cursor_contracts.rs",
                 "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
-                "crates/db/src/index_lifecycle/vector/driver.rs",
+                "crates/db/src/index_lifecycle/vector/driver/legacy.rs",
                 "crates/db/src/index_lifecycle/vector/publication.rs",
                 "crates/db/src/index_lifecycle_testing.rs",
                 "crates/db/src/merge_operator.rs",
@@ -849,6 +851,8 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/search/text/mod.rs",
                 "crates/db/src/search/vector/hnsw/index.rs",
                 "crates/db/src/search/vector/mod.rs",
+                "crates/db/src/search/vector/storage/migration.rs",
+                "crates/db/src/search/vector/storage/migration_tests.rs",
                 "crates/db/src/search/vector/storage/mod.rs",
             }
             or relative_path.startswith("crates/db/src/migrations/")
@@ -873,6 +877,8 @@ def validate_codec_architecture(root: Path) -> list[str]:
             "crates/db/src/migration_parity.rs",
             "crates/db/src/migrations.rs",
             "crates/db/src/search/text/mod.rs",
+            # Test modules, mounted under #[cfg(test)] from their parents.
+            "crates/db/src/search/vector/storage/migration_tests.rs",
         }:
             errors.append(f"{relative_path}: production source calls a legacy fixture encoder")
 

@@ -679,7 +679,9 @@ async fn text_search_from_read(
         searches.push(MigrationParityTextSearch {
             identity: parity_identity(&authority.definition().identity()),
             analyzer: authority.definition().analyzer().as_str().to_string(),
-            partition_bytes: root.partition().canonical_bytes().to_vec(),
+            partition_bytes: crate::encoding::v2::values::partition_canonical_bytes(
+                root.partition(),
+            ),
             index_id: root.index_id().get(),
             generation: root.generation().get(),
             physical_index_name: format!(
@@ -1083,7 +1085,9 @@ async fn scan_v2_state(
                     .push(MigrationParityTextCorpusStatistics {
                         index_id: statistics.index_id.get(),
                         generation: statistics.generation.get(),
-                        partition_bytes: statistics.partition.canonical_bytes().to_vec(),
+                        partition_bytes: crate::encoding::v2::values::partition_canonical_bytes(
+                            &statistics.partition,
+                        ),
                         document_count: statistics.document_count,
                         total_token_count: statistics.total_token_count,
                     });
@@ -1106,7 +1110,9 @@ async fn scan_v2_state(
                     .push(MigrationParityTextTermStatistics {
                         index_id: statistics.index_id.get(),
                         generation: statistics.generation.get(),
-                        partition_bytes: statistics.partition.canonical_bytes().to_vec(),
+                        partition_bytes: crate::encoding::v2::values::partition_canonical_bytes(
+                            &statistics.partition,
+                        ),
                         term: statistics.term.to_vec(),
                         document_frequency: statistics.document_frequency,
                     });
@@ -1132,7 +1138,9 @@ async fn scan_v2_state(
                         token_count,
                         terms,
                     } => MigrationParityTextEntityContribution::Present {
-                        partition_bytes: partition.canonical_bytes().to_vec(),
+                        partition_bytes: crate::encoding::v2::values::partition_canonical_bytes(
+                            &partition,
+                        ),
                         fingerprint,
                         token_count,
                         terms: terms.into_iter().map(|term| term.to_vec()).collect(),

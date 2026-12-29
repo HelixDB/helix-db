@@ -787,7 +787,7 @@ mod tests {
     use crate::index_lifecycle::{
         BuildOperationOutcome, ClaimSequence, IndexOperationId, IndexOperationOutcome, WriterEpoch,
     };
-    use crate::search::vector::VectorDistanceMetric;
+    use crate::vector_model::VectorDistanceMetric;
 
     struct CompleteDriver {
         family: IndexOperationFamily,
@@ -806,6 +806,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: crate::config::SearchIndexBatchLimits,
         ) -> Result<IndexOperationStepExecution> {
             Ok(IndexOperationStepExecution::new(
