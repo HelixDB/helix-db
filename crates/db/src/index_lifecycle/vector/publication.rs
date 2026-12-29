@@ -4,9 +4,9 @@
 //! prefix into one physical effect: remove the entity from every other
 //! partition any selected operation's `previous` routing names, then upsert
 //! the last operation's replacement. Effects are planned in order exactly as a
-//! build plans source entities ([`super::driver::plan_and_apply`]): in one
+//! build plans source entities ([`super::driver::planner::plan_and_apply`]): in one
 //! disposable snapshot transaction through one session checked out of the
-//! planning budget builds share ([`super::driver::VectorBuildCache`]), at
+//! planning budget builds share ([`super::VectorBuildCache`]), at
 //! deterministic layers, each admitted against the publication budget beside
 //! the acknowledgement. The first effect that does not fit ends the batch, and
 //! the captured writes of the admitted prefix are applied to the serializable
@@ -38,7 +38,6 @@
 //! the snapshot opens is a retryable conflict.
 
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
 
 use slatedb::{Db, DbReadOps, DbTransaction, IsolationLevel};
 
@@ -54,21 +53,22 @@ use crate::encoding::v2::values::indexes::operation_queue::QueuedVectorReplaceme
 use crate::error::{HelixDbError, Result};
 use crate::search::vector::{
     self, Distance, MeasuredVectorTransaction, ValidatedVectorGenerationHandle,
-    VectorCacheWriteSet, VectorDistanceMetric, VectorIndexConfig, VectorWriteRecorder,
+    VectorCacheWriteSet, VectorWriteRecorder,
 };
 
 use super::super::queue::publication::VectorPublicationResources;
 use super::super::queue::storage::AcknowledgementOutput;
 use super::super::queue::QueueTarget;
-use super::super::IndexGenerationPublicationPermit;
-use super::driver::{
-    plan_and_apply, EntityPlanOutcome, OfferedVectorBuild, VectorBatchAccounting, VectorPlanTarget,
-    VectorPublicationCheckpoint,
+use super::super::{
+    ActiveIndexHandle, IndexEntityId, IndexGenerationPublicationPermit, TextPartition,
+    ValidatedVectorIndexDefinition,
 };
-use super::{
-    corruption, ActiveIndexHandle, IndexEntityId, TextPartition, ValidatedVectorIndexDefinition,
-    VectorIndexedDocument,
+use super::driver::planner::{
+    plan_and_apply, start_presearch, EntityPlanOutcome, EntityTransition, VectorBatchAccounting,
+    VectorPlanTarget, VectorPlanner,
 };
+use super::driver::planning_cache::{OfferedVectorBuild, VectorPublicationCheckpoint};
+use super::VectorIndexedDocument;
 
 /// One entity's collapsed queued effect.
 #[derive(Debug, Clone)]
@@ -159,56 +159,23 @@ pub(crate) async fn stage_active_effects(
     let reuse = latest_commit.map(checkpoint);
     let retain = checkpoint(commit);
     let target = VectorPlanTarget::publication(handle, cache_writes)?;
-    match definition.metric() {
-        VectorDistanceMetric::Cosine => {
-            stage_with_distance::<vector::distance::Cosine>(
-                db,
-                transaction,
-                &target,
-                definition,
-                effects,
-                limits,
-                reserved,
-                resources,
-                permit,
-                reuse,
-                retain,
-            )
-            .await
-        }
-        VectorDistanceMetric::Euclidean => {
-            stage_with_distance::<vector::distance::Euclidean>(
-                db,
-                transaction,
-                &target,
-                definition,
-                effects,
-                limits,
-                reserved,
-                resources,
-                permit,
-                reuse,
-                retain,
-            )
-            .await
-        }
-        VectorDistanceMetric::Manhattan => {
-            stage_with_distance::<vector::distance::Manhattan>(
-                db,
-                transaction,
-                &target,
-                definition,
-                effects,
-                limits,
-                reserved,
-                resources,
-                permit,
-                reuse,
-                retain,
-            )
-            .await
-        }
-    }
+    vector::distance::with_distance!(
+        definition.metric(),
+        D => stage_with_distance::<D>(
+            db,
+            transaction,
+            &target,
+            definition,
+            effects,
+            limits,
+            reserved,
+            resources,
+            permit,
+            reuse,
+            retain,
+        )
+        .await
+    )
 }
 
 #[allow(
@@ -229,27 +196,31 @@ async fn stage_with_distance<D: Distance + 'static>(
     retain: VectorPublicationCheckpoint,
 ) -> Result<StagedEffects> {
     let planning = db.begin(IsolationLevel::Snapshot)?;
-    let recorder = VectorWriteRecorder::new();
+    let recorder =
+        VectorWriteRecorder::with_hooks(resources.planning_cache.seam().search().clone());
     let mut accounting =
         VectorBatchAccounting::reserving(limits, reserved.operations, reserved.bytes);
     let mut session = resources
         .planning_cache
         .checkout_publication::<D>(permit, reuse.as_ref(), limits.max_input_bytes())
         .await;
-    let presearch = super::driver::start_presearch::<D>(
-        db,
+    let presearch =
+        start_presearch::<D>(db, target, definition, effects, resources, &mut session).await;
+    let planner = VectorPlanner {
+        planning: &planning,
+        recorder: &recorder,
+        transaction,
         target,
         definition,
-        effects,
-        resources,
-        &mut session,
-    )
-    .await;
+        simhasher_registry: &resources.simhasher_registry,
+        batch_reads: resources.batch_reads,
+    };
     let mut staged = 0_usize;
     for (position, effect) in effects.iter().enumerate() {
-        if let Some(presearch) = &presearch {
-            session.offer_distance_memo(presearch.take(position).await);
-        }
+        let memo = match &presearch {
+            Some(presearch) => presearch.take(position).await,
+            None => None,
+        };
         let next = effect
             .replacement
             .as_ref()
@@ -258,16 +229,13 @@ async fn stage_with_distance<D: Distance + 'static>(
                 vector: replacement.vector().to_vec(),
             });
         let planned = match plan_and_apply::<D>(
-            &planning,
-            &recorder,
-            transaction,
-            target,
-            definition,
-            Arc::clone(&resources.simhasher_registry),
-            resources.batch_reads,
-            effect.entity_id,
-            &effect.stale,
-            next.as_ref(),
+            &planner,
+            EntityTransition {
+                entity_id: effect.entity_id,
+                previous: &effect.stale,
+                next_document: next.as_ref(),
+                memo,
+            },
             &accounting,
             &mut session,
         )
@@ -284,7 +252,6 @@ async fn stage_with_distance<D: Distance + 'static>(
             ..
         } = planned
         else {
-            session.discard_entity();
             break;
         };
         // Selection already bounded the batch's input bytes.
@@ -300,14 +267,10 @@ async fn stage_with_distance<D: Distance + 'static>(
     if let Some(presearch) = presearch {
         presearch.finish(&mut session).await;
     }
-    #[cfg(test)]
-    {
-        let stats = session.stats();
-        resources.planning_cache.record_publication_planning(
-            recorder.reads(),
-            stats.item_evictions() + stats.neighbor_evictions() + stats.simhash_evictions(),
-        );
-    }
+    let stats = session.stats();
+    resources.planning_cache.seam().publication_evicted(
+        stats.item_evictions() + stats.neighbor_evictions() + stats.simhash_evictions(),
+    );
     let Some(staged) = NonZeroUsize::new(staged) else {
         return Ok(StagedEffects::NoneFits);
     };
@@ -326,29 +289,35 @@ async fn stage_with_distance<D: Distance + 'static>(
 /// exact fast-path signal for newly allocated generations; every lane is still
 /// probed. The planner deletes the mapping and retires the partition's cache
 /// only once the entity is admitted.
-pub(super) async fn stage_empty_tenant_reclamation<D: Distance>(
+pub(super) async fn stage_empty_tenant_reclamation(
     write: &MeasuredVectorTransaction<'_>,
     generation: &ValidatedVectorGenerationHandle,
 ) -> Result<bool> {
-    let metadata = vector::VectorIndex::<D>::from_generation(generation)
-        .get_metadata(write)
-        .await?
-        .ok_or_else(|| corruption("tenant vector partition lost metadata during deletion"))?;
-    if metadata.count != 0 {
+    let opened = generation.open(write).await?;
+    let (count, state) = match &opened {
+        vector::VectorMetadataOpen::Missing => {
+            return Err(corruption(
+                "tenant vector partition lost metadata during deletion",
+            ));
+        }
+        vector::VectorMetadataOpen::Proven(proven) => (proven.metadata().count, proven.state()),
+        vector::VectorMetadataOpen::AnotherContract { metadata, state } => (metadata.count, *state),
+    };
+    // A partition that still counts entities is left alone whatever else its
+    // metadata says; only an emptied one is held to its state and contract.
+    if count != 0 {
         return Ok(false);
     }
-    if metadata.validated_state()? != vector::VectorIndexState::Empty {
+    if state != vector::VectorIndexState::Empty {
         return Err(HelixDbError::InvariantViolation(
             "zero-count tenant vector partition retains populated metadata state".to_string(),
         ));
     }
-    let expected =
-        VectorIndexConfig::from_v2_definition(generation.definition(), generation.physical_name());
-    if !metadata.config.has_same_physical_contract(&expected) {
+    let vector::VectorMetadataOpen::Proven(_) = opened else {
         return Err(corruption(
             "empty tenant vector metadata conflicts with its active generation",
         ));
-    }
+    };
     let scope = generation.scope();
     let physical_index_id = generation.physical_index_id();
     let metadata_key = DataKey::Data {
@@ -388,4 +357,8 @@ pub(super) async fn stage_empty_tenant_reclamation<D: Distance>(
     write.delete(metadata_key)?;
     write.delete(guard_key)?;
     Ok(true)
+}
+
+fn corruption(reason: impl Into<String>) -> HelixDbError {
+    HelixDbError::IndexCatalogCorruption(reason.into())
 }

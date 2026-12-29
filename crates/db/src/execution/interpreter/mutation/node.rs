@@ -602,6 +602,7 @@ impl<'db> ExecutionContext<'db> {
             selected = &[];
             for edge_id in observed_edges.edge_ids() {
                 self.check_execution_deadline()?;
+                tokio::task::consume_budget().await;
                 self.delete_edge_observed(
                     txn,
                     edge_id,
@@ -616,6 +617,7 @@ impl<'db> ExecutionContext<'db> {
             let staged = rows.keys().copied().collect::<Vec<_>>();
             for (node_id, row) in rows {
                 self.check_execution_deadline()?;
+                tokio::task::consume_budget().await;
                 let transition = GraphMutationTransition::delete(
                     self.tenant_scope,
                     GraphEntity::node(node_id),

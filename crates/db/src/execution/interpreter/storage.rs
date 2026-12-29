@@ -116,6 +116,8 @@ impl<'db> ExecutionContext<'db> {
             cache.insert(&key, &value);
             return Ok(value);
         };
+        // The view spends for the reads that reach it, so only a hit does here.
+        tokio::task::consume_budget().await;
         Ok(cached)
     }
 
@@ -156,6 +158,7 @@ impl<'db> ExecutionContext<'db> {
                 }
             }
         }
+        crate::cooperate::spend(keys.len() - missing.len()).await;
         if missing.is_empty() {
             return Ok(output);
         }

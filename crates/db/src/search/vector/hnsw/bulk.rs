@@ -20,6 +20,11 @@
 //!   Inserts run concurrently, so the edges differ from the ones a serial
 //!   build would choose; every stored row keeps the serial path's key and
 //!   value encoding.
+//! - One serial rule is left out: a full row here drops whatever its
+//!   selection drops, a node's last layer-0 link among them. Refusing the new
+//!   link instead takes the dropped node's row, and a thread holds one row
+//!   lock at a time. Nodes left without a link are linked again once every
+//!   node is inserted.
 //! - A constructed graph is symmetric (a link exists only with its reverse),
 //!   which the stored reverse locators require, and has no node without a
 //!   layer-0 link unless it holds a single node. Its entry point is the first
@@ -47,16 +52,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use super::index::VectorIndex;
-use super::mutation::MutationDegreeLimits;
+use super::mutation::{validated_insert_vector, InsertDescent, MutationDegreeLimits};
 use crate::encoding::NodeId;
 use crate::error::HelixDbError;
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::VectorWriteRows;
 use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    encode_item, DistanceScore, MeasuredVectorTransaction, ValidatedMetricVector, VectorDimension,
-    VectorIndexConfig, VectorIndexMetadata,
+    encode_item, DistanceScore, MeasuredVectorTransaction, VectorIndexConfig, VectorIndexMetadata,
 };
 
 /// Most bytes one vector chunk holds, unless one vector is larger. Chunks keep
@@ -104,7 +108,6 @@ impl<D: Distance> BulkVectors<D> {
         }
     }
 
-    /// Number of vectors held.
     pub(crate) fn len(&self) -> usize {
         self.entity_ids.len()
     }
@@ -137,9 +140,8 @@ impl<D: Distance> BulkVectors<D> {
             .last_mut()
             .expect("a chunk was opened for this vector")
             .extend_from_slice(vector);
-        self.headers.push(D::new_header(
-            &UnalignedVector::<D::VectorCodec>::from_slice(vector),
-        ));
+        self.headers
+            .push(D::new_header(&UnalignedVector::from_slice(vector)));
         self.entity_ids.push(entity_id);
         self.source_hashes.push(Self::source_hash(vector));
         self.levels.push(level);
@@ -150,7 +152,7 @@ impl<D: Distance> BulkVectors<D> {
         let offset = (node & ((1 << self.chunk_shift) - 1)) * self.dimension;
         Item {
             header: self.headers[node],
-            vector: UnalignedVector::<D::VectorCodec>::from_slice(
+            vector: UnalignedVector::from_slice(
                 &self.chunks[node >> self.chunk_shift][offset..offset + self.dimension],
             ),
         }
@@ -700,30 +702,28 @@ impl<D: Distance> BulkGraph<D> {
         Ok(())
     }
 
-    /// Leaves in `seeds` the nodes the first beam of an insert of `node` into
-    /// layers `0..=level` from `start` begins from, on layer
-    /// `level.min(start.layer)`: a greedy walk down every layer above `level`
-    /// and above layer 1 ends at one node, and a node on layer 0 alone then
-    /// searches layer 1 with a beam [`MutationDegreeLimits::seed_width`]
-    /// wide and begins from every node that beam found. The serial insert
-    /// descends the same way ([`VectorIndex::insert_hnsw`]).
+    /// Leaves in `seeds` the nodes the first beam of an insert of `node` from
+    /// `start` begins from, on [`InsertDescent::top_joined_layer`]: a greedy
+    /// walk down [`InsertDescent::greedy_layers`] ends at one node, and a node
+    /// on layer 0 alone then searches layer 1 with a beam
+    /// [`MutationDegreeLimits::seed_width`] wide and begins from every node
+    /// that beam found. The serial insert descends by the same schedule
+    /// ([`VectorIndex::insert_hnsw`]).
     fn descend(
         &self,
         query: &Item<'_, D>,
         node: u32,
-        level: u8,
-        start: Entry,
+        descent: InsertDescent<u8>,
+        start: u32,
         seeds: &mut Vec<u32>,
         scratch: &mut Scratch,
     ) -> Result<(), HelixDbError> {
-        let current = (level.max(1).saturating_add(1)..=start.layer)
-            .rev()
-            .try_fold(start.node, |current, layer| {
-                self.greedy(query, node, current, layer, scratch)
-            })?;
+        let current = descent.greedy_layers().try_fold(start, |current, layer| {
+            self.greedy(query, node, current, layer, scratch)
+        })?;
         seeds.clear();
         seeds.push(current);
-        if level == 0 && start.layer > 0 {
+        if descent.seeds_from_layer_one() {
             let seed_width = self.parameters.limits.seed_width();
             self.beam(query, node, seeds, 1, seed_width, scratch)?;
             seeds.clear();
@@ -746,11 +746,11 @@ impl<D: Distance> BulkGraph<D> {
         let query = self.vectors.item(node);
         let seed_width = self.parameters.limits.seed_width();
         let mut seeds = std::mem::take(&mut scratch.seeds);
-        self.descend(&query, node, level, start, &mut seeds, scratch)?;
-        let top = level.min(start.layer);
+        let descent = InsertDescent::new(level, start.layer);
+        self.descend(&query, node, descent, start.node, &mut seeds, scratch)?;
         let mut chosen = std::mem::take(&mut scratch.chosen);
-        chosen.resize_with(usize::from(top) + 1, Vec::new);
-        for layer in (0..=top).rev() {
+        chosen.resize_with(usize::from(descent.top_joined_layer()) + 1, Vec::new);
+        for layer in descent.joined_layers() {
             let degree = self.parameters.degree(layer);
             self.beam(
                 &query,
@@ -770,6 +770,7 @@ impl<D: Distance> BulkGraph<D> {
             );
             scratch.ranked.truncate(degree * 2);
             select_diverse(
+                node,
                 &scratch.ranked,
                 degree,
                 |left, right| self.pair(left, right),
@@ -828,6 +829,7 @@ impl<D: Distance> BulkGraph<D> {
             }
             ranked.sort_unstable();
             select_diverse(
+                to,
                 ranked,
                 degree,
                 |left, right| self.pair(left, right),
@@ -900,6 +902,7 @@ impl<D: Distance> BulkGraph<D> {
         )?;
         nearest.truncate(degree);
         select_diverse(
+            source,
             &ranked(
                 &mut old
                     .iter()
@@ -1044,7 +1047,14 @@ impl<D: Distance> BulkGraph<D> {
         };
         let query = self.vectors.item(node);
         let mut seeds = std::mem::take(&mut scratch.seeds);
-        self.descend(&query, node, 0, start, &mut seeds, scratch)?;
+        self.descend(
+            &query,
+            node,
+            InsertDescent::new(0, start.layer),
+            start.node,
+            &mut seeds,
+            scratch,
+        )?;
         let degree = self.parameters.degree(0);
         let width = self.parameters.search_width(0);
         assert!(
@@ -1055,6 +1065,7 @@ impl<D: Distance> BulkGraph<D> {
         scratch.seeds = seeds;
         let candidates = std::mem::take(&mut scratch.ranked);
         select_diverse(
+            node,
             &candidates[..candidates.len().min(degree * 2)],
             degree,
             |left, right| self.pair(left, right),
@@ -1258,22 +1269,28 @@ impl<D: Distance> BulkGraph<D> {
 
 /// The serial path's diverse-neighbor selection over ordinals.
 ///
-/// Mirrors [`crate::search::vector::select_diverse`] with every candidate
+/// Mirrors [`crate::search::vector::hnsw::neighbor_set::select_diverse`] with every candidate
 /// resolvable: a candidate, taken closest first, is kept unless a kept one is
-/// closer to it than it is to the reference node, and the closest rejected
-/// candidates fill the remaining slots. `pair` scores two candidates.
+/// closer to it than it is to `reference`, or copies of `reference` already
+/// hold half of the row and it is one more, and the closest rejected
+/// candidates fill the remaining slots. `pair` scores two nodes.
 fn select_diverse(
+    reference: u32,
     candidates: &[Scored],
     degree: usize,
     pair: impl Fn(u32, u32) -> Result<DistanceScore, HelixDbError>,
     selected: &mut Vec<u32>,
 ) -> Result<(), HelixDbError> {
     selected.clear();
+    let copy_distance = pair(reference, reference)?;
     // Imperative: each decision reads the selection the previous ones built
     // and stops at the first closer neighbor or failed score.
     for &(distance, candidate) in candidates {
         if selected.len() >= degree {
             break;
+        }
+        if selected.len() >= degree / 2 && distance <= copy_distance {
+            continue;
         }
         let mut diverse = true;
         for &kept in selected.iter() {
@@ -1311,24 +1328,11 @@ impl<D: Distance> VectorIndex<D> {
         node: u32,
         vector: &[f32],
     ) -> Result<(), HelixDbError> {
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
-        let dimension = VectorDimension::try_new(graph.vectors.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(vector),
-            semantics.distance_metric(),
-            dimension,
-        )
-        .map_err(HelixDbError::from)?;
+        let vector = validated_insert_vector::<D>(graph.vectors.dimension, vector)?;
         let node_id = graph.entity_id(node);
         let level = graph.vectors.levels[node as usize];
         let simhash = self
-            .simhash_cache(dimension.get())?
+            .simhash_cache(graph.vectors.dimension)?
             .compute_and_cache_measured(txn, node_id, &vector)?;
         let canonical_key = self.canonical_vector_key_from_simhash(node_id, simhash);
         let encoded_item = encode_item(&Item::<D> {

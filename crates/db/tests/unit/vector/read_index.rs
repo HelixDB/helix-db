@@ -1,8 +1,7 @@
 //! Production contracts for request-scoped vector reads.
 //!
-//! This child module exercises every `DbReadOps` delegation arm
-//! for transaction and snapshot views plus descriptor-bound reader
-//! construction. Cache access is proven by exact generation and snapshot
+//! This child module exercises descriptor-bound reader construction.
+//! Cache access is proven by exact generation and snapshot
 //! sequence; every mismatch falls back to storage without changing persisted
 //! rows or their codecs. No descriptorless reader constructor exists.
 
@@ -10,98 +9,22 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use slatedb::object_store::memory::InMemory;
-use slatedb::{Db, DbReadOps, IsolationLevel};
+use slatedb::Db;
 
 use super::*;
 use crate::encoding::keys::scope::DataScope;
+use crate::search::vector::cache::registry::VectorCacheRole;
 use crate::search::vector::distance::{Cosine, Euclidean, Manhattan};
-use crate::search::vector::{
-    VectorDimension, VectorGenerationIdentity, VectorMemoryStore, VectorReadView,
-};
+use crate::search::vector::{VectorDimension, VectorGenerationIdentity, VectorMemoryStoreBuilder};
 
-/// Asserts each option-taking read returns the rows its convenience form does.
-///
-/// Vector storage reads only through the convenience methods, so these
-/// SlateDB-required delegations are reached only here.
-async fn assert_option_reads(read: &(impl DbReadOps + Sync)) {
-    let options = slatedb::config::ReadOptions::default();
-    let scan_options = slatedb::config::ScanOptions::default();
-    assert_eq!(
-        read.get_with_options(b"alpha", &options)
-            .await
-            .unwrap()
-            .unwrap(),
-        b"one"[..]
-    );
-    assert_eq!(
-        read.get_key_value_with_options(b"beta", &options)
-            .await
-            .unwrap()
-            .unwrap()
-            .value,
-        b"two"[..]
-    );
-    let values = read
-        .multi_get_with_options(&[&b"alpha"[..], &b"missing"[..]], &options)
-        .await
-        .unwrap();
-    assert_eq!(values[0].as_deref(), Some(&b"one"[..]));
-    assert!(values[1].is_none());
-    let mut scan = read.scan_with_options(.., &scan_options).await.unwrap();
-    assert_eq!(scan.next().await.unwrap().unwrap().key, b"alpha"[..]);
-    assert_eq!(scan.next().await.unwrap().unwrap().key, b"beta"[..]);
-    assert!(scan.next().await.unwrap().is_none());
-    let mut prefix = read
-        .scan_prefix_with_options(b"b", .., &scan_options)
-        .await
-        .unwrap();
-    assert_eq!(prefix.next().await.unwrap().unwrap().value, b"two"[..]);
-    assert!(prefix.next().await.unwrap().is_none());
-}
-
-/// Exercises transaction/snapshot delegation and exact-generation cache guards.
+/// Exercises exact-generation cache guards on a snapshot read.
 #[tokio::test]
-async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
+async fn managed_reads_guard_generations() {
     let db = Db::open("production-vector-read-boundary", Arc::new(InMemory::new()))
         .await
         .unwrap();
-
-    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    txn.put(b"alpha", b"one").unwrap();
-    txn.put(b"beta", b"two").unwrap();
-    {
-        let read = VectorReadView::<slatedb::DbSnapshot>::transaction(&txn);
-        assert_eq!(read.get(b"alpha").await.unwrap().unwrap(), b"one"[..]);
-        assert!(read.get_key_value(b"beta").await.unwrap().is_some());
-        let values = read
-            .multi_get(&[&b"alpha"[..], &b"missing"[..]])
-            .await
-            .unwrap();
-        assert_eq!(values[0].as_deref(), Some(&b"one"[..]));
-        assert!(values[1].is_none());
-        let mut scan = read.scan(..).await.unwrap();
-        assert!(scan.next().await.unwrap().is_some());
-        let mut prefix = read.scan_prefix(b"a", ..).await.unwrap();
-        assert!(prefix.next().await.unwrap().is_some());
-        assert_option_reads(&read).await;
-    }
-    txn.commit().await.unwrap();
-
     let snapshot = db.snapshot().unwrap();
-    let read = VectorReadView::snapshot(snapshot.as_ref());
-    assert_eq!(read.get(b"alpha").await.unwrap().unwrap(), b"one"[..]);
-    assert!(read.get_key_value(b"beta").await.unwrap().is_some());
-    let values = read
-        .multi_get(&[&b"alpha"[..], &b"missing"[..]])
-        .await
-        .unwrap();
-    assert_eq!(values[0].as_deref(), Some(&b"one"[..]));
-    assert!(values[1].is_none());
-    let mut scan = read.scan(..).await.unwrap();
-    assert!(scan.next().await.unwrap().is_some());
-    let mut prefix = read.scan_prefix(b"a", ..).await.unwrap();
-    assert!(prefix.next().await.unwrap().is_some());
-    assert_option_reads(&read).await;
+    let read = snapshot.as_ref();
 
     let handle = ValidatedVectorGenerationHandle::create_current::<Cosine>(
         VectorGenerationIdentity::try_new(
@@ -118,13 +41,19 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
     )
     .unwrap();
     let registry = VectorCacheRegistry::default();
-    let (entry, owns_hydration) = registry.entry_for(&handle);
-    assert!(owns_hydration);
-    assert!(entry.finish_hydration(Arc::new(VectorMemoryStore::new(
-        DataScope::LegacyUnscoped,
-        handle.physical_index_id(),
-        9,
-    ))));
+    assert!(
+        registry
+            .publish_hydrated(
+                &handle,
+                VectorMemoryStoreBuilder::new(
+                    DataScope::LegacyUnscoped,
+                    handle.physical_index_id(),
+                    9,
+                )
+                .build()
+            )
+            .await
+    );
 
     let simhashers = Arc::new(crate::search::vector::SimHasherRegistry::default());
     let exact = ValidatedVectorReadIndex::<Cosine>::managed(
@@ -135,12 +64,11 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
     )
     .unwrap();
     assert!(exact._cache_read_guard.is_some());
-    assert!(exact.get_metadata(&read).await.unwrap().is_none());
+    // The facade searches only a proven row, so a missing row stops at the
+    // handle's open.
     assert!(matches!(
-        exact
-            .search(&read, &[1.0, 0.0, 0.0], &SearchParams::new(1).unwrap())
-            .await,
-        Err(HelixDbError::IndexNotFound(_))
+        handle.open(read).await.unwrap(),
+        crate::search::vector::VectorMetadataOpen::Missing
     ));
 
     let stale = ValidatedVectorReadIndex::<Cosine>::managed(
@@ -207,13 +135,19 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
         .unwrap(),
     )
     .unwrap();
-    let (entry, owns_hydration) = registry.entry_for(&manhattan_handle);
-    assert!(owns_hydration);
-    assert!(entry.finish_hydration(Arc::new(VectorMemoryStore::new(
-        DataScope::LegacyUnscoped,
-        manhattan_handle.physical_index_id(),
-        9,
-    ))));
+    assert!(
+        registry
+            .publish_hydrated(
+                &manhattan_handle,
+                VectorMemoryStoreBuilder::new(
+                    DataScope::LegacyUnscoped,
+                    manhattan_handle.physical_index_id(),
+                    9,
+                )
+                .build()
+            )
+            .await
+    );
     assert!(ValidatedVectorReadIndex::<Manhattan>::managed(
         &manhattan_handle,
         &registry,
@@ -223,4 +157,128 @@ async fn transaction_and_snapshot_reads_delegate_and_guard_generations() {
     .unwrap()
     ._cache_read_guard
     .is_some());
+}
+
+/// Builds one complete validated generation for factory boundary tests.
+fn handle() -> ValidatedVectorGenerationHandle {
+    ValidatedVectorGenerationHandle::create_current::<Cosine>(
+        VectorGenerationIdentity::try_new(
+            DataScope::LegacyUnscoped,
+            4,
+            "managed-read-factory".to_string(),
+            40,
+            NonZeroU64::MIN,
+            1,
+            crate::index_lifecycle::IndexElementKind::Node,
+            VectorDimension::try_new(3).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn managed_factory_exact_registry_requires_the_hydrated_sequence() {
+    let handle = handle();
+    let registry = VectorCacheRegistry::default();
+    let simhasher_registry = Arc::new(SimHasherRegistry::default());
+    assert!(
+        registry
+            .publish_hydrated(
+                &handle,
+                VectorMemoryStoreBuilder::new(
+                    DataScope::LegacyUnscoped,
+                    handle.physical_index_id(),
+                    9,
+                )
+                .build()
+            )
+            .await
+    );
+
+    let exact = ValidatedVectorReadIndex::<Cosine>::managed(
+        &handle,
+        &registry,
+        Arc::clone(&simhasher_registry),
+        VectorReadVisibility::Comparable(9),
+    )
+    .unwrap();
+    assert!(exact.has_cache_read_guard());
+
+    let newer = ValidatedVectorReadIndex::<Cosine>::managed(
+        &handle,
+        &registry,
+        Arc::clone(&simhasher_registry),
+        VectorReadVisibility::Comparable(10),
+    )
+    .unwrap();
+    assert!(
+        !newer.has_cache_read_guard(),
+        "an exact-sequence registry never serves a newer reader snapshot"
+    );
+    let unavailable = ValidatedVectorReadIndex::<Cosine>::managed(
+        &handle,
+        &registry,
+        Arc::clone(&simhasher_registry),
+        VectorReadVisibility::Unavailable,
+    )
+    .unwrap();
+    assert!(!unavailable.has_cache_read_guard());
+    assert!(matches!(
+        ValidatedVectorReadIndex::<Euclidean>::managed(
+            &handle,
+            &registry,
+            simhasher_registry,
+            VectorReadVisibility::Comparable(9),
+        ),
+        Err(VectorGenerationValidationError::MetricMismatch)
+    ));
+}
+
+#[tokio::test]
+async fn managed_factory_commit_fenced_registry_serves_newer_snapshots_between_commits() {
+    let handle = handle();
+    let registry = VectorCacheRegistry::new(VectorCacheRole::Writer);
+    let simhasher_registry = Arc::new(SimHasherRegistry::default());
+    assert!(
+        registry
+            .publish_hydrated(
+                &handle,
+                VectorMemoryStoreBuilder::new(
+                    DataScope::LegacyUnscoped,
+                    handle.physical_index_id(),
+                    9,
+                )
+                .build()
+            )
+            .await
+    );
+    let attached = |sequence| {
+        ValidatedVectorReadIndex::<Cosine>::managed(
+            &handle,
+            &registry,
+            Arc::clone(&simhasher_registry),
+            VectorReadVisibility::Comparable(sequence),
+        )
+        .unwrap()
+        .has_cache_read_guard()
+    };
+
+    assert!(!attached(8), "a store never serves an older snapshot");
+    assert!(attached(9));
+    assert!(attached(10), "non-vector commits keep the store attached");
+
+    let writes = crate::search::vector::VectorCacheWriteSet::default();
+    writes.dirty_rows_for(&handle).mark_node_dirty(7);
+    let pending = registry
+        .prepare_commit(&writes.entries().pop().unwrap())
+        .unwrap();
+    assert!(
+        !attached(10),
+        "an unresolved vector commit detaches the store"
+    );
+    pending
+        .resolve(crate::search::vector::cache::registry::VectorCacheCommitOutcome::MaybeApplied)
+        .await;
+    assert!(attached(11), "the evicted store is current again");
 }

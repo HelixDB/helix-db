@@ -193,6 +193,72 @@ async fn owned_and_borrowed_read_entries_preserve_values_and_admission() {
 }
 
 #[tokio::test]
+async fn view_reads_its_own_writes_while_a_sibling_keeps_its_snapshot() {
+    // A bare store holds only the row written below, so the open-ended scan
+    // past it must come back empty.
+    let db = slatedb::Db::open(
+        "transaction-read-overlay",
+        std::sync::Arc::new(slatedb::object_store::memory::InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let key = graph_mutation::GraphEntity::node(1).property_key(DataScope::LegacyUnscoped);
+    let missing = graph_mutation::GraphEntity::node(2).property_key(DataScope::LegacyUnscoped);
+    let original = graph_mutation::CanonicalPropertyRow::new(vec![
+        crate::encoding::v2::values::property::Property::i64("value", 7),
+    ]);
+    let updated = graph_mutation::CanonicalPropertyRow::new(vec![
+        crate::encoding::v2::values::property::Property::i64("value", 9),
+    ]);
+    db.put(&key, original.encoded()).await.unwrap();
+    let sibling = Owned::begin(
+        &db,
+        None,
+        Some(crate::index_lifecycle::repository::LabelRowWrites::Exact),
+    )
+    .await
+    .unwrap();
+    let transaction = Owned::begin(
+        &db,
+        None,
+        Some(crate::index_lifecycle::repository::LabelRowWrites::Exact),
+    )
+    .await
+    .unwrap();
+    transaction
+        .put_bytes(key.clone(), updated.encoded().clone())
+        .unwrap();
+    for (view, expected) in [
+        (transaction.mutation_view(), updated.encoded()),
+        (sibling.mutation_view(), original.encoded()),
+    ] {
+        assert_eq!(view.get(&key).await.unwrap().as_ref(), Some(expected));
+        assert_eq!(
+            view.get_key_value(&key).await.unwrap().unwrap().value,
+            *expected
+        );
+        assert_eq!(
+            view.multi_get(&[&key, &missing, &key]).await.unwrap(),
+            vec![Some(expected.clone()), None, Some(expected.clone())]
+        );
+        let mut cursor = view.scan_prefix(&key, ..).await.unwrap();
+        assert_eq!(cursor.next().await.unwrap().unwrap().value, *expected);
+        assert!(cursor.next().await.unwrap().is_none());
+        assert!(view
+            .scan(missing.clone()..)
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .is_none());
+    }
+    drop(transaction);
+    drop(sibling);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_read_does_not_reach_backend_or_hide_its_memory_error() {
     let db = crate::HelixDB::open(crate::HelixDbSource::InMemory {
         database: "transaction-read-rejected".into(),

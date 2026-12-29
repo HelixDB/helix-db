@@ -101,12 +101,10 @@ pub struct MaterializedVectorDistance {
 }
 
 impl MaterializedVectorDistance {
-    /// Returns the public numeric value.
     pub const fn value(self) -> f32 {
         self.value
     }
 
-    /// Returns the explicit unit/semantic label.
     pub const fn unit(self) -> DistanceOutputUnit {
         self.unit
     }

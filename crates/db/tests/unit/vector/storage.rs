@@ -12,16 +12,24 @@ use bytes::Bytes;
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel};
 
+use super::migration::{
+    validate_legacy_row, CanonicalVectorDirectoryBackfillOutcome, LegacyVectorMigrationRead,
+    LegacyVectorValidationMode, LegacyVectorValidationOutcome, SimHashDirectoryValidationMode,
+    SimHashDirectoryValidationOutcome,
+};
 use super::*;
 use crate::config::VectorIndexDefinition;
 use crate::encoding::keys::scope::TenantId;
+use crate::encoding::v2::keys::indexes::vector::VectorIndexMetadataKey;
 use crate::encoding::v2::legacy::vector::transaction_guard::LegacyVectorTxnGuardKey;
 use crate::encoding::v2::values::indexes::vector::simhash::encode_simhash;
 use crate::index_lifecycle::{ValidatedDynamicIndexDefinition, ValidatedVectorIndexDefinition};
-use crate::search::vector::read_fault::{FaultingRead, ReadFault};
-use crate::search::vector::{distance, encode_item, Item, VectorDistanceMetric, VectorIndexConfig};
+use crate::search::vector::test_support::read_fault::{FaultingRead, ReadFault};
+use crate::search::vector::{
+    distance, encode_item, Item, VectorDimension, VectorDistanceMetric, VectorIndexConfig,
+};
 
-fn legacy_definition() -> ValidatedVectorIndexDefinition {
+pub(super) fn legacy_definition() -> ValidatedVectorIndexDefinition {
     let definition: ValidatedDynamicIndexDefinition =
         VectorIndexDefinition::new_node("Document", "embedding", 3, VectorDistanceMetric::Cosine)
             .unwrap()
@@ -93,12 +101,25 @@ fn legacy_validation_codec_contracts() {
 
     for (key, value) in rows {
         assert!(
-            validate_legacy_row::<distance::Cosine>(&key, &value, &config, dimension).is_ok(),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                &value,
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_ok(),
             "valid {key:?} value must decode"
         );
         assert!(
-            validate_legacy_row::<distance::Cosine>(&key, b"malformed", &config, dimension,)
-                .is_err(),
+            validate_legacy_row::<distance::Cosine>(
+                &key,
+                b"malformed",
+                &definition,
+                physical_name,
+                dimension,
+            )
+            .is_err(),
             "malformed {key:?} value must fail closed"
         );
     }
@@ -106,13 +127,25 @@ fn legacy_validation_codec_contracts() {
     let zero_key = VectorKey::Vector(VectorItemKey::new(index_id, 0, 2));
     let zero_cosine = encode_item(&Item::<distance::Cosine>::new(vec![0.0, 0.0, 0.0]));
     assert_eq!(
-        validate_legacy_row::<distance::Cosine>(&zero_key, &zero_cosine, &config, dimension,),
+        validate_legacy_row::<distance::Cosine>(
+            &zero_key,
+            &zero_cosine,
+            &definition,
+            physical_name,
+            dimension,
+        ),
         Err("legacy cosine vector payload has zero norm".to_string())
     );
     let zero_euclidean = encode_item(&Item::<distance::Euclidean>::new(vec![0.0, 0.0, 0.0]));
     assert!(
-        validate_legacy_row::<distance::Euclidean>(&zero_key, &zero_euclidean, &config, dimension,)
-            .is_ok(),
+        validate_legacy_row::<distance::Euclidean>(
+            &zero_key,
+            &zero_euclidean,
+            &definition,
+            physical_name,
+            dimension,
+        )
+        .is_ok(),
         "zero norm remains valid for non-cosine metrics"
     );
 
@@ -123,7 +156,8 @@ fn legacy_validation_codec_contracts() {
         &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
             &mismatched,
         ),
-        &config,
+        &definition,
+        physical_name,
         dimension,
     )
     .is_err());
@@ -134,7 +168,8 @@ fn legacy_validation_codec_contracts() {
         &crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
             &invalid_state,
         ),
-        &config,
+        &definition,
+        physical_name,
         dimension,
     )
     .is_err());
@@ -147,10 +182,281 @@ fn legacy_validation_codec_contracts() {
         VectorKey::ReverseEdgePrefix(VectorReverseEdgePrefixKey::new(index_id, 1)),
     ] {
         assert!(
-            validate_legacy_row::<distance::Cosine>(&prefix, &[], &config, dimension).is_err(),
+            validate_legacy_row::<distance::Cosine>(
+                &prefix,
+                &[],
+                &definition,
+                physical_name,
+                dimension
+            )
+            .is_err(),
             "persisted prefix {prefix:?} must fail closed"
         );
     }
+}
+
+/// Pins what every legacy-namespace check answers for metadata that is
+/// missing, of another contract, of another name, or of a contradictory state.
+#[tokio::test]
+async fn legacy_namespace_checks_refuse_missing_and_foreign_metadata() {
+    const DIFFERS: &str = "legacy vector metadata differs from its persisted definition";
+
+    enum Stored {
+        Missing,
+        Changed,
+        Renamed,
+        Contradictory,
+    }
+
+    let db = Db::open(
+        "production-legacy-namespace-contract-pins",
+        Arc::new(InMemory::new()),
+    )
+    .await
+    .unwrap();
+    let definition = legacy_definition();
+    let physical_name = "production-legacy-namespace-contract";
+    let keyspace =
+        VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
+    let metadata_key = keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(
+        keyspace.index_id(),
+    )));
+    let expected = VectorIndexConfig::from_v2_definition(&definition, physical_name);
+    let mut renamed = VectorIndexMetadata::new(expected.clone());
+    renamed.config.index_name = "another-legacy-namespace".to_string();
+    let mut contradictory = VectorIndexMetadata::new(expected.clone());
+    contradictory.max_layer = 1;
+    let fixtures = std::iter::once(("missing", Stored::Missing, None))
+        .chain(
+            crate::search::vector::test_support::CONTRACT_FIELD_CHANGES
+                .iter()
+                .map(|(field, change)| {
+                    let mut metadata = VectorIndexMetadata::new(expected.clone());
+                    change(&mut metadata.config);
+                    (*field, Stored::Changed, Some(metadata))
+                }),
+        )
+        .chain([
+            ("renamed", Stored::Renamed, Some(renamed)),
+            ("contradictory", Stored::Contradictory, Some(contradictory)),
+        ]);
+
+    for (label, stored, metadata) in fixtures {
+        for legacy_bytes in [true, false] {
+            match &metadata {
+                None => db.delete(metadata_key.clone()).await.unwrap(),
+                Some(metadata) if legacy_bytes => db
+                    .put(
+                        metadata_key.clone(),
+                        crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(
+                            metadata,
+                        )
+                        .as_slice(),
+                    )
+                    .await
+                    .unwrap(),
+                Some(metadata) => db
+                    .put(metadata_key.clone(), encode_metadata(metadata).as_slice())
+                    .await
+                    .unwrap(),
+            };
+            let rows = VectorRows::new(&db, &keyspace);
+            let SimHashDirectoryValidationOutcome::Invalid { reason } = rows
+                .validate_simhash_directory::<distance::Cosine>(
+                    None,
+                    &definition,
+                    if legacy_bytes {
+                        SimHashDirectoryValidationMode::FinalLegacyWithEntryPoint
+                    } else {
+                        SimHashDirectoryValidationMode::FinalCurrentWithEntryPoint
+                    },
+                    usize::MAX,
+                    u64::MAX,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("{label}: the directory proof must refuse this metadata")
+            };
+            match stored {
+                Stored::Missing => assert_eq!(reason, "vector metadata row is missing", "{label}"),
+                Stored::Changed => assert_eq!(reason, DIFFERS, "{label}"),
+                Stored::Renamed => assert_eq!(
+                    reason, "vector metadata physical name differs from its namespace",
+                    "{label}"
+                ),
+                Stored::Contradictory => assert!(
+                    reason.starts_with("vector metadata state is invalid: "),
+                    "{label}: {reason}"
+                ),
+            }
+            if !legacy_bytes {
+                continue;
+            }
+
+            for lane in [VectorStorageLane::Core, VectorStorageLane::Hot] {
+                let LegacyVectorValidationOutcome::Invalid { reason } = rows
+                    .validate_legacy_physical::<distance::Cosine>(
+                        lane,
+                        None,
+                        &definition,
+                        LegacyVectorValidationMode::ReadOnly,
+                        usize::MAX,
+                        u64::MAX,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("{label}: the {lane:?} lane proof must refuse this metadata")
+                };
+                match (&stored, lane) {
+                    (Stored::Missing, _) => {
+                        assert_eq!(reason, "legacy vector metadata row is missing", "{label}")
+                    }
+                    (Stored::Changed, _) | (Stored::Renamed, VectorStorageLane::Core) => {
+                        assert_eq!(reason, DIFFERS, "{label}")
+                    }
+                    (Stored::Renamed, _) => assert!(
+                        reason.starts_with(
+                            "legacy vector metadata is invalid: Configuration error: Vector index id collision"
+                        ),
+                        "{label}: {reason}"
+                    ),
+                    (Stored::Contradictory, VectorStorageLane::Core) => assert!(
+                        reason.starts_with("legacy vector metadata state is invalid: "),
+                        "{label}: {reason}"
+                    ),
+                    (Stored::Contradictory, _) => assert!(
+                        reason.starts_with("legacy vector metadata is invalid: "),
+                        "{label}: {reason}"
+                    ),
+                }
+            }
+
+            let migration_read = rows
+                .legacy_vector_for_migration::<distance::Cosine>(1, &definition)
+                .await;
+            let opened = rows.open(&definition, VectorMetadataEncoding::Legacy).await;
+            let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+            let transcoded = VectorRows::new(&transaction, &keyspace)
+                .transcode_legacy_metadata(&definition, "canonical-namespace")
+                .await;
+            transaction.rollback();
+            match stored {
+                Stored::Missing => {
+                    assert!(
+                        matches!(
+                            migration_read,
+                            Ok(LegacyVectorMigrationRead::Absent { input_bytes })
+                                if input_bytes == metadata_key.len() as u64
+                        ),
+                        "{label}"
+                    );
+                    assert!(
+                        matches!(&opened, Ok(VectorMetadataOpen::Missing)),
+                        "{label}: {opened:?}"
+                    );
+                    assert!(
+                        matches!(
+                            &transcoded,
+                            Err(HelixDbError::InvariantViolation(message))
+                                if message == "legacy vector metadata disappeared before adoption activation"
+                        ),
+                        "{label}: {transcoded:?}"
+                    );
+                }
+                Stored::Changed => {
+                    assert!(
+                        matches!(
+                            &migration_read,
+                            Err(HelixDbError::IndexCatalogCorruption(message))
+                                if *message == format!(
+                                    "legacy vector metadata for '{physical_name}' conflicts with its persisted definition"
+                                )
+                        ),
+                        "{label}: {migration_read:?}"
+                    );
+                    assert!(
+                        matches!(&opened, Ok(VectorMetadataOpen::AnotherContract { .. })),
+                        "{label}: {opened:?}"
+                    );
+                    assert!(
+                        matches!(
+                            &transcoded,
+                            Err(HelixDbError::InvariantViolation(message))
+                                if message == "legacy vector metadata changed before adoption activation"
+                        ),
+                        "{label}: {transcoded:?}"
+                    );
+                }
+                Stored::Renamed => {
+                    assert!(
+                        matches!(
+                            &migration_read,
+                            Err(HelixDbError::IndexCatalogCorruption(message))
+                                if message.ends_with("conflicts with its persisted definition")
+                        ),
+                        "{label}: {migration_read:?}"
+                    );
+                    for (site, error) in [("open", opened.err()), ("transcode", transcoded.err())] {
+                        assert!(
+                            matches!(
+                                &error,
+                                Some(HelixDbError::Config(message))
+                                    if message.starts_with("Vector index id collision")
+                            ),
+                            "{label} {site}: {error:?}"
+                        );
+                    }
+                }
+                Stored::Contradictory => {
+                    assert!(
+                        matches!(migration_read, Err(HelixDbError::InvalidVectorConfig(_))),
+                        "{label}"
+                    );
+                    for (site, error) in [("open", opened.err()), ("transcode", transcoded.err())] {
+                        assert!(
+                            matches!(&error, Some(HelixDbError::InvalidVectorConfig(_))),
+                            "{label} {site}: {error:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Metadata of the namespace's own contract passes every check, and the
+    // transcode rewrites only the name and the encoding.
+    let mut own = VectorIndexMetadata::new(expected.clone());
+    db.put(
+        metadata_key.clone(),
+        crate::encoding::v2::legacy::vector::metadata::encode_legacy_metadata_for_contract(&own)
+            .as_slice(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        VectorRows::new(&db, &keyspace)
+            .open(&definition, VectorMetadataEncoding::Legacy)
+            .await
+            .unwrap(),
+        VectorMetadataOpen::Proven(_)
+    ));
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let measurement = VectorRows::new(&transaction, &keyspace)
+        .transcode_legacy_metadata(&definition, "canonical-namespace")
+        .await
+        .unwrap();
+    own.config.index_name = "canonical-namespace".to_string();
+    let transcoded = transaction.get(&metadata_key).await.unwrap().unwrap();
+    assert_eq!(transcoded.as_ref(), encode_metadata(&own).as_slice());
+    assert_eq!(
+        (measurement.operations(), measurement.encoded_bytes()),
+        (1, (metadata_key.len() + transcoded.len()) as u64)
+    );
+    transaction.rollback();
+
+    db.close().await.unwrap();
 }
 
 /// Exercises exact migration-read absence, corruption, and payload outcomes.
@@ -207,7 +513,7 @@ async fn legacy_migration_read_contracts() {
         .put(
             keyspace.key(VectorKey::Vector(VectorItemKey::new(
                 keyspace.index_id(),
-                crate::search::vector::simhash::order_code_from_simhash_bits(17),
+                crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(17),
                 4,
             ))),
             encode_item(&Item::<distance::Cosine>::new(vec![1.0, 0.0, 0.0])),
@@ -294,6 +600,76 @@ async fn simhash_directory_contracts() {
     db.close().await.unwrap();
 }
 
+/// A window covers every directory row from its lowest order code with node
+/// id 0 through its highest order code with node id `u64::MAX`, and no row
+/// on either side.
+#[tokio::test]
+async fn simhash_directory_window_bounds_are_pinned() {
+    let name = "production-vector-storage-directory-window-bounds";
+    let db = Db::open(name, Arc::new(InMemory::new())).await.unwrap();
+    let keyspace = VectorRowKeyspace::new(name.to_string(), DataScope::LegacyUnscoped);
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    for (order_code, node_id) in [
+        (0x00ff, u64::MAX),
+        (0x0100, 0),
+        (0x0100, u64::MAX),
+        (0x0101, 5),
+        (0x0001_0000_0000, 0),
+        (0x0001_0000_0000, u64::MAX),
+        (0x0001_0000_0001, 0),
+    ] {
+        transaction
+            .put(
+                keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
+                    keyspace.index_id(),
+                    order_code,
+                    node_id,
+                ))),
+                encode_simhash_directory_marker_v1(),
+            )
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+
+    let rows = VectorRows::new(&db, &keyspace);
+    for (min_order_code, max_order_code, expected) in [
+        (
+            0x0100,
+            0x0001_0000_0000,
+            [
+                (0x0100, 0),
+                (0x0100, u64::MAX),
+                (0x0101, 5),
+                (0x0001_0000_0000, 0),
+                (0x0001_0000_0000, u64::MAX),
+            ]
+            .as_slice(),
+        ),
+        (0x0100, 0x0100, [(0x0100, 0), (0x0100, u64::MAX)].as_slice()),
+        (0, 0x00ff, [(0x00ff, u64::MAX)].as_slice()),
+        (
+            0x0001_0000_0001,
+            u64::MAX,
+            [(0x0001_0000_0001, 0)].as_slice(),
+        ),
+        (0x0102, 0xffff_ffff, [].as_slice()),
+        (0x0001_0000_0000, 0x0100, [].as_slice()),
+    ] {
+        let window = rows
+            .simhash_directory_window(min_order_code, max_order_code, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.order_code(), entry.node_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            window, expected,
+            "window {min_order_code:#x}..={max_order_code:#x}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
 /// Exercises directory publication inputs, validation modes, backfill, and cleanup.
 #[tokio::test]
 async fn simhash_directory_migration_contracts() {
@@ -309,7 +685,7 @@ async fn simhash_directory_migration_contracts() {
         VectorRowKeyspace::from_legacy_name(physical_name.into(), DataScope::LegacyUnscoped);
     let simhash_bits = 17;
     let first_order_code =
-        crate::search::vector::simhash::order_code_from_simhash_bits(simhash_bits);
+        crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(simhash_bits);
     let first_node_id = 1;
     let second_order_code = first_order_code.saturating_add(1);
     let second_node_id = 2;
@@ -764,7 +1140,9 @@ async fn simhash_directory_migration_contracts() {
     let missing_entry_marker =
         keyspace.key(VectorKey::SimHashDirectory(VectorSimHashDirectoryKey::new(
             keyspace.index_id(),
-            crate::search::vector::simhash::order_code_from_simhash_bits(missing_entry_bits),
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+                missing_entry_bits,
+            ),
             99,
         )));
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1476,7 +1854,7 @@ async fn legacy_validation_entry_point_contracts() {
         }
         let item_key = keyspace.key(VectorKey::Vector(VectorItemKey::new(
             keyspace.index_id(),
-            crate::search::vector::simhash::order_code_from_simhash_bits(17),
+            crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(17),
             1,
         )));
         if matches!(fixture, Fixture::MalformedPayload | Fixture::Valid) {
@@ -2238,5 +2616,319 @@ async fn batch_read_contracts() {
             .unwrap();
         assert_eq!(rows, expected, "{batch_reads:?}");
     }
+    db.close().await.unwrap();
+}
+
+pub(super) async fn database(label: &str) -> slatedb::Db {
+    crate::search::vector::test_support::memory_db(&format!(
+        "vector-storage-{label}-{}",
+        uuid::Uuid::new_v4()
+    ))
+    .await
+}
+
+#[test]
+fn keyspace_preserves_legacy_bytes_and_rejects_cross_tenant_scan_keys() {
+    let physical_name = "typed-row-keyspace";
+    let index_id = index_id_from_name(physical_name);
+    let logical_key = VectorKey::IndexMetadata(VectorIndexMetadataKey::new(index_id));
+    let legacy = VectorRowKeyspace::new(physical_name.to_string(), DataScope::LegacyUnscoped);
+    assert_eq!(legacy.physical_name(), physical_name);
+    assert_eq!(legacy.index_id(), index_id);
+    assert_eq!(legacy.key(logical_key), logical_key.to_bytes());
+
+    let first_scope = DataScope::Tenant(TenantId::from_u128(1));
+    let second_scope = DataScope::Tenant(TenantId::from_u128(2));
+    let first = VectorRowKeyspace::new(physical_name.to_string(), first_scope);
+    let second = VectorRowKeyspace::new(physical_name.to_string(), second_scope);
+    let first_key = first.key(logical_key);
+    let second_key = second.key(logical_key);
+
+    assert_eq!(
+        first.strip_physical_key(&first_key).unwrap(),
+        logical_key.to_bytes()
+    );
+    assert!(first.strip_physical_key(&second_key).is_err());
+}
+
+#[test]
+fn canonical_keyspace_uses_allocated_id_without_name_hashing() {
+    let physical_index_id = VectorPhysicalIndexId::new(42).unwrap();
+    let keyspace = VectorRowKeyspace::from_allocated(
+        "diagnostic-name-is-not-row-identity".to_string(),
+        physical_index_id,
+        DataScope::LegacyUnscoped,
+    );
+    assert_eq!(keyspace.index_id(), 42);
+    assert_ne!(
+        keyspace.index_id(),
+        index_id_from_name(keyspace.physical_name())
+    );
+    assert_eq!(
+        keyspace.key(VectorKey::IndexMetadata(VectorIndexMetadataKey::new(42))),
+        VectorKey::IndexMetadata(VectorIndexMetadataKey::new(42)).to_bytes()
+    );
+}
+
+#[test]
+fn canonical_vector_tokens_preserve_deployed_bytes_and_physical_order() {
+    let physical_name = "typed-row-keyspace";
+    let keyspace = VectorRowKeyspace::new(physical_name.to_string(), DataScope::LegacyUnscoped);
+    let first_node_id = 7;
+    let first_order_code = 11;
+    let second_node_id = 3;
+    let second_order_code = 12;
+
+    let first = keyspace.canonical_vector_row_key(first_node_id, first_order_code);
+    let second = keyspace.canonical_vector_row_key(second_node_id, second_order_code);
+    let deployed_first = keyspace.key(VectorKey::Vector(VectorItemKey::new(
+        keyspace.index_id(),
+        first_order_code,
+        first_node_id,
+    )));
+
+    assert_eq!(first.physical_key, deployed_first);
+    assert_eq!(
+        first.physical_order(&second),
+        first.physical_key.cmp(&second.physical_key)
+    );
+    assert_eq!(first.physical_order(&second), std::cmp::Ordering::Less);
+}
+
+/// Proves typed reads preserve absence and reject malformed row state.
+#[tokio::test]
+async fn typed_hot_rows_decode_without_exposing_physical_keys() {
+    let db = slatedb::Db::open("typed-hot-vector-rows", Arc::new(InMemory::new()))
+        .await
+        .unwrap();
+    let keyspace =
+        VectorRowKeyspace::new("typed-hot-vector-rows".into(), DataScope::LegacyUnscoped);
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let valid_simhash = SimHash::from_bits(0x1234_5678_9abc_def0);
+    txn.put(
+        keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
+            keyspace.index_id(),
+            2,
+        ))),
+        encode_simhash(valid_simhash.bits()),
+    )
+    .unwrap();
+    txn.put(
+        keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
+            keyspace.index_id(),
+            3,
+        ))),
+        Bytes::from_static(b"invalid"),
+    )
+    .unwrap();
+    txn.put(
+        keyspace.key(VectorKey::UpperNeighbors(VectorUpperNeighborsKey::new(
+            keyspace.index_id(),
+            2,
+            7,
+        ))),
+        encode_upper_neighbors(&[4, 9]).unwrap(),
+    )
+    .unwrap();
+    txn.put(
+        keyspace.key(VectorKey::UpperVector(VectorUpperVectorKey::new(
+            keyspace.index_id(),
+            7,
+        ))),
+        Bytes::from_static(b"item-payload"),
+    )
+    .unwrap();
+
+    let rows = VectorRows::new(&txn, &keyspace);
+    assert_eq!(
+        rows.simhash_rows(&[1, 2, 3]).await.unwrap(),
+        vec![
+            SimHashRow::Missing,
+            SimHashRow::Present(valid_simhash),
+            SimHashRow::Corrupt,
+        ]
+    );
+    assert_eq!(rows.upper_neighbors(2, 7).await.unwrap(), Some(vec![4, 9]));
+    assert_eq!(rows.upper_neighbors(2, 8).await.unwrap(), None);
+    assert_eq!(
+        rows.upper_vector_rows(&[7, 8]).await.unwrap(),
+        vec![Some(Bytes::from_static(b"item-payload")), None]
+    );
+    assert_eq!(
+        rows.upper_vector_row(7).await.unwrap(),
+        Some(Bytes::from_static(b"item-payload"))
+    );
+    txn.rollback();
+}
+
+/// Transaction reader that counts the `multi_get` calls one batch issues.
+struct CountingMultiGet<'a> {
+    transaction: &'a slatedb::DbTransaction,
+    multi_gets: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl DbReadOps for CountingMultiGet<'_> {
+    async fn get_with_options<K: AsRef<[u8]> + Send>(
+        &self,
+        key: K,
+        options: &slatedb::config::ReadOptions,
+    ) -> Result<Option<Bytes>, slatedb::Error> {
+        self.transaction.get_with_options(key, options).await
+    }
+
+    async fn multi_get_with_options<K>(
+        &self,
+        keys: &[K],
+        options: &slatedb::config::ReadOptions,
+    ) -> Result<Vec<Option<Bytes>>, slatedb::Error>
+    where
+        K: AsRef<[u8]> + Send + Sync,
+    {
+        self.multi_gets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.transaction.multi_get_with_options(keys, options).await
+    }
+
+    async fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
+        &self,
+        key: K,
+        options: &slatedb::config::ReadOptions,
+    ) -> Result<Option<slatedb::KeyValue>, slatedb::Error> {
+        self.transaction
+            .get_key_value_with_options(key, options)
+            .await
+    }
+
+    async fn scan_with_options<T>(
+        &self,
+        range: T,
+        options: &slatedb::config::ScanOptions,
+    ) -> Result<slatedb::DbIterator, slatedb::Error>
+    where
+        T: slatedb::ByteRangeBounds + Send,
+    {
+        self.transaction.scan_with_options(range, options).await
+    }
+}
+
+/// Proves the keyspace's batch policy alone decides how many `multi_get`
+/// calls one batch issues: a keyspace without a block cache reads SST
+/// filters and indexes once, while concurrent runs split a batch of HNSW
+/// size as well as a large one, and keep caller order and absence across
+/// run boundaries.
+#[tokio::test]
+async fn batch_read_policy_bounds_multi_gets_and_preserves_caller_order() {
+    let db = slatedb::Db::open("concurrent-vector-rows", Arc::new(InMemory::new()))
+        .await
+        .unwrap();
+    let keyspace =
+        VectorRowKeyspace::new("concurrent-vector-rows".into(), DataScope::LegacyUnscoped);
+    let txn = db.begin(IsolationLevel::Snapshot).unwrap();
+    let present = |node_id: NodeId| !node_id.is_multiple_of(3);
+    (1..=1_031)
+        .filter(|node_id| present(*node_id))
+        .for_each(|node_id| {
+            txn.put(
+                keyspace.key(VectorKey::SimHash(VectorSimHashKey::new(
+                    keyspace.index_id(),
+                    node_id,
+                ))),
+                encode_simhash(node_id),
+            )
+            .unwrap();
+        });
+
+    // (batch length, most concurrent calls): 4-key runs up to 64 keys,
+    // then runs that spread the batch over 16, capped at 32 keys.
+    for (batch_len, concurrent_calls) in [(3, 1), (20, 5), (32, 8), (1_031, 33)] {
+        // Descending order is the opposite of physical key order.
+        let node_ids = (1..=batch_len).rev().collect::<Vec<NodeId>>();
+        let expected = node_ids
+            .iter()
+            .map(|node_id| match present(*node_id) {
+                true => SimHashRow::Present(SimHash::from_bits(*node_id)),
+                false => SimHashRow::Missing,
+            })
+            .collect::<Vec<_>>();
+        for (batch_reads, multi_gets) in [
+            (BatchReads::Single, 1),
+            (BatchReads::Concurrent, concurrent_calls),
+        ] {
+            let keyspace = keyspace.clone().with_batch_reads(batch_reads);
+            let read = CountingMultiGet {
+                transaction: &txn,
+                multi_gets: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let rows = VectorRows::new(&read, &keyspace)
+                .simhash_rows(&node_ids)
+                .await
+                .unwrap();
+            assert_eq!(rows, expected, "{batch_reads:?} {batch_len}");
+            // Concurrent runs are sized to the share of the process-wide
+            // allowance free at the time, so tests running alongside can
+            // only lower the count.
+            let calls = read.multi_gets.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                (1..=multi_gets).contains(&calls),
+                "{batch_reads:?} {batch_len}: {calls} calls"
+            );
+        }
+    }
+    txn.rollback();
+}
+
+/// Proves the batch-read policy never distinguishes namespaces: a cleanup
+/// token scanned through a concurrent handle is deleted through a
+/// single-fetch handle of the same namespace, while another scope's
+/// handle still rejects it.
+#[tokio::test]
+async fn batch_read_policy_is_not_part_of_keyspace_identity() {
+    let db = database("keyspace-identity").await;
+    let single = VectorRowKeyspace::new("keyspace-identity".into(), DataScope::LegacyUnscoped);
+    let concurrent = single.clone().with_batch_reads(BatchReads::Concurrent);
+    let foreign = VectorRowKeyspace::new(
+        "keyspace-identity".into(),
+        DataScope::Tenant(TenantId::from_u128(1)),
+    );
+    assert_eq!(single, concurrent);
+    assert_ne!(single, foreign);
+    db.put(
+        single.key(VectorKey::SimHash(VectorSimHashKey::new(
+            single.index_id(),
+            1,
+        ))),
+        encode_simhash(1),
+    )
+    .await
+    .unwrap();
+
+    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+    let row = VectorRows::new(&transaction, &concurrent)
+        .cleanup_scan(VectorCleanupFrom::Start)
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .expect("the namespace holds one row");
+    let write = MeasuredVectorTransaction::new(&transaction);
+    assert!(matches!(
+        VectorWriteRows::new(&write, &foreign).delete_cleanup_row(&row),
+        Err(HelixDbError::InvariantViolation(_))
+    ));
+    VectorWriteRows::new(&write, &single)
+        .delete_cleanup_row(&row)
+        .expect("a token is valid for every handle of its namespace");
+    transaction.commit().await.unwrap();
+
+    assert!(VectorRows::new(&db, &single)
+        .cleanup_scan(VectorCleanupFrom::Start)
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .is_none());
     db.close().await.unwrap();
 }

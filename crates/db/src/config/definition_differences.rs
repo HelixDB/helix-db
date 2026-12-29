@@ -287,7 +287,7 @@ mod tests {
         RangeIndexDirection, SecondaryIndexDefinition, TextAnalyzerKind, TextIndexDefinition,
         VectorIndexDefinition,
     };
-    use crate::search::vector::VectorDistanceMetric;
+    use crate::vector_model::VectorDistanceMetric;
 
     fn vector() -> ValidatedDynamicIndexDefinition {
         ValidatedDynamicIndexDefinition::try_from(

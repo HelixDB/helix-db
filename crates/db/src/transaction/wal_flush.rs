@@ -148,11 +148,11 @@ mod tests {
     use slatedb::Db;
 
     use super::ForegroundWalFlusher;
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
 
     #[tokio::test]
     async fn dropping_flusher_cancels_stalled_flush_and_releases_db() {
-        let gate = Arc::new(GatedWalStore::new());
+        let gate = Arc::new(GatedWalStore::default());
         let settings = slatedb::Settings {
             flush_interval: None,
             ..Default::default()
@@ -168,7 +168,7 @@ mod tests {
             .unwrap(),
         );
 
-        gate.uploads.send_replace(WalUploads::Held);
+        gate.hold();
         let handle = db
             .put_with_options(
                 b"k",

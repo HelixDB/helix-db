@@ -10,14 +10,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(any(test, feature = "production-scale"))]
 use std::future::Future;
-#[cfg(feature = "production-scale")]
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(any(test, feature = "production-scale"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use futures::future::try_join_all;
-#[cfg(any(test, feature = "production-scale"))]
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 use slatedb::DbReadOps;
@@ -27,14 +23,17 @@ use crate::error::HelixDbError;
 
 use super::index::VectorIndex;
 use super::model::Candidate;
+use super::search;
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
+use crate::search::vector::configuration::ProvenVectorMetadata;
 use crate::search::vector::configuration::VectorIndexState;
-use crate::search::vector::distance::{ActiveVectorSemantics, Distance};
+use crate::search::vector::distance::Distance;
+use crate::search::vector::item::decode_item_borrowed;
 use crate::search::vector::item::Item;
 use crate::search::vector::storage::{CanonicalVectorRowKey, SimHashDirectoryEntry, VectorRows};
-use crate::search::vector::unaligned_vector::UnalignedVector;
 use crate::search::vector::{
-    decode_item_borrowed, ResultCount, SearchParams, SearchResult, ValidatedMetricVector,
-    VectorDimension, VectorParameterError, SIMHASH_BITS,
+    ResultCount, SearchParams, SearchResult, ValidatedMetricVector, VectorDimension,
+    VectorParameterError,
 };
 
 const MAX_RESTRICTED_CANDIDATES: u64 = 1_000_000;
@@ -64,7 +63,8 @@ const FRONTIER_BATCH_SIZE: usize = 16;
 /// floor and keep layer-zero row reads proportional to useful work; rounds that
 /// fall short double the batch they expanded (see [`BridgeBatchSize`]).
 const BRIDGE_BATCH_SIZE: usize = 32;
-const FILTERED_BEAM_PERCENT: usize = 150;
+/// Width of the filtered beam, in percent of the request's base beam width.
+pub(crate) const FILTERED_BEAM_PERCENT: usize = 150;
 const FILTERED_BEAM_PERCENT_DENOMINATOR: usize = 100;
 const FILTERED_SAMPLED_SEEDS: usize = 64;
 const FILTERED_DIRECTORY_SEEDS: usize = 256;
@@ -83,69 +83,6 @@ const BRIDGE_HOP_PENALTY_BITS: u32 = 1;
 /// Inherited rank when the discovering row has no known rank (uncorrelated).
 const BRIDGE_UNKNOWN_HAMMING: u32 = (SIMHASH_BITS / 2) as u32;
 const FILTERED_VECTOR_PAYLOAD_LIMIT: usize = MAX_RESTRICTED_RESULT_COUNT;
-
-#[cfg(feature = "production-scale")]
-static FILTERED_BEAM_PERCENT_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-
-/// Closed benchmark-only choices for comparing the deployed restricted beam.
-#[cfg(feature = "production-scale")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RestrictedBeamScale {
-    Base,
-    OneAndHalf,
-    Double,
-}
-
-#[cfg(feature = "production-scale")]
-impl RestrictedBeamScale {
-    pub(crate) const fn percent(self) -> usize {
-        match self {
-            Self::Base => 100,
-            Self::OneAndHalf => 150,
-            Self::Double => 200,
-        }
-    }
-
-    pub(crate) const fn width(self, base_ef: usize) -> usize {
-        base_ef.saturating_mul(self.percent()) / FILTERED_BEAM_PERCENT_DENOMINATOR
-    }
-}
-
-/// Exclusive process-local override used only by production-scale benchmarks.
-#[cfg(feature = "production-scale")]
-pub(crate) struct RestrictedBeamOverrideGuard {
-    scale: RestrictedBeamScale,
-}
-
-#[cfg(feature = "production-scale")]
-impl RestrictedBeamOverrideGuard {
-    pub(crate) fn acquire(scale: RestrictedBeamScale) -> Self {
-        FILTERED_BEAM_PERCENT_OVERRIDE
-            .compare_exchange(0, scale.percent(), Ordering::AcqRel, Ordering::Acquire)
-            .expect("only one restricted beam benchmark override may be active");
-        Self { scale }
-    }
-}
-
-#[cfg(feature = "production-scale")]
-impl Drop for RestrictedBeamOverrideGuard {
-    fn drop(&mut self) {
-        FILTERED_BEAM_PERCENT_OVERRIDE
-            .compare_exchange(self.scale.percent(), 0, Ordering::AcqRel, Ordering::Acquire)
-            .expect("restricted beam benchmark guard owns the active override");
-    }
-}
-
-fn effective_filtered_beam_percent() -> usize {
-    #[cfg(feature = "production-scale")]
-    {
-        let percent = FILTERED_BEAM_PERCENT_OVERRIDE.load(Ordering::Acquire);
-        if percent > 0 {
-            return percent;
-        }
-    }
-    FILTERED_BEAM_PERCENT
-}
 
 /// Restricted-search execution selected by exact candidate cardinality and bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +132,11 @@ pub(crate) struct RestrictedSearchStats {
     pub(crate) distance_computations: usize,
 }
 
-#[cfg(any(test, feature = "production-scale"))]
 tokio::task_local! {
+    /// Where `observe_restricted_search` collects the counters of the
+    /// restricted searches its future runs. Outside such a scope, which only
+    /// tests and production-scale benchmarks open, recording is one
+    /// task-local lookup that finds nothing.
     static RESTRICTED_SEARCH_OBSERVER: Arc<Mutex<Option<RestrictedSearchStats>>>;
 }
 
@@ -216,7 +156,6 @@ where
     (output, stats)
 }
 
-#[cfg(any(test, feature = "production-scale"))]
 fn record_restricted_search(stats: &RestrictedSearchStats) {
     let _ = RESTRICTED_SEARCH_OBSERVER.try_with(|observation| {
         *observation.lock() = Some(stats.clone());
@@ -473,7 +412,7 @@ impl BridgeQueue {
 }
 
 struct RestrictedBridgeState {
-    simhash_cache: HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+    simhash_cache: HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
     /// Query Hamming ranks known without a SimHash row (directory seeds).
     known_hamming: HashMap<NodeId, u32>,
     queue: BridgeQueue,
@@ -481,7 +420,11 @@ struct RestrictedBridgeState {
 
 impl RestrictedBridgeState {
     /// Query Hamming rank of an already resolved node, if known.
-    fn hamming(&self, node_id: NodeId, query_hash: crate::search::vector::SimHash) -> Option<u32> {
+    fn hamming(
+        &self,
+        node_id: NodeId,
+        query_hash: crate::search::vector::simhash::SimHash,
+    ) -> Option<u32> {
         match self.simhash_cache.get(&node_id) {
             Some(Some(simhash)) => Some(simhash.hamming_distance(&query_hash)),
             Some(None) | None => self.known_hamming.get(&node_id).copied(),
@@ -492,7 +435,7 @@ impl RestrictedBridgeState {
     /// their SimHash rows.
     fn enqueue(
         &mut self,
-        query_hash: crate::search::vector::SimHash,
+        query_hash: crate::search::vector::simhash::SimHash,
         candidates: impl IntoIterator<Item = (NodeId, u32)>,
         stats: &mut RestrictedSearchStats,
     ) {
@@ -679,6 +622,7 @@ fn restricted_execution_plan_with_beam_percent<'a>(
     k: RestrictedResultCount,
     beam_percent: usize,
 ) -> RestrictedExecutionPlan<'a> {
+    assert!(beam_percent > 0, "filtered beam percent is nonzero");
     let estimated_vector_bytes = candidates
         .len()
         .saturating_mul(dimension as u64)
@@ -713,16 +657,29 @@ fn directory_prefix_offsets() -> &'static [u16] {
 
 impl<D: Distance> VectorIndex<D> {
     /// Ranks only `allowed` entities, selecting exact or filter-aware execution.
-    pub(crate) async fn search_restricted(
+    ///
+    /// `metadata` is this index's metadata row as opened through `read`: the
+    /// search runs against that proven row and does not read it again. An
+    /// empty candidate set or an oversized result count is answered before
+    /// the query is checked, and nothing is read for either.
+    pub(crate) async fn search_restricted_proven(
         &self,
         read: &(impl DbReadOps + Send + Sync),
+        metadata: &ProvenVectorMetadata,
         query: &[f32],
         params: &SearchParams,
         allowed: &RestrictedVectorCandidates,
     ) -> Result<Vec<SearchResult>, HelixDbError> {
         let started = std::time::Instant::now();
         let (results, stats) = self
-            .search_restricted_observed(read, query, params, allowed)
+            .search_restricted_proven_with_beam_percent(
+                read,
+                metadata,
+                query,
+                params,
+                allowed,
+                FILTERED_BEAM_PERCENT,
+            )
             .await?;
         tracing::debug!(
             target: "helix::vector::restricted",
@@ -741,109 +698,65 @@ impl<D: Distance> VectorIndex<D> {
             vector_bytes = stats.vector_bytes,
             "restricted vector search"
         );
-        #[cfg(any(test, feature = "production-scale"))]
         record_restricted_search(&stats);
         Ok(results)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn search_restricted_with_stats(
+    /// The restricted search [`Self::search_restricted_proven`] runs, with
+    /// the filtered beam at `beam_percent` percent of its base width, and the
+    /// statistics it gathered.
+    ///
+    /// Tests that measure a beam or read the statistics enter here, so they
+    /// run the same checks in the same order as a request.
+    pub(in crate::search::vector) async fn search_restricted_proven_with_beam_percent(
         &self,
         read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed(read, query, params, allowed)
-            .await
-    }
-
-    async fn search_restricted_observed(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed_with_beam_percent(
-            read,
-            query,
-            params,
-            allowed,
-            effective_filtered_beam_percent(),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn search_restricted_with_beam_multiplier(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
-        query: &[f32],
-        params: &SearchParams,
-        allowed: &RestrictedVectorCandidates,
-        beam_multiplier: usize,
-    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        self.search_restricted_observed_with_beam_percent(
-            read,
-            query,
-            params,
-            allowed,
-            beam_multiplier.saturating_mul(FILTERED_BEAM_PERCENT_DENOMINATOR),
-        )
-        .await
-    }
-
-    async fn search_restricted_observed_with_beam_percent(
-        &self,
-        read: &(impl DbReadOps + Send + Sync),
+        metadata: &ProvenVectorMetadata,
         query: &[f32],
         params: &SearchParams,
         allowed: &RestrictedVectorCandidates,
         beam_percent: usize,
     ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
-        assert!(beam_percent > 0, "filtered beam percent is nonzero");
-        let mut stats = RestrictedSearchStats::default();
         let RestrictedVectorCandidates::NonEmpty(allowed) = allowed else {
-            return Ok((Vec::new(), stats));
+            return Ok(Default::default());
         };
         let k = RestrictedResultCount::try_new(params.k(), allowed.len())
             .map_err(|error| HelixDbError::Query(error.to_string()))?;
-        let metadata = self
-            .get_metadata(read)
-            .await?
-            .ok_or_else(|| HelixDbError::IndexNotFound(self.name().to_string()))?;
-        let dimension = VectorDimension::try_new(metadata.config.dimension)
-            .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let semantics = ActiveVectorSemantics::for_distance::<D>().ok_or_else(|| {
-            HelixDbError::Config(format!(
-                "vector distance '{}' has no stable durable semantic identity",
-                D::name()
-            ))
-        })?;
-        let query_vector = ValidatedMetricVector::try_new(
-            UnalignedVector::<D::VectorCodec>::from_slice(query),
-            semantics.distance_metric(),
+        let dimension = metadata.metadata().config.dimension;
+        let query_vector = search::validated_query::<D>(query, dimension)?;
+        let plan = restricted_execution_plan_with_beam_percent(
+            allowed,
             dimension,
-        )
-        .map_err(HelixDbError::from)?;
-        let state = metadata.validated_state()?;
+            params,
+            k,
+            beam_percent,
+        );
+        self.run_restricted_plan(read, query, &query_vector, metadata.state(), plan)
+            .await
+    }
+
+    /// Executes one chosen plan against a known index state.
+    ///
+    /// An empty index answers with no results before any row is read.
+    async fn run_restricted_plan(
+        &self,
+        read: &(impl DbReadOps + Send + Sync),
+        query: &[f32],
+        query_vector: &ValidatedMetricVector<'_>,
+        state: VectorIndexState,
+        plan: RestrictedExecutionPlan<'_>,
+    ) -> Result<(Vec<SearchResult>, RestrictedSearchStats), HelixDbError> {
+        let mut stats = RestrictedSearchStats::default();
         if state == VectorIndexState::Empty {
             return Ok((Vec::new(), stats));
         }
-
+        let dimension = query_vector.dimension();
         let query_item = Item::<D> {
             header: D::new_header(query_vector.values()),
             vector: std::borrow::Cow::Borrowed(query_vector.values()),
         };
 
-        match restricted_execution_plan_with_beam_percent(
-            allowed,
-            metadata.config.dimension,
-            params,
-            k,
-            beam_percent,
-        ) {
+        match plan {
             RestrictedExecutionPlan::Exact { candidates, k } => {
                 stats.strategy = Some(RestrictedSearchStrategy::Exact);
                 let results = self
@@ -884,12 +797,12 @@ impl<D: Distance> VectorIndex<D> {
         &self,
         read: &(impl DbReadOps + Send + Sync),
         ids: &[NodeId],
-        simhash_cache: &mut HashMap<NodeId, Option<crate::search::vector::SimHash>>,
+        simhash_cache: &mut HashMap<NodeId, Option<crate::search::vector::simhash::SimHash>>,
         context: &'static str,
         stats: &mut RestrictedSearchStats,
     ) -> Result<Vec<(NodeId, CanonicalVectorRowKey)>, HelixDbError> {
         let (keys, reads) = self
-            .resolve_canonical_vector_keys_batch_counted::<false>(read, ids, simhash_cache, context)
+            .resolve_canonical_vector_keys_batch_counted(read, ids, simhash_cache, context)
             .await?;
         stats.simhash_row_requests = stats.simhash_row_requests.saturating_add(reads.reads);
         stats.simhash_multi_get_calls = stats
@@ -979,13 +892,13 @@ impl<D: Distance> VectorIndex<D> {
     async fn restricted_rank_bridges(
         &self,
         read: &(impl DbReadOps + Send + Sync),
-        query_hash: crate::search::vector::SimHash,
+        query_hash: crate::search::vector::simhash::SimHash,
         node_ids: Vec<NodeId>,
         bridge_state: &mut RestrictedBridgeState,
         stats: &mut RestrictedSearchStats,
     ) -> Result<(), HelixDbError> {
         let reads = self
-            .fill_simhash_cache_for_nodes_counted::<false>(
+            .fill_simhash_cache_for_nodes_counted(
                 read,
                 &node_ids,
                 &mut bridge_state.simhash_cache,
@@ -1024,7 +937,7 @@ impl<D: Distance> VectorIndex<D> {
     async fn restricted_select_bridges(
         &self,
         read: &(impl DbReadOps + Send + Sync),
-        query_hash: crate::search::vector::SimHash,
+        query_hash: crate::search::vector::simhash::SimHash,
         count: usize,
         bridge_state: &mut RestrictedBridgeState,
         stats: &mut RestrictedSearchStats,
@@ -1174,8 +1087,9 @@ impl<D: Distance> VectorIndex<D> {
             .simhasher()
             .hash_from_slice(query.vector)
             .map_err(|error| HelixDbError::InvariantViolation(error.to_string()))?;
-        let query_order =
-            crate::search::vector::simhash::order_code_from_simhash_bits(query_hash.bits());
+        let query_order = crate::encoding::v2::keys::indexes::vector::order_code_from_simhash_bits(
+            query_hash.bits(),
+        );
         let rows = VectorRows::new(read, self.row_keyspace());
         let mut directory_seeds = Vec::<(u32, NodeId, SimHashDirectoryEntry)>::new();
 
@@ -1468,56 +1382,4 @@ impl<D: Distance> VectorIndex<D> {
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/vector/restricted.rs"]
-mod contract_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn without_removes_exactly_the_excluded_ids() {
-        let candidates = RestrictedVectorCandidates::from_ids([2, 4, 9]).unwrap();
-        let remaining = candidates.without(&RoaringTreemap::from_iter([4, 7]));
-        assert!(remaining.contains(2));
-        assert!(!remaining.contains(4));
-        assert!(remaining.contains(9));
-        assert!(candidates.contains(4), "the original set is unchanged");
-
-        assert!(matches!(
-            candidates.without(&RoaringTreemap::from_iter([2, 4, 9])),
-            RestrictedVectorCandidates::Empty
-        ));
-        assert!(matches!(
-            RestrictedVectorCandidates::Empty.without(&RoaringTreemap::new()),
-            RestrictedVectorCandidates::Empty
-        ));
-    }
-
-    #[test]
-    fn result_count_is_validated_against_the_exact_candidate_set() {
-        let at_cap = RestrictedVectorCandidates::from_ids(0..800).unwrap();
-        at_cap.validate_result_count(800).unwrap();
-        at_cap
-            .validate_result_count(10_000)
-            .expect("the effective count is bounded by the candidates");
-
-        let over_cap = RestrictedVectorCandidates::from_ids(0..801).unwrap();
-        over_cap.validate_result_count(800).unwrap();
-        let error = over_cap
-            .validate_result_count(801)
-            .expect_err("801 effective results exceed the cap");
-        assert!(
-            error
-                .to_string()
-                .contains("restricted vector search result count must be at most 800, got 801"),
-            "{error}"
-        );
-        assert!(matches!(
-            over_cap.validate_result_count(0),
-            Err(HelixDbError::Query(_))
-        ));
-        RestrictedVectorCandidates::Empty
-            .validate_result_count(10_000)
-            .unwrap();
-    }
-}
+mod tests;

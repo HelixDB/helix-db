@@ -4597,16 +4597,20 @@ mod tests {
         )
         .await;
 
-        let node_vector_index = access_support::search_index(&crate::search::vector_index_name(
-            crate::config::VectorElementType::Node,
-            "Doc",
-            "embedding",
-        ));
-        let edge_vector_index = access_support::search_index(&crate::search::vector_index_name(
-            crate::config::VectorElementType::Edge,
-            "MENTIONS",
-            "embedding",
-        ));
+        let node_vector_index = access_support::search_index(
+            &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+                crate::config::VectorElementType::Node,
+                "Doc",
+                "embedding",
+            ),
+        );
+        let edge_vector_index = access_support::search_index(
+            &crate::encoding::v2::keys::indexes::vector::names::vector_index_name(
+                crate::config::VectorElementType::Edge,
+                "MENTIONS",
+                "embedding",
+            ),
+        );
         let node_text_index = access_support::search_index(&crate::search::text_index_name(
             crate::config::TextElementType::Node,
             "Doc",

@@ -10,8 +10,9 @@ mod benchmark {
 
     use db::bench_internals::{
         VectorBatchBenchmarkCacheLimits, VectorBatchBenchmarkCase, VectorBatchBenchmarkFixture,
-        VectorBatchBenchmarkMetric, VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
+        VectorBatchBenchmarkSample, VectorBatchBenchmarkWorkload,
     };
+    use db::search::vector::VectorDistanceMetric;
     use serde::Serialize;
 
     struct CountingAllocator;
@@ -368,17 +369,21 @@ mod benchmark {
         )
     }
 
-    fn env_metrics() -> Vec<VectorBatchBenchmarkMetric> {
+    fn env_metrics() -> Vec<VectorDistanceMetric> {
         std::env::var("HELIX_VECTOR_BATCH_BENCH_METRICS").map_or_else(
-            |_| vec![VectorBatchBenchmarkMetric::Cosine],
+            |_| vec![VectorDistanceMetric::Cosine],
             |value| {
                 value
                     .split(',')
-                    .map(|entry| match entry {
-                        "cosine" => VectorBatchBenchmarkMetric::Cosine,
-                        "euclidean" => VectorBatchBenchmarkMetric::Euclidean,
-                        "manhattan" => VectorBatchBenchmarkMetric::Manhattan,
-                        other => panic!("unsupported benchmark metric: {other}"),
+                    .map(|entry| {
+                        [
+                            VectorDistanceMetric::Cosine,
+                            VectorDistanceMetric::Euclidean,
+                            VectorDistanceMetric::Manhattan,
+                        ]
+                        .into_iter()
+                        .find(|metric| metric.as_str() == entry)
+                        .unwrap_or_else(|| panic!("unsupported benchmark metric: {entry}"))
                     })
                     .collect()
             },

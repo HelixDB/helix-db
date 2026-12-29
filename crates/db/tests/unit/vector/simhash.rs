@@ -14,22 +14,28 @@ use slatedb::{Db, IsolationLevel};
 
 use super::*;
 use crate::encoding::keys::scope::{DataScope, TenantId};
-use crate::search::vector::{SimHasherRegistryLimits, VectorDimension, VectorDistanceMetric};
+use crate::encoding::v2::keys::indexes::vector::{VectorKey, VectorSimHashKey};
+use crate::search::vector;
+use crate::search::vector::simhash::SimHasherRegistryLimits;
+use crate::search::vector::test_support;
+use crate::search::vector::{VectorDimension, VectorDistanceMetric};
 
 /// Verifies every fallible cache-construction and descriptor-identity boundary.
 #[test]
 fn constructor_contracts() {
+    let registry = SimHasherRegistry::default();
     assert!(matches!(
-        SimHashCache::try_new(1, 0),
+        SimHashCache::try_new_scoped_in(1, 0, DataScope::LegacyUnscoped, &registry),
         Err(SimHasherRegistryError::ZeroDimension)
     ));
-    let legacy = SimHashCache::new(1, 3);
+    let legacy =
+        SimHashCache::try_new_scoped_in(1, 3, DataScope::LegacyUnscoped, &registry).unwrap();
     assert!(legacy.simhasher().hash_from_slice(&[1.0, 2.0, 3.0]).is_ok());
 
     let tenant = TenantId::from_u128(7);
-    let scoped = SimHashCache::new_scoped(2, 3, DataScope::Tenant(tenant));
+    let scoped =
+        SimHashCache::try_new_scoped_in(2, 3, DataScope::Tenant(tenant), &registry).unwrap();
     assert!(scoped.simhasher().hash_from_slice(&[1.0, 2.0, 3.0]).is_ok());
-    assert!(SimHashCache::try_new_scoped(3, 3, DataScope::Tenant(tenant)).is_ok());
 
     let bytes = SimHasher::allocation_bytes(3).unwrap();
     let constrained = SimHasherRegistry::new(
@@ -77,7 +83,13 @@ async fn transaction_contracts() {
     )
     .await
     .unwrap();
-    let cache = SimHashCache::new(11, 3);
+    let cache = SimHashCache::try_new_scoped_in(
+        11,
+        3,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert_eq!(cache.get_counted(&txn, 1).await.unwrap(), (None, 1));
@@ -93,17 +105,28 @@ async fn transaction_contracts() {
     assert_eq!(cache.get(&txn, 2).await.unwrap(), Some(computed));
     assert!(matches!(
         cache.compute_and_cache(&txn, 3, &[1.0, 2.0]),
-        Err(HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                expected: 3,
+                actual: 2,
+            })
+        ))
     ));
+    let short = cache.compute_and_cache(&txn, 3, &[1.0, 2.0]).unwrap_err();
+    assert_eq!(
+        short.to_string(),
+        "Invalid vector dimension: expected 3, got 2"
+    );
+    assert_eq!(short.error_code().as_str(), "invalid_vector_dimension");
     cache.delete(&txn, 1).unwrap();
     assert_eq!(cache.get(&txn, 1).await.unwrap(), None);
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&txn);
+    let measured = MeasuredVectorTransaction::with_hooks(
+        &txn,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     let values = [3.0, 2.0, 1.0];
     let validated = ValidatedMetricVector::try_from_slice(
         &values,
@@ -128,11 +151,21 @@ async fn transaction_contracts() {
     .unwrap();
     assert!(matches!(
         cache.compute_and_cache_measured(&measured, 5, &validated_short),
-        Err(HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        })
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(vector::VectorDimensionMismatch {
+                expected: 3,
+                actual: 2,
+            })
+        ))
     ));
+    let short = cache
+        .compute_and_cache_measured(&measured, 5, &validated_short)
+        .unwrap_err();
+    assert_eq!(
+        short.to_string(),
+        "Invalid vector dimension: expected 3, got 2"
+    );
+    assert_eq!(short.error_code().as_str(), "invalid_vector_dimension");
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -143,4 +176,100 @@ async fn transaction_contracts() {
         Err(HelixDbError::Encoding(_))
     ));
     txn.rollback();
+}
+
+#[test]
+fn simhash_cache_reuses_shared_hasher_per_dimension() {
+    let registry = SimHasherRegistry::default();
+    let [first, second, third] = [(1, 3), (2, 3), (3, 4)].map(|(index_id, dimension)| {
+        SimHashCache::try_new_scoped_in(index_id, dimension, DataScope::LegacyUnscoped, &registry)
+            .unwrap()
+    });
+    assert!(Arc::ptr_eq(&first.simhasher, &second.simhasher));
+    assert!(!Arc::ptr_eq(&first.simhasher, &third.simhasher));
+    assert!(std::ptr::eq(first.simhasher(), first.simhasher.as_ref()));
+}
+
+#[test]
+fn simhash_cache_builds_legacy_and_tenant_scoped_keys() {
+    let registry = SimHasherRegistry::default();
+    let legacy =
+        SimHashCache::try_new_scoped_in(7, 3, DataScope::LegacyUnscoped, &registry).unwrap();
+    let legacy_key = legacy.make_simhash_key(42);
+    assert_eq!(
+        VectorKey::parse_from_slice(&legacy_key).expect("legacy vector key"),
+        VectorKey::SimHash(VectorSimHashKey::new(7, 42))
+    );
+
+    let tenant = TenantId::from_ulid_str("0000000000000000000000000A").expect("valid tenant");
+    let scoped =
+        SimHashCache::try_new_scoped_in(7, 3, DataScope::Tenant(tenant), &registry).unwrap();
+    let scoped_key = scoped.make_simhash_key(42);
+    assert_eq!(
+        DataScope::Tenant(tenant).strip_key(&scoped_key),
+        Some(legacy_key.as_ref())
+    );
+    assert_ne!(scoped_key.as_ref(), legacy_key.as_ref());
+}
+
+#[tokio::test]
+async fn simhash_cache_computes_reads_and_deletes_transactional_rows() {
+    let db = test_support::test_inner_db("simhash_cache_lifecycle").await;
+    let txn = db
+        .begin(IsolationLevel::Snapshot)
+        .expect("transaction should open");
+    let cache = SimHashCache::try_new_scoped_in(
+        7,
+        3,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
+    let vector = [0.25, -0.5, 1.0];
+
+    assert_eq!(cache.get_counted(&txn, 42).await.unwrap(), (None, 1));
+
+    let expected = cache.simhasher().hash_from_slice(&vector).unwrap();
+    assert_eq!(
+        cache.compute_and_cache(&txn, 42, &vector).unwrap(),
+        expected
+    );
+    assert_eq!(
+        cache.get_counted(&txn, 42).await.unwrap(),
+        (Some(expected), 1)
+    );
+    assert_eq!(cache.get(&txn, 42).await.unwrap(), Some(expected));
+    cache.delete(&txn, 42).unwrap();
+    assert_eq!(cache.get(&txn, 42).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn simhash_cache_rejects_malformed_persisted_values() {
+    let db = test_support::test_inner_db("simhash_cache_malformed_value").await;
+    let txn = db
+        .begin(IsolationLevel::Snapshot)
+        .expect("transaction should open");
+    let cache = SimHashCache::try_new_scoped_in(
+        7,
+        3,
+        DataScope::LegacyUnscoped,
+        &SimHasherRegistry::default(),
+    )
+    .unwrap();
+
+    txn.put(
+        cache.make_simhash_key(42),
+        bytes::Bytes::from_static(&[0; 7]),
+    )
+    .expect("malformed test row should stage");
+
+    assert!(matches!(
+        cache.get_counted(&txn, 42).await,
+        Err(HelixDbError::Encoding(
+            crate::encoding::error::EncodingError::BufferTooShort {
+                expected: 8,
+                actual: 7,
+            }
+        ))
+    ));
 }

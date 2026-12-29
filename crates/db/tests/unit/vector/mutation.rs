@@ -1,49 +1,35 @@
 //! Production contracts for operation-local vector mutation state.
 //!
 //! This child module verifies the closed neighbor-cache ADT,
-//! fresh-row proof, bounded eviction, entry-candidate cleanup, stale-root
-//! repair, and typed neighbor writes. Storage fixtures use only existing vector
+//! fresh-row proof, entry-candidate cleanup, stale-root repair, and typed
+//! neighbor writes. Storage fixtures use only existing vector
 //! keys and codecs in isolated databases, so no alternate format is introduced.
 
 use std::collections;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel};
 
+use super::cache::{CachedSimHash, MUTATION_SCRATCH_RETAINED_CAPACITY};
+use super::insert::select_layer0_neighbor_prefetch_targets;
+use super::neighbor_row::{CachedNeighbor, HnswLayer, NeighborRowId};
+use super::recency::{CacheSequence, RecencyMap};
+use super::session::{flush_build_session_neighbor, session_keyspace};
 use super::*;
 use crate::encoding::v2::keys::indexes::vector::{
     VectorEntryCandidateNodeKey, VectorKey, VectorSimHashKey,
 };
 use crate::encoding::v2::values::indexes::vector::entry_candidate::encode_entry_candidate_layer;
 use crate::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use crate::search::vector::{self, VectorIndexConfig, VectorWriteMeasurement};
-
-/// Distance type without an active persisted semantic binding.
-#[derive(Debug, Clone)]
-enum UnboundMutationDistance {}
-
-impl Distance for UnboundMutationDistance {
-    type Header = ();
-    type VectorCodec = f32;
-
-    fn name() -> &'static str {
-        "production-unbound-mutation-distance"
-    }
-
-    fn new_header(_vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {}
-
-    fn distance(_left: &Item<Self>, _right: &Item<Self>) -> f32 {
-        0.0
-    }
-
-    fn norm_no_header(_vector: &UnalignedVector<Self::VectorCodec>) -> f32 {
-        0.0
-    }
-}
-
-impl crate::search::vector::distance::sealed::Sealed for UnboundMutationDistance {}
+use crate::search::vector::hnsw::model::Candidate;
+use crate::search::vector::hnsw::neighbor_set::{NeighborDegreeLimit, NeighborSet};
+use crate::search::vector::result::VectorEntityId;
+use crate::search::vector::storage::{VectorRows, VectorWriteRows};
+use crate::search::vector::{self, test_support, VectorGenerationIdentity, VectorIndexConfig};
+use crate::transaction::recording;
 
 /// Builds one canonical present row for concise transition fixtures.
 fn neighbors(owner: NodeId, nodes: Vec<NodeId>) -> NeighborRowValue {
@@ -62,7 +48,6 @@ fn value_contracts() {
     assert_eq!(node.entity(), VectorEntityId::Node(42));
     let edge = NeighborRowId::new(HnswLayer::from_deployed(4), VectorEntityId::Edge(7));
     assert_eq!(edge.storage_parts(), (4, 7));
-    assert_eq!(CacheSequence(u64::MAX).checked_next(), None);
 
     let original = neighbors(1, vec![2]);
     let staged = neighbors(1, vec![3]);
@@ -77,45 +62,57 @@ fn value_contracts() {
     assert_eq!(cached.original(), None);
 }
 
-/// Verifies the recency order stays sorted under out-of-order and repeated touches.
+/// Verifies the recency order evicts least recently used first under newer
+/// and repeated touches.
 ///
-/// A namespace sees a touch older than its newest entry only after another
-/// namespace of its session renumbered the shared sequence; a repeated touch
-/// keeps the value's place.
+/// A session's sequence only grows, so every touch is newer than the map's
+/// newest entry; a repeated touch keeps the value's place.
 #[test]
 fn recency_order_contract() {
     let simhash = |touch| CachedSimHash {
         value: None,
         last_touch: CacheSequence(touch),
     };
-    let keys = |map: &RecencyMap<NodeId, CachedSimHash>| {
-        map.oldest_first().map(|(key, _)| key).collect::<Vec<_>>()
+    let inserted = || {
+        let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
+        map.insert(1, simhash(10));
+        map.insert(2, simhash(20));
+        map.insert(3, simhash(30));
+        map
     };
-    let mut map = RecencyMap::<NodeId, CachedSimHash>::default();
-    map.insert(1, simhash(10));
-    map.insert(2, simhash(20));
-    map.insert(3, simhash(5));
-    assert_eq!(map.oldest(), Some((CacheSequence(5), 3)));
-    assert_eq!(keys(&map), [3, 1, 2]);
-
-    let repeated = map
-        .touch(3, CacheSequence(5))
-        .map(|cached| cached.last_touch);
-    assert_eq!(repeated, Some(CacheSequence(5)));
-    assert_eq!(map.order.len(), 2, "a repeated touch records no entry");
-    assert_eq!(keys(&map), [3, 1, 2]);
-
-    let newer = map
-        .touch(3, CacheSequence(30))
-        .map(|cached| cached.last_touch);
-    assert_eq!(newer, Some(CacheSequence(30)));
+    // Evicts every value as a session does: the oldest key, then its removal.
+    let evicted = |mut map: RecencyMap<NodeId, CachedSimHash>| {
+        std::iter::from_fn(|| {
+            let (_, key) = map.oldest()?;
+            map.remove(&key).map(|_| key)
+        })
+        .collect::<Vec<_>>()
+    };
+    let map = inserted();
     assert_eq!(map.oldest(), Some((CacheSequence(10), 1)));
-    assert_eq!(keys(&map), [1, 2, 3]);
+    assert_eq!(evicted(map), [1, 2, 3]);
+
+    let mut map = inserted();
+    let repeated = map
+        .touch(1, CacheSequence(10))
+        .map(|cached| cached.last_touch);
+    assert_eq!(repeated, Some(CacheSequence(10)));
+    assert_eq!(map.order.len(), 1, "a repeated touch records no entry");
+    assert_eq!(evicted(map), [1, 2, 3]);
+
+    let mut map = inserted();
+    assert!(map.touch(1, CacheSequence(10)).is_some());
+    let newer = map
+        .touch(1, CacheSequence(40))
+        .map(|cached| cached.last_touch);
+    assert_eq!(newer, Some(CacheSequence(40)));
+    assert_eq!(map.oldest(), Some((CacheSequence(20), 2)));
+    assert_eq!(evicted(map), [2, 3, 1]);
 }
 
 /// Verifies a clean cached row, which has no baseline to diff, stages nothing.
 async fn run_clean_row_transition_contract(db: &Db) {
-    let index = VectorIndex::<Cosine>::new("production-vector-clean-row-transition");
+    let index = test_support::index::<Cosine>("production-vector-clean-row-transition", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
@@ -130,12 +127,12 @@ async fn run_clean_row_transition_contract(db: &Db) {
     .unwrap();
     assert_eq!(
         measured.measurement().unwrap(),
-        VectorWriteMeasurement::zero()
+        recording::WriteMeasurement::zero()
     );
     txn.rollback();
 }
 
-/// Verifies admission, proof, eviction ordering, rollover, and prefetch policy.
+/// Verifies admission, proof, eviction ordering, and prefetch policy.
 fn run_cache_contracts<D: Distance>() {
     assert!(MutationOpCache::<D>::with_degree_limits(0, 8).is_err());
     let mut cache = MutationOpCache::<D>::with_degree_limits(4, 2).unwrap();
@@ -156,13 +153,15 @@ fn run_cache_contracts<D: Distance>() {
     cache
         .stage_loaded_neighbor(first, neighbors(1, vec![5]))
         .unwrap();
-    assert_eq!(cache.oldest_clean_neighbor(), Some(second));
+    assert_eq!(
+        cache.neighbor_rows.oldest().map(|(_, row)| row),
+        Some(second)
+    );
     assert_eq!(cache.oldest_dirty_neighbor(), Some(third));
     cache.mark_neighbor_flushed(third);
     assert!(cache.remove_neighbor(third).is_some());
     assert!(cache.remove_neighbor(third).is_none());
 
-    cache.next_touch = CacheSequence(u64::MAX);
     cache
         .stage_loaded_neighbor(first, NeighborRowValue::KnownAbsent)
         .unwrap();
@@ -204,24 +203,31 @@ fn run_cache_contracts<D: Distance>() {
 
     assert!(!cache.evict_oldest_item());
     cache.invalidate_simhash(999);
-    assert!(!cache.evict_oldest_simhash());
+    assert!(cache.simhashes.oldest().is_none());
     cache.put_item(0, 7, None, 3);
     cache.put_item(0, 7, None, 5);
-    cache.put_simhash(7, Some(crate::search::vector::SimHash::from_bits(7)));
+    cache.put_simhash(
+        7,
+        Some(crate::search::vector::simhash::SimHash::from_bits(7)),
+    );
     cache.put_simhash(7, None);
-    cache.next_touch = CacheSequence(u64::MAX);
     assert!(matches!(cache.item(0, 7), Some(None)));
     assert!(cache.evict_oldest_item());
-    assert!(cache.evict_oldest_simhash());
+    assert_eq!(
+        cache.simhashes.oldest().map(|(_, node_id)| node_id),
+        Some(7)
+    );
+    cache.invalidate_simhash(7);
+    assert_eq!(cache.simhash_count(), 0);
 }
 
 /// Verifies entry-candidate cleanup and stale-root repair in one write view.
 async fn run_entry_repair_contracts(db: &Db) {
-    let index = VectorIndex::<Cosine>::new("production-vector-mutation-entry-repair");
+    let index = test_support::index::<Cosine>("production-vector-mutation-entry-repair", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(4)
                 .with_m0(8)
@@ -234,14 +240,7 @@ async fn run_entry_repair_contracts(db: &Db) {
     for (node_id, vector, layer) in [(1, [1.0, 0.0, 0.0], 2), (2, [0.0, 1.0, 0.0], 0)] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -398,30 +397,22 @@ async fn run_entry_repair_contracts(db: &Db) {
     txn.rollback();
 }
 
-/// Verifies typed neighbor loading, staging, flushing, and bounded eviction.
+/// Verifies typed neighbor loading, staging, and flushing.
 async fn run_neighbor_write_contracts(db: &Db) {
-    let missing = VectorIndex::<Cosine>::new("production-vector-mutation-insert-missing");
+    let missing = test_support::index::<Cosine>("production-vector-mutation-insert-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
-        missing
-            .insert_with_measured_transaction(
-                &measured,
-                1,
-                &[1.0, 0.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
+        test_support::upsert(&missing, &measured, 1, &[1.0, 0.0, 0.0], Some(0)).await,
         Err(HelixDbError::IndexNotFound(_))
     ));
     txn.rollback();
 
-    let index = VectorIndex::<Cosine>::new("production-vector-mutation-neighbors");
+    let index = test_support::index::<Cosine>("production-vector-mutation-neighbors", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(4)
                 .with_m0(8)
@@ -433,40 +424,22 @@ async fn run_neighbor_write_contracts(db: &Db) {
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                90,
-                &[1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
-        Err(HelixDbError::InvalidDimension { .. })
+        test_support::upsert(&index, &measured, 90, &[1.0, 0.0], Some(0)).await,
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::DimensionMismatch(_)
+        ))
     ));
     assert!(matches!(
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                91,
-                &[1.0, f32::NAN, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
-        Err(HelixDbError::InvalidVectorComponent { index: 1 })
+        test_support::upsert(&index, &measured, 91, &[1.0, f32::NAN, 0.0], Some(0)).await,
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::NonFiniteComponent { index: 1 }
+        ))
     ));
     assert!(matches!(
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                92,
-                &[0.0, 0.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
-        Err(HelixDbError::ZeroNormCosineVector)
+        test_support::upsert(&index, &measured, 92, &[0.0, 0.0, 0.0], Some(0)).await,
+        Err(HelixDbError::InvalidVector(
+            vector::VectorValidationError::ZeroNormCosineVector
+        ))
     ));
     txn.rollback();
 
@@ -477,14 +450,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(0))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -492,14 +458,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index
-        .insert_with_measured_transaction(
-            &measured,
-            2,
-            &[0.85, 0.15, 0.0],
-            VectorInsertContract::Upsert,
-            Some(1),
-        )
+    test_support::upsert(&index, &measured, 2, &[0.85, 0.15, 0.0], Some(1))
         .await
         .unwrap();
     txn.commit().await.unwrap();
@@ -512,13 +471,17 @@ async fn run_neighbor_write_contracts(db: &Db) {
     assert_eq!(
         index
             .search_layer_greedy_for_mutation(
-                &measured,
-                &item,
+                &mut MutationContext {
+                    txn: &measured,
+                    cache: &mut mutation_cache,
+                    scratch: &mut MutationScratch::default()
+                },
+                InsertQuery {
+                    node_id: 600,
+                    item: &item
+                },
                 999_999,
-                0,
-                600,
-                &mut mutation_cache,
-                &mut MutationScratch::default(),
+                0
             )
             .await
             .unwrap(),
@@ -582,7 +545,9 @@ async fn run_neighbor_write_contracts(db: &Db) {
         Err(HelixDbError::InvalidVectorConfig(_))
     ));
 
-    let mut cache = MutationOpCache::<Cosine>::with_degree_limits(8, 4).unwrap();
+    let identity = index.build_session_identity().clone();
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut cache = session.take_cache(&identity, 8, 4).unwrap();
     let stored = index
         .load_neighbors_for_mutation(&measured, 0, 1, &mut cache)
         .await
@@ -638,17 +603,14 @@ async fn run_neighbor_write_contracts(db: &Db) {
     );
 
     assert!(index
-        .stage_neighbors_for_mutation(&measured, 0, 700, &[], &mut cache)
-        .await
+        .stage_neighbors_for_mutation(0, 700, &[], &mut cache)
         .is_err());
     index
-        .stage_new_neighbors_for_mutation(&measured, 0, 700, &[], &mut cache)
-        .await
+        .stage_new_neighbors_for_mutation(0, 700, &[], &mut cache)
         .unwrap();
     // A loaded row is staged over and keeps its absent baseline.
     index
-        .stage_new_neighbors_for_mutation(&measured, 0, 700, &[2], &mut cache)
-        .await
+        .stage_new_neighbors_for_mutation(0, 700, &[2], &mut cache)
         .unwrap();
     let restaged = cache
         .neighbor(MutationOpCache::<Cosine>::node_row_id(0, 700))
@@ -656,12 +618,10 @@ async fn run_neighbor_write_contracts(db: &Db) {
     assert_eq!(restaged.original(), Some(&NeighborRowValue::KnownAbsent));
     assert_eq!(restaged.current(), &neighbors(700, vec![2]));
     assert!(index
-        .stage_neighbors_for_mutation(&measured, 0, 700, &[700], &mut cache)
-        .await
+        .stage_neighbors_for_mutation(0, 700, &[700], &mut cache)
         .is_err());
     index
-        .stage_neighbors_for_mutation(&measured, 0, 700, &[3, 2], &mut cache)
-        .await
+        .stage_neighbors_for_mutation(0, 700, &[3, 2], &mut cache)
         .unwrap();
 
     // A stored self-link, as damage leaves one, loads without it; a row over
@@ -709,8 +669,7 @@ async fn run_neighbor_write_contracts(db: &Db) {
 
     let mut malformed_new = MutationOpCache::<Cosine>::with_degree_limits(8, 4).unwrap();
     assert!(index
-        .stage_new_neighbors_for_mutation(&measured, 0, 703, &[703], &mut malformed_new)
-        .await
+        .stage_new_neighbors_for_mutation(0, 703, &[703], &mut malformed_new)
         .is_err());
 
     let absent = MutationOpCache::<Cosine>::node_row_id(0, 999);
@@ -718,33 +677,25 @@ async fn run_neighbor_write_contracts(db: &Db) {
         .stage_loaded_neighbor(absent, NeighborRowValue::KnownAbsent)
         .unwrap();
     let before = measured.measurement().unwrap().operations();
-    index
-        .flush_one_cached_neighbor(&measured, &mut cache, absent, false)
-        .await
-        .unwrap();
+    flush_build_session_neighbor(&measured, index.row_keyspace(), &mut cache, absent).unwrap();
     assert_eq!(
         measured.measurement().unwrap().operations(),
         before,
         "an absent row staged absent writes nothing"
     );
     index
-        .stage_neighbors_for_mutation(&measured, 0, 999, &[], &mut cache)
-        .await
+        .stage_neighbors_for_mutation(0, 999, &[], &mut cache)
         .unwrap();
-    index
-        .flush_one_cached_neighbor(
-            &measured,
-            &mut cache,
-            MutationOpCache::<Cosine>::node_row_id(0, 123_456),
-            false,
-        )
-        .await
-        .unwrap();
-    index
-        .flush_mutation_cache(&measured, &mut cache)
-        .await
-        .unwrap();
-    assert!(!cache.neighbor(absent).unwrap().is_dirty());
+    session.restore_cache(identity.clone(), cache);
+    session.flush_all(&measured).unwrap();
+    assert!(!session.has_dirty_neighbors());
+    assert!(!session
+        .caches
+        .get(&identity)
+        .unwrap()
+        .neighbor(absent)
+        .unwrap()
+        .is_dirty());
 
     index.store_upper_neighbors(&measured, 1, 1, &[2]).unwrap();
     let mut upper_cache = MutationOpCache::<Cosine>::with_degree_limits(8, 4).unwrap();
@@ -755,19 +706,19 @@ async fn run_neighbor_write_contracts(db: &Db) {
             .unwrap(),
         vec![2]
     );
-    index
-        .flush_one_cached_neighbor(
-            &measured,
-            &mut upper_cache,
-            MutationOpCache::<Cosine>::node_row_id(1, 1),
-            false,
-        )
-        .await
-        .unwrap();
-    assert!(!index.evict_oldest_clean_neighbor(&mut MutationOpCache::default()));
-    upper_cache.put_item(1, 1, None, 0);
-    assert!(index.evict_oldest_clean_neighbor(&mut upper_cache));
-    assert!(!upper_cache.item_is_known_absent(1, 1));
+    let before = measured.measurement().unwrap().operations();
+    flush_build_session_neighbor(
+        &measured,
+        index.row_keyspace(),
+        &mut upper_cache,
+        MutationOpCache::<Cosine>::node_row_id(1, 1),
+    )
+    .unwrap();
+    assert_eq!(
+        measured.measurement().unwrap().operations(),
+        before,
+        "a clean upper row writes nothing"
+    );
 
     let first = neighbors(800, vec![801]);
     let second = neighbors(800, vec![802]);
@@ -786,65 +737,25 @@ async fn run_neighbor_write_contracts(db: &Db) {
         .load_reverse_sources_for_target(&measured, 2)
         .await
         .is_ok());
-
-    let mut bounded = MutationOpCache::<Cosine>::with_degree_limits(8, 4).unwrap();
-    for node_id in
-        10_000_u64..10_000_u64 + u64::try_from(VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT + 1).unwrap()
-    {
-        bounded.install_loaded_neighbor(
-            MutationOpCache::<Cosine>::node_row_id(0, node_id),
-            neighbors(node_id, Vec::new()),
-        );
-    }
-    let dirty = MutationOpCache::<Cosine>::node_row_id(0, 10_000);
-    bounded
-        .stage_loaded_neighbor(dirty, neighbors(10_000, vec![20_000]))
-        .unwrap();
-    bounded.put_item(0, 10_000, None, 0);
-    index
-        .enforce_mutation_cache_bounds(&measured, &mut bounded)
-        .await
-        .unwrap();
-    assert_eq!(bounded.neighbor_count(), VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT);
-    assert!(!bounded.contains_neighbor(dirty));
-    assert!(!bounded.item_is_known_absent(0, 10_000));
-
-    let mut clean_bounded = MutationOpCache::<Cosine>::with_degree_limits(8, 4).unwrap();
-    for node_id in
-        30_000_u64..30_000_u64 + u64::try_from(VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT + 1).unwrap()
-    {
-        clean_bounded.install_loaded_neighbor(
-            MutationOpCache::<Cosine>::node_row_id(0, node_id),
-            neighbors(node_id, Vec::new()),
-        );
-    }
-    index
-        .enforce_mutation_cache_bounds(&measured, &mut clean_bounded)
-        .await
-        .unwrap();
-    assert_eq!(
-        clean_bounded.neighbor_count(),
-        VECTOR_BUILD_NEIGHBOR_CACHE_LIMIT
-    );
     txn.rollback();
 }
 
 /// Verifies deterministic graph deletion and asymmetric-residue repair.
 async fn run_graph_delete_contracts(db: &Db) {
-    let missing = VectorIndex::<Cosine>::new("production-vector-mutation-delete-missing");
+    let missing = test_support::index::<Cosine>("production-vector-mutation-delete-missing", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
     assert!(matches!(
-        missing.stage_delete(&measured, 1).await,
+        test_support::delete(&missing, &measured, 1).await,
         Err(HelixDbError::IndexNotFound(_))
     ));
     txn.rollback();
 
-    let index = VectorIndex::<Cosine>::new("production-vector-mutation-delete");
+    let index = test_support::index::<Cosine>("production-vector-mutation-delete", 3);
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     index
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(index.name(), "embedding", 3)
                 .with_m(2)
                 .with_m0(4)
@@ -864,14 +775,7 @@ async fn run_graph_delete_contracts(db: &Db) {
     ] {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
         let measured = MeasuredVectorTransaction::new(&txn);
-        index
-            .insert_with_measured_transaction(
-                &measured,
-                node_id,
-                &vector,
-                VectorInsertContract::Upsert,
-                Some(layer),
-            )
+        test_support::upsert(&index, &measured, node_id, &vector, Some(layer))
             .await
             .unwrap();
         txn.commit().await.unwrap();
@@ -880,17 +784,13 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut insert_reached_success = false;
     for successful_writes in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_hooks(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_write_after(successful_writes);
-        let result = index
-            .insert_with_measured_transaction(
-                &measured,
-                777,
-                &[0.5, 0.25, 0.25],
-                VectorInsertContract::Upsert,
-                Some(2),
-            )
-            .await;
+        let result =
+            test_support::upsert(&index, &measured, 777, &[0.5, 0.25, 0.25], Some(2)).await;
         txn.rollback();
         if result.is_ok() {
             insert_reached_success = true;
@@ -902,17 +802,12 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut insert_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_hooks(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_read_after(successful_reads);
-        let result = index
-            .insert_with_measured_transaction(
-                &measured,
-                778,
-                &[0.5, 0.2, 0.3],
-                VectorInsertContract::Upsert,
-                Some(2),
-            )
-            .await;
+        let result = test_support::upsert(&index, &measured, 778, &[0.5, 0.2, 0.3], Some(2)).await;
         txn.rollback();
         if result.is_ok() {
             insert_read_reached_success = true;
@@ -927,17 +822,12 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut descent_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_hooks(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_read_after(successful_reads);
-        let result = index
-            .insert_with_measured_transaction(
-                &measured,
-                779,
-                &[0.5, 0.3, 0.2],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await;
+        let result = test_support::upsert(&index, &measured, 779, &[0.5, 0.3, 0.2], Some(0)).await;
         txn.rollback();
         if result.is_ok() {
             descent_read_reached_success = true;
@@ -949,9 +839,12 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut delete_reached_success = false;
     for successful_writes in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_hooks(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_write_after(successful_writes);
-        let result = index.stage_delete(&measured, 3).await;
+        let result = test_support::delete(&index, &measured, 3).await;
         txn.rollback();
         if result.is_ok() {
             delete_reached_success = true;
@@ -963,9 +856,12 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut delete_read_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_hooks(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         measured.fail_read_after(successful_reads);
-        let result = index.stage_delete(&measured, 3).await;
+        let result = test_support::delete(&index, &measured, 3).await;
         txn.rollback();
         if result.is_ok() {
             delete_read_reached_success = true;
@@ -979,7 +875,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut cached_item_delete_reached_success = false;
     for successful_reads in 0..128 {
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
-        let measured = MeasuredVectorTransaction::new(&txn);
+        let measured = MeasuredVectorTransaction::with_hooks(
+            &txn,
+            crate::search::vector::seam::VectorSeam::armed(),
+        );
         let mut metadata = index.get_metadata(&measured).await.unwrap().unwrap();
         let item = index.get_item(&measured, 3).await.unwrap().unwrap();
         let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
@@ -1008,13 +907,15 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut corrupt = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     assert!(index
         .select_neighbors_heuristic(
-            &txn,
+            &mut MutationContext {
+                txn: &MeasuredVectorTransaction::new(&txn),
+                cache: &mut corrupt,
+                scratch: &mut MutationScratch::default()
+            },
             &Item::<Cosine>::new(vec![1.0, 0.0, 0.0]),
             &[Candidate::try_new(996, 0.5).unwrap()],
             2,
-            0,
-            &mut corrupt,
-            &mut MutationScratch::default(),
+            0
         )
         .await
         .is_err());
@@ -1032,41 +933,51 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     let layer0 = index
         .search_layer_beam(
-            &measured,
-            &query,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default(),
+            },
+            InsertQuery {
+                node_id: 999,
+                item: &query,
+            },
             &[entry],
             0,
             4,
-            999,
-            &mut cache,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
     assert!(!layer0.is_empty());
     assert!(!index
         .select_neighbors_heuristic(
-            &txn,
+            &mut MutationContext {
+                txn: &MeasuredVectorTransaction::new(&txn),
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default()
+            },
             &query,
             &layer0,
             2,
-            0,
-            &mut cache,
-            &mut MutationScratch::default()
+            0
         )
         .await
         .unwrap()
         .is_empty());
     assert!(!index
         .search_layer_beam(
-            &measured,
-            &query,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default()
+            },
+            InsertQuery {
+                node_id: 999,
+                item: &query
+            },
             &[entry],
             1,
-            4,
-            999,
-            &mut cache,
-            &mut MutationScratch::default()
+            4
         )
         .await
         .unwrap()
@@ -1094,10 +1005,10 @@ async fn run_graph_delete_contracts(db: &Db) {
         0
     );
 
-    let empty = VectorIndex::<Cosine>::new("production-vector-mutation-empty-beam");
+    let empty = test_support::index::<Cosine>("production-vector-mutation-empty-beam", 3);
     empty
-        .create(
-            &txn,
+        .stage_create(
+            &MeasuredVectorTransaction::new(&txn),
             VectorIndexConfig::new(empty.name(), "embedding", 3)
                 .with_m(2)
                 .with_m0(4)
@@ -1108,14 +1019,18 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut empty_cache = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     assert!(empty
         .search_layer_beam(
-            &measured,
-            &query,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut empty_cache,
+                scratch: &mut MutationScratch::default()
+            },
+            InsertQuery {
+                node_id: 1,
+                item: &query
+            },
             &[999],
             0,
-            4,
-            1,
-            &mut empty_cache,
-            &mut MutationScratch::default()
+            4
         )
         .await
         .unwrap()
@@ -1124,13 +1039,15 @@ async fn run_graph_delete_contracts(db: &Db) {
     let missing_candidate = [Candidate::try_new(999, 0.5).unwrap()];
     assert!(index
         .select_neighbors_heuristic(
-            &txn,
+            &mut MutationContext {
+                txn: &MeasuredVectorTransaction::new(&txn),
+                cache: &mut cache,
+                scratch: &mut MutationScratch::default()
+            },
             &query,
             &missing_candidate,
             2,
-            0,
-            &mut cache,
-            &mut MutationScratch::default(),
+            0
         )
         .await
         .unwrap()
@@ -1140,43 +1057,51 @@ async fn run_graph_delete_contracts(db: &Db) {
     let rows = VectorWriteRows::new(&measured, index.row_keyspace());
     let simhash_cache = index.simhash_cache(3).unwrap();
     simhash_cache
-        .set(&txn, 997, vector::SimHash::from_bits(997))
+        .set(&txn, 997, vector::simhash::SimHash::from_bits(997))
         .unwrap();
     rows.put_layer0_neighbors(997, &[2, 3]).unwrap();
-    let mut missing_destination = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
+    let identity = index.build_session_identity().clone();
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut missing_destination = session.take_cache(&identity, 4, 2).unwrap();
     index
         .add_bidirectional_link(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut missing_destination,
+                scratch: &mut MutationScratch::default(),
+            },
             0,
-            1,
+            InsertQuery {
+                node_id: 1,
+                item: &from_item,
+            },
             997,
-            &from_item,
             2,
-            &mut missing_destination,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
-    index
-        .flush_mutation_cache(&measured, &mut missing_destination)
-        .await
-        .unwrap();
+    session.restore_cache(identity.clone(), missing_destination);
+    session.flush_all(&measured).unwrap();
 
     simhash_cache
-        .set(&txn, 998, vector::SimHash::from_bits(998))
+        .set(&txn, 998, vector::simhash::SimHash::from_bits(998))
         .unwrap();
     rows.put_layer0_neighbors(998, &[1, 2]).unwrap();
     let mut existing_link = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     index
         .add_bidirectional_link(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut existing_link,
+                scratch: &mut MutationScratch::default(),
+            },
             0,
-            1,
+            InsertQuery {
+                node_id: 1,
+                item: &from_item,
+            },
             998,
-            &from_item,
             2,
-            &mut existing_link,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
@@ -1185,21 +1110,26 @@ async fn run_graph_delete_contracts(db: &Db) {
     let mut pruned_link = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     index
         .add_bidirectional_link(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut pruned_link,
+                scratch: &mut MutationScratch::default(),
+            },
             0,
-            1,
+            InsertQuery {
+                node_id: 1,
+                item: &from_item,
+            },
             2,
-            &from_item,
             2,
-            &mut pruned_link,
-            &mut MutationScratch::default(),
         )
         .await
         .unwrap();
 
     rows.put_layer0_neighbors(6, &[]).unwrap();
     rows.put_layer0_neighbors(3, &[4, 997]).unwrap();
-    let mut relink = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
+    let mut session = VectorBuildSession::<Cosine>::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut relink = session.take_cache(&identity, 4, 2).unwrap();
     let candidates = index
         .load_relink_candidates(
             &measured,
@@ -1220,34 +1150,36 @@ async fn run_graph_delete_contracts(db: &Db) {
         )
         .await
         .unwrap();
-    index
-        .flush_mutation_cache(&measured, &mut relink)
-        .await
-        .unwrap();
+    session.restore_cache(identity, relink);
+    session.flush_all(&measured).unwrap();
 
     let mut empty_delete = MutationOpCache::<Cosine>::with_degree_limits(4, 2).unwrap();
     assert!(index
         .delete_from_layer(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut empty_delete,
+                scratch: &mut MutationScratch::default()
+            },
             995,
             0,
             4,
-            &[],
-            &mut empty_delete,
-            &mut MutationScratch::default()
+            &[]
         )
         .await
         .unwrap()
         .is_empty());
     assert!(index
         .delete_from_layer(
-            &measured,
+            &mut MutationContext {
+                txn: &measured,
+                cache: &mut empty_delete,
+                scratch: &mut MutationScratch::default()
+            },
             994,
             0,
             4,
-            &[993],
-            &mut empty_delete,
-            &mut MutationScratch::default()
+            &[993]
         )
         .await
         .unwrap()
@@ -1276,7 +1208,7 @@ async fn run_graph_delete_contracts(db: &Db) {
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&txn);
-    index.stage_delete(&measured, 3).await.unwrap();
+    test_support::delete(&index, &measured, 3).await.unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     assert!(index.get_item(&txn, 3).await.unwrap().is_none());
@@ -1295,10 +1227,10 @@ async fn run_graph_delete_contracts(db: &Db) {
     rows.put_reverse_locator(4, 0, 99).unwrap();
     let simhash_cache = index.simhash_cache(3).unwrap();
     simhash_cache
-        .set(&txn, 98, vector::SimHash::from_bits(98))
+        .set(&txn, 98, vector::simhash::SimHash::from_bits(98))
         .unwrap();
     simhash_cache
-        .set(&txn, 99, vector::SimHash::from_bits(99))
+        .set(&txn, 99, vector::simhash::SimHash::from_bits(99))
         .unwrap();
     rows.put_upper_neighbors(3, 97, &[4]).unwrap();
     rows.put_reverse_locator(4, 3, 97).unwrap();
@@ -1311,7 +1243,7 @@ async fn run_graph_delete_contracts(db: &Db) {
         .await
         .unwrap();
     rows.delete_canonical_vector(&canonical).unwrap();
-    index.stage_delete(&measured, 4).await.unwrap();
+    test_support::delete(&index, &measured, 4).await.unwrap();
     txn.commit().await.unwrap();
 
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1336,7 +1268,9 @@ async fn run_graph_delete_contracts(db: &Db) {
         .unwrap()
         .entry_point
         .unwrap();
-    index.stage_delete(&measured, entry).await.unwrap();
+    test_support::delete(&index, &measured, entry)
+        .await
+        .unwrap();
     txn.commit().await.unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     let metadata = index.get_metadata(&txn).await.unwrap().unwrap();
@@ -1352,7 +1286,9 @@ async fn run_graph_delete_contracts(db: &Db) {
             txn.rollback();
             break;
         };
-        index.stage_delete(&measured, entry).await.unwrap();
+        test_support::delete(&index, &measured, entry)
+            .await
+            .unwrap();
         txn.commit().await.unwrap();
     }
     let metadata = index.get_metadata(db).await.unwrap().unwrap();
@@ -1375,10 +1311,6 @@ fn session_identity(
         crate::search::vector::VectorDimension::try_new(2).unwrap(),
     )
     .unwrap()
-}
-
-async fn session_test_db(name: &str) -> Arc<Db> {
-    Arc::new(Db::open(name, Arc::new(InMemory::new())).await.unwrap())
 }
 
 fn run_build_session_identity_contract<D: Distance>() {
@@ -1440,9 +1372,9 @@ async fn run_build_session_limit_contract<D: Distance>() {
     }
     session.restore_cache(identity, cache);
 
-    let db = session_test_db(&format!(
+    let db = test_support::test_inner_db(&format!(
         "production-vector-build-session-limits-{}",
-        D::name()
+        D::SEMANTICS.metric().as_str()
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1507,13 +1439,16 @@ async fn run_build_session_flush_recovery_contract<D: Distance>() {
         .unwrap();
     session.restore_cache(identity.clone(), cache);
 
-    let db = session_test_db(&format!(
+    let db = test_support::test_inner_db(&format!(
         "production-vector-build-session-flush-failure-{}",
-        D::name()
+        D::SEMANTICS.metric().as_str()
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&transaction);
+    let measured = MeasuredVectorTransaction::with_hooks(
+        &transaction,
+        crate::search::vector::seam::VectorSeam::armed(),
+    );
     measured.fail_next_write();
     assert!(session.flush_all(&measured).is_err());
     assert!(session
@@ -1540,9 +1475,9 @@ async fn run_build_session_flush_edge_contract<D: Distance>() {
     use crate::encoding::v2::keys::scope::DataScope;
 
     let identity = session_identity(DataScope::LegacyUnscoped, 52);
-    let db = session_test_db(&format!(
+    let db = test_support::test_inner_db(&format!(
         "production-vector-build-session-flush-edges-{}",
-        D::name()
+        D::SEMANTICS.metric().as_str()
     ))
     .await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1591,8 +1526,8 @@ async fn build_session_reuse_contract() {
     let handle =
         crate::search::vector::ValidatedVectorGenerationHandle::create_current::<Cosine>(identity)
             .unwrap();
-    let index = VectorIndex::<Cosine>::from_generation(&handle);
-    let db = session_test_db("production-vector-build-session-traversal-reuse").await;
+    let index = VectorIndex::<Cosine>::from_generation(&handle, Arc::default());
+    let db = test_support::test_inner_db("production-vector-build-session-traversal-reuse").await;
     let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
     let measured = MeasuredVectorTransaction::new(&transaction);
     let mut session = VectorBuildSession::new(NonZeroU64::new(64 * 1024).unwrap());
@@ -1795,57 +1730,6 @@ fn build_session_scratch_contract() {
     session.restore_cache(second, cache);
     assert_eq!(session.scratch.visited.capacity(), 0);
     assert_eq!(session.scratch.frontier.capacity(), lent);
-}
-
-#[tokio::test]
-async fn unbound_metric_rejection_contract() {
-    let db = session_test_db("production-vector-unbound-mutation").await;
-    let index_name = "production-vector-unbound-mutation-index";
-    let bound = VectorIndex::<Cosine>::new(index_name);
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    bound
-        .create(
-            &transaction,
-            VectorIndexConfig::new(index_name, "embedding", 2),
-        )
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-
-    let unbound = VectorIndex::<UnboundMutationDistance>::new(index_name);
-    let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
-    let measured = MeasuredVectorTransaction::new(&transaction);
-    assert!(matches!(
-        unbound
-            .insert_with_measured_transaction(
-                &measured,
-                1,
-                &[1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-            )
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
-    let mut session = VectorBuildSession::new(NonZeroU64::new(1024).unwrap());
-    assert!(matches!(
-        unbound
-            .insert_with_build_session(
-                &measured,
-                1,
-                &[1.0, 0.0],
-                VectorInsertContract::Upsert,
-                Some(0),
-                &mut session,
-            )
-            .await,
-        Err(HelixDbError::Config(_))
-    ));
-    assert_eq!(
-        measured.measurement().unwrap(),
-        VectorWriteMeasurement::zero()
-    );
-    transaction.rollback();
 }
 
 #[test]
