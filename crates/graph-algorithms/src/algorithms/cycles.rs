@@ -516,6 +516,12 @@ mod tests {
                     component_of[*node] = component_index;
                 }
             }
+            assert!(
+                component_of
+                    .iter()
+                    .all(|component| *component != usize::MAX),
+                "every node is in a component"
+            );
             for left in 0..node_count {
                 for right in 0..node_count {
                     assert_eq!(
