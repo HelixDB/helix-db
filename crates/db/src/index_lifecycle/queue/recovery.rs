@@ -2,22 +2,25 @@
 //!
 //! Startup reads every queue key of every data scope (one key per generation
 //! with outstanding work in the map layout, one row per operation in the row
-//! layout) in one forward pass, charges each queue as the scan yields it, and
-//! drops it before the next, so open holds one queue at a time rather than a
-//! scope's whole backlog. Each queue is validated against the canonical
-//! record that still names its generation; a scope's records are read only
-//! once it yields a queue. Tenant scopes have no registry, so a scan from
-//! past each tenant's keyspace finds the next: a tenant costs at most two
-//! seeks besides its own queue rows, which is linear in the number of tenant
-//! scopes that contain any rows.
+//! layout) and keeps only each operation's frame, so open holds a few queues'
+//! values at a time rather than the whole backlog. Each queue is validated
+//! against the canonical record that still names its generation; a scope's
+//! records are read only once it yields a queue. Tenant scopes have no
+//! registry, so a scan from past each tenant's keyspace finds the next: a
+//! tenant costs at most two seeks besides its own queue rows, which is linear
+//! in the number of tenant scopes that contain any rows. On a cold cache each
+//! seek waits for object storage, so several walks share the tenant keyspace
+//! ([`slices`]), at the cost of a few more seeks to share it out.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
-use bytes::Bytes;
-use slatedb::{Db, DbIterator, DbReadOps, DbTransaction, IsolationLevel};
+use futures::StreamExt;
+use slatedb::{Db, DbIterator, DbReadOps, DbTransaction, IsolationLevel, KeyValue};
+use tokio::sync::Semaphore;
 
-use crate::config::QueueLayout;
-use crate::encoding::v2::keys::scope::{DataScope, TenantId, TENANT_KEY_PREFIX};
+use crate::config::{IndexOperationQueueTuning, QueueLayout};
+use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::decode_index_record;
 #[cfg(test)]
@@ -27,10 +30,18 @@ use crate::error::{HelixDbError, Result};
 use crate::index_lifecycle::{IndexId, IndexRecordV2, ValidatedDynamicIndexDefinition};
 
 use super::backlog::IndexOperationBacklog;
-use super::storage::{
-    discovery_range, stage_queue_delete, DiscoveredQueue, QueueDiscovery, QueueStore,
-};
+use super::storage::{discovery_range, stage_queue_delete, DiscoveredQueue, QueueStore};
 use super::QueueTarget;
+
+mod slices;
+use slices::Slices;
+
+/// Walks of the tenant keyspace a load runs at once. Each mostly waits for
+/// one object-store read, so this many keep that many reads in flight.
+const TENANT_WALKS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+/// Most queue ranges a load reads at once, whatever the host's memory.
+const MAX_QUEUE_READS: usize = 4;
 
 /// Reads and validates one generation queue through `reader`.
 ///
@@ -60,6 +71,10 @@ pub(crate) async fn read_queue(
 #[cfg(any(test, feature = "async-index-benchmark"))]
 pub(crate) async fn discover_scopes(reader: &(impl DbReadOps + Sync)) -> Result<Vec<DataScope>> {
     use std::ops::Bound;
+
+    use bytes::Bytes;
+
+    use crate::encoding::v2::keys::scope::{TenantId, TENANT_KEY_PREFIX};
 
     let mut scopes = vec![DataScope::LegacyUnscoped];
     let mut next = Some(TenantId::from_u128(0));
@@ -91,17 +106,61 @@ pub(crate) async fn discover_scopes(reader: &(impl DbReadOps + Sync)) -> Result<
     Ok(scopes)
 }
 
+/// How much of a load runs at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoadConcurrency {
+    /// Walks sharing the tenant keyspace.
+    pub(crate) walks: NonZeroUsize,
+    /// Scopes whose queue range is read at once. A read resolves a whole
+    /// queue before its size is known, and holds about twice its bytes.
+    pub(crate) queue_reads: NonZeroUsize,
+}
+
+impl LoadConcurrency {
+    /// The concurrency for a host with `memory_ceiling` bytes whose indexes
+    /// each retain at most `max_retained_bytes`: queue reads hold at most
+    /// half of its memory, unless one alone holds more. An unknown ceiling
+    /// allows one queue read at a time.
+    ///
+    /// A stored queue may be larger than today's limit, having filled under
+    /// an earlier one, so no queue is taken to be smaller than the default
+    /// limit allows.
+    pub(crate) fn for_host(memory_ceiling: Option<u64>, max_retained_bytes: u64) -> Self {
+        let largest_read = IndexOperationQueueTuning::default()
+            .max_retained_bytes()
+            .get()
+            .max(max_retained_bytes)
+            .saturating_mul(2);
+        let queue_reads = memory_ceiling
+            .and_then(|ceiling| usize::try_from(ceiling / 2 / largest_read).ok())
+            .and_then(|reads| NonZeroUsize::new(reads.min(MAX_QUEUE_READS)))
+            .unwrap_or(NonZeroUsize::MIN);
+        Self {
+            walks: TENANT_WALKS,
+            queue_reads,
+        }
+    }
+}
+
 /// Loads every durable outstanding operation into the ledger.
 ///
 /// Writers call this after the catalog is loaded and before accepting graph
 /// writes, so admission starts from exact retained usage. Every queue key in
 /// every scope is loaded, including queues of retired generations and
 /// dropped indexes, so the publisher can discard work that no canonical
-/// record still owns. Queues are charged in key order, scope by scope, and
-/// each is dropped once charged: peak memory is one queue's stored value and
-/// framing (see [`super::storage::QueueDiscovery`]) plus the ledger, never
-/// the whole backlog. Each operation's payload is validated in place, never
-/// decoded.
+/// record still owns. Each operation's payload is validated in place, never
+/// decoded, and only its frame is kept.
+///
+/// Queues are charged in key order, scope by scope, once every scope is read,
+/// so `concurrency` changes neither the ledger nor its admission order, and a
+/// load that fails charges nothing. Peak memory is the values and framing of
+/// `concurrency.queue_reads` queues (see [`super::storage::QueueDiscovery`])
+/// plus the larger of the frames and the ledger they become: each queue's
+/// frames are dropped once charged. The exception is a tenant whose first row
+/// is its queue, one with no graph data and no index record: finding the
+/// tenant resolves that queue, so up to `concurrency.walks` such queues may
+/// be held at once, and one is resolved again when another walk claims it. Each walk also holds the blocks its scan opened, and a
+/// cold object-store cache the parts they came from.
 ///
 /// Only the ledger is loaded: publication starts with no retained queue,
 /// schedule, or held entity, and each target's first attempt reads and
@@ -109,9 +168,9 @@ pub(crate) async fn discover_scopes(reader: &(impl DbReadOps + Sync)) -> Result<
 ///
 /// # One scan per scope
 ///
-/// Each scope's queue range ([`discovery_range`]) is read by one scan, which
-/// reads every queue once: a queue the catalog does not own (an orphan of a
-/// recreated index or a corrupt record) is charged for the publisher to
+/// Each scope's queue range ([`discovery_range`]) is charged from one scan,
+/// which reads every queue once: a queue the catalog does not own (an orphan
+/// of a recreated index or a corrupt record) is charged for the publisher to
 /// discard, a queue of the other layout fails the load with
 /// [`HelixDbError::Config`], and any other key is corruption. A tombstoned
 /// queue (see "Delete on drain" on [`QueueStore::stage_acknowledge`]) is not
@@ -125,19 +184,43 @@ pub(crate) async fn discover_scopes(reader: &(impl DbReadOps + Sync)) -> Result<
 ///
 /// The load records each map-layout queue key whose stored history it
 /// resolved to the empty queue: it reads as absent, yet every read of it
-/// merges that history again. The scan opens no transaction, as one held
-/// across it would retain every commit made meanwhile in the transaction
-/// manager and lengthen each of their conflict checks;
-/// [`LoadedBacklog::tombstone_drained`] begins one only once the scan found
-/// such a key.
+/// merges that history again. Every walk runs inside this future rather than
+/// on a task of its own, since only its own resolutions are observed
+/// ([`crate::merge_operator::observe_empty_queue_resolutions`]). The scan
+/// opens no transaction, as one held across it would retain every commit
+/// made meanwhile in the transaction manager and lengthen each of their
+/// conflict checks; [`LoadedBacklog::tombstone_drained`] begins one only once
+/// the scan found such a key.
 pub(crate) async fn load_backlog(
     reader: &(impl DbReadOps + Sync),
     store: &QueueStore,
     backlog: &IndexOperationBacklog,
+    concurrency: LoadConcurrency,
 ) -> Result<LoadedBacklog> {
-    let (summary, empty) =
-        crate::merge_operator::observe_empty_queue_resolutions(load_scopes(reader, store, backlog))
-            .await;
+    let (queues, empty) = crate::merge_operator::observe_empty_queue_resolutions(read_queues(
+        reader,
+        store,
+        concurrency.walks,
+        &Semaphore::new(concurrency.queue_reads.get()),
+    ))
+    .await;
+    let mut queues = queues?;
+    queues.sort_by_cached_key(|queue| queue.target.key());
+    let mut summary = LoadedQueueSummary::default();
+    for queue in queues {
+        // Nothing else suspends this loop, and a backlog may hold millions of
+        // operations.
+        tokio::task::yield_now().await;
+        summary.queues += 1;
+        summary.operations += queue.frames.len() as u64;
+        backlog.load_durable(
+            queue.target,
+            queue
+                .frames
+                .iter()
+                .map(|frame| (frame.id, frame.entity, frame.retained_bytes)),
+        );
+    }
     let drained = match store.layout() {
         QueueLayout::Map => empty
             .iter()
@@ -153,123 +236,138 @@ pub(crate) async fn load_backlog(
         QueueLayout::Rows => Vec::new(),
     };
     Ok(LoadedBacklog {
-        summary: summary?,
+        summary,
         drained,
+        queue_reads: concurrency.queue_reads,
     })
 }
 
-/// Walks every scope's queue range through `read`, in key order.
-///
-/// Tenant scopes have no registry, so a scan from the start of the tenant
-/// keyspace, and then from past each tenant's keyspace, finds each tenant
-/// from its first row. A first row inside the tenant's queue range starts
-/// it, and the same scan continues through it; a first row before the range
-/// costs one more seek, and one past it means the tenant holds no queue. So
-/// a tenant costs at most two seeks besides its queue rows, which is linear
-/// in the number of tenant scopes that contain any rows. A fresh scan per
-/// tenant, rather than seeking one iterator: SlateDB's merge iterator drops
-/// the entry it peeked past a merged row when it seeks, so a seek could skip
-/// a queue row. The walk starts at the tenant keyspace itself, so a
-/// malformed envelope sorting before the first tenant (such as a lone
-/// `TENANT_KEY_PREFIX`) is read and fails the load.
-async fn load_scopes(
+/// Reads every scope's queues through `read`, in no particular order. A
+/// tenant's queues are read holding one permit of `queue_reads`.
+pub(super) async fn read_queues(
     read: &(impl DbReadOps + Sync),
     store: &QueueStore,
-    backlog: &IndexOperationBacklog,
-) -> Result<LoadedQueueSummary> {
-    let mut walk = Walk {
-        backlog,
-        discovery: store.discovery(),
-        owners: None,
-        summary: LoadedQueueSummary::default(),
-    };
-    walk.rows(
-        read,
-        read.scan(discovery_range(DataScope::LegacyUnscoped))
-            .await?,
-        None,
-    )
-    .await?;
-    let tenants_end = Bytes::from_static(&[TENANT_KEY_PREFIX + 1]);
-    let mut next = Bytes::from_static(&[TENANT_KEY_PREFIX]);
+    walks: NonZeroUsize,
+    queue_reads: &Semaphore,
+) -> Result<Vec<DiscoveredQueue>> {
+    let legacy = DataScope::LegacyUnscoped;
+    let rows = read.scan(discovery_range(legacy)).await?;
+    let mut queues = scope_queues(read, store, legacy, None, rows).await?;
+    let slices = Slices::new(walks);
+    // A plain loop rather than `stream::iter(..).map(..)`: a closure returning
+    // a future that borrows its captures makes rustc unable to prove callers'
+    // boxed futures `Send`.
+    let mut walking = futures::stream::FuturesUnordered::new();
+    for walk in 0..walks.get() {
+        walking.push(walk_tenants(read, store, &slices, walk, queue_reads));
+    }
+    while let Some(found) = walking.next().await {
+        queues.extend(found?);
+    }
+    Ok(queues)
+}
+
+/// Reads the queues of every tenant that `walk` claims from `slices`.
+///
+/// Tenant scopes have no registry, so a scan from the first unclaimed tenant
+/// ID finds the next tenant from its first row. A first row inside the
+/// tenant's queue range starts it, and the same scan continues through it; a
+/// first row before the range costs one more seek, and one past it means the
+/// tenant holds no queue. So a tenant costs at most two seeks besides its
+/// queue rows. A fresh scan per tenant, rather than seeking one iterator,
+/// since another walk may take the rest of the slice in between.
+async fn walk_tenants(
+    read: &(impl DbReadOps + Sync),
+    store: &QueueStore,
+    slices: &Slices,
+    walk: usize,
+    queue_reads: &Semaphore,
+) -> Result<Vec<DiscoveredQueue>> {
+    let mut queues = Vec::new();
+    while let Some(scan) = slices.unclaimed(walk) {
+        let mut rows = read.scan(scan.keys()).await?;
+        let first = rows.next().await?;
+        let found = first
+            .as_ref()
+            .map(|first| {
+                DataScope::strip_tenant_envelope(&first.key)
+                    .map(|(tenant, _)| tenant)
+                    .ok_or_else(|| {
+                        HelixDbError::IndexCatalogCorruption(
+                            "tenant discovery encountered an invalid envelope".to_string(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let claimed = slices.scanned(walk, scan, found);
+        let (Some(first), Some(tenant)) = (first, claimed) else {
+            continue;
+        };
+        let scope = DataScope::Tenant(tenant);
+        let range = discovery_range(scope);
+        if first.key >= range.end {
+            continue;
+        }
+        let first = if first.key < range.start {
+            rows = read.scan(range).await?;
+            None
+        } else {
+            Some(first)
+        };
+        // Opening a scan reads its first blocks, and stepping it resolves a
+        // queue. Most tenants hold none, so only the steps are limited.
+        let _reading = queue_reads
+            .acquire()
+            .await
+            .expect("the load never closes its semaphore");
+        queues.extend(scope_queues(read, store, scope, first, rows).await?);
+    }
+    Ok(queues)
+}
+
+/// Reads `scope`'s queues from `first`, if given, and then `rows`, up to the
+/// first row past its queue range, each validated against the canonical
+/// record that still names its generation, if any. Holds one row's value at a
+/// time.
+async fn scope_queues(
+    read: &(impl DbReadOps + Sync),
+    store: &QueueStore,
+    scope: DataScope,
+    mut first: Option<KeyValue>,
+    mut rows: DbIterator,
+) -> Result<Vec<DiscoveredQueue>> {
+    let range = discovery_range(scope);
+    let mut discovery = store.discovery();
+    let mut queues = Vec::new();
     loop {
-        let mut rows = read.scan(next..tenants_end.clone()).await?;
-        let Some(first) = rows.next().await? else {
+        let row = match first.take() {
+            Some(first) => Some(first),
+            None => rows.next().await?,
+        };
+        let Some(row) = row.filter(|row| range.contains(&row.key)) else {
             break;
         };
-        let Some((tenant, _)) = DataScope::strip_tenant_envelope(&first.key) else {
-            return Err(HelixDbError::IndexCatalogCorruption(
-                "tenant discovery encountered an invalid envelope".to_string(),
-            ));
-        };
-        let range = discovery_range(DataScope::Tenant(tenant));
-        if first.key < range.start {
-            walk.rows(read, read.scan(range).await?, None).await?;
-        } else if range.contains(&first.key) {
-            walk.push(read, &first.key, &first.value).await?;
-            walk.rows(read, rows, Some(&range)).await?;
-        }
-        let Some(following) = tenant.as_u128().checked_add(1) else {
-            break;
-        };
-        let mut prefix = Vec::new();
-        DataScope::Tenant(TenantId::from_u128(following)).encode_key_prefix(&mut prefix);
-        next = Bytes::from(prefix);
+        queues.extend(discovery.push(&row.key, &row.value)?);
     }
-    let Some(queue) = walk.discovery.finish() else {
-        return Ok(walk.summary);
-    };
-    load_queue(read, backlog, &mut walk.owners, &mut walk.summary, queue).await?;
-    Ok(walk.summary)
-}
-
-/// State of one load as it walks scopes in key order.
-struct Walk<'a> {
-    backlog: &'a IndexOperationBacklog,
-    discovery: QueueDiscovery<'a>,
-    /// Index records of the scope that yielded the previous queue (see
-    /// [`load_queue`]).
-    owners: Option<(DataScope, HashMap<IndexId, IndexRecordV2>)>,
-    summary: LoadedQueueSummary,
-}
-
-impl Walk<'_> {
-    /// Pushes every row `rows` yields, or, given `within`, every row until the
-    /// first outside it.
-    async fn rows(
-        &mut self,
-        read: &(impl DbReadOps + Sync),
-        mut rows: DbIterator,
-        within: Option<&std::ops::Range<Bytes>>,
-    ) -> Result<()> {
-        while let Some(row) = rows.next().await? {
-            if within.is_some_and(|range| !range.contains(&row.key)) {
-                return Ok(());
-            }
-            self.push(read, &row.key, &row.value).await?;
-        }
-        Ok(())
+    queues.extend(discovery.finish());
+    if queues.is_empty() {
+        return Ok(queues);
     }
-
-    /// Pushes one row of a queue range and charges the queue it completes.
-    async fn push(
-        &mut self,
-        read: &(impl DbReadOps + Sync),
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<()> {
-        let Some(queue) = self.discovery.push(key, value)? else {
-            return Ok(());
-        };
-        load_queue(
-            read,
-            self.backlog,
-            &mut self.owners,
-            &mut self.summary,
-            queue,
-        )
-        .await
+    let prefix =
+        ManagedIndexKey::data_prefix(scope, ScopedKey::logical_prefix(RecordKind::IndexRecord));
+    let mut rows = read.scan_prefix(&prefix, ..).await?;
+    let mut records: HashMap<IndexId, IndexRecordV2> = HashMap::new();
+    while let Some(row) = rows.next().await? {
+        let record = decode_index_record(&row.value)?;
+        records.insert(record.index_id(), record);
     }
+    queues.iter().try_for_each(|queue| {
+        records
+            .get(&queue.target.index_id)
+            .filter(|record| record.state().generation() == queue.target.generation)
+            .map_or(Ok(()), |record| validate_owner(record, queue))
+    })?;
+    Ok(queues)
 }
 
 /// A finished load.
@@ -277,6 +375,8 @@ pub(crate) struct LoadedBacklog {
     pub(crate) summary: LoadedQueueSummary,
     /// Map-layout queues whose stored history the load resolved empty.
     drained: Vec<QueueTarget>,
+    /// Drained queues to read at once: each read merges its history again.
+    queue_reads: NonZeroUsize,
 }
 
 /// What [`LoadedBacklog::tombstone_drained`] did.
@@ -344,14 +444,18 @@ impl LoadedBacklog {
         }
         let transaction = db.begin(IsolationLevel::Snapshot)?;
         let mut queues = 0_u64;
-        // Sequential point gets: a load finds few drained keys, and only the
-        // first open after they drained finds any.
-        for target in self.drained {
-            if backlog.has_charges(target) || transaction.get(target.key()).await?.is_some() {
-                continue;
+        for targets in self.drained.chunks(self.queue_reads.get()) {
+            let stored = futures::future::try_join_all(
+                targets.iter().map(|target| transaction.get(target.key())),
+            )
+            .await?;
+            for (target, stored) in targets.iter().zip(stored) {
+                if stored.is_some() || backlog.has_charges(*target) {
+                    continue;
+                }
+                stage_queue_delete(&transaction, *target)?;
+                queues += 1;
             }
-            stage_queue_delete(&transaction, target)?;
-            queues += 1;
         }
         Ok((queues > 0).then_some(StagedTombstones {
             transaction,
@@ -372,53 +476,6 @@ impl StagedTombstones {
             Err(error) => Err(HelixDbError::from_storage_commit(error)),
         }
     }
-}
-
-/// Validates `queue` against the canonical record that still names its
-/// generation, if any, and charges it.
-///
-/// `owners` caches the index records of the scope that yielded the previous
-/// queue; queues arrive scope by scope, so each scope's records are read at
-/// most once.
-async fn load_queue(
-    reader: &(impl DbReadOps + Sync),
-    backlog: &IndexOperationBacklog,
-    owners: &mut Option<(DataScope, HashMap<IndexId, IndexRecordV2>)>,
-    summary: &mut LoadedQueueSummary,
-    queue: DiscoveredQueue,
-) -> Result<()> {
-    let scope = queue.target.scope;
-    let records = match owners.take() {
-        Some((loaded, records)) if loaded == scope => records,
-        Some(_) | None => {
-            let prefix = ManagedIndexKey::data_prefix(
-                scope,
-                ScopedKey::logical_prefix(RecordKind::IndexRecord),
-            );
-            let mut rows = reader.scan_prefix(&prefix, ..).await?;
-            let mut records = HashMap::new();
-            while let Some(row) = rows.next().await? {
-                let record = decode_index_record(&row.value)?;
-                records.insert(record.index_id(), record);
-            }
-            records
-        }
-    };
-    records
-        .get(&queue.target.index_id)
-        .filter(|record| record.state().generation() == queue.target.generation)
-        .map_or(Ok(()), |record| validate_owner(record, &queue))?;
-    *owners = Some((scope, records));
-    summary.queues += 1;
-    summary.operations += queue.frames.len() as u64;
-    backlog.load_durable(
-        queue.target,
-        queue
-            .frames
-            .iter()
-            .map(|frame| (frame.id, frame.entity, frame.retained_bytes)),
-    );
-    Ok(())
 }
 
 /// Fails closed when any scope holds queues written with a layout other than

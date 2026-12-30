@@ -1,4 +1,5 @@
-//! Startup backlog loading: one forward pass, one queue in memory at a time.
+//! Startup backlog loading: walks that share the tenant keyspace, a few queues
+//! in memory at a time.
 //!
 //! Every test compares the ledger a load builds with the one the previous
 //! load built from the same storage, which fully decoded each scope's queues
@@ -6,6 +7,7 @@
 //! memory and seeks only, never charges, members, admissions, or outcomes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -29,7 +31,9 @@ use super::lifecycle_tests::{config, create, drop_index, vector_spec, wait_termi
 use super::overlay_tests::{add, delete, update};
 use super::publication::PublicationOutcome;
 use super::publication_tests::batch_limits;
-use super::recovery::{discover_scopes, load_backlog, LoadedQueueSummary};
+use super::recovery::{
+    discover_scopes, load_backlog, read_queues, LoadConcurrency, LoadedQueueSummary,
+};
 use super::storage::{discovery_range, QueueStore};
 use super::tests::{open, publisher_with_limits, queue, target};
 use super::QueueTarget;
@@ -61,6 +65,13 @@ pub(super) fn ledger() -> Arc<IndexOperationBacklog> {
         },
         IndexWorkerWakeHandle::default(),
     )
+}
+
+pub(super) fn concurrency(walks: usize, queue_reads: usize) -> LoadConcurrency {
+    LoadConcurrency {
+        walks: NonZeroUsize::new(walks).unwrap(),
+        queue_reads: NonZeroUsize::new(queue_reads).unwrap(),
+    }
 }
 
 fn tenant(id: u128) -> DataScope {
@@ -196,23 +207,27 @@ async fn assert_loads_like_the_reference(
     layout: QueueLayout,
 ) -> (Arc<IndexOperationBacklog>, LoadedQueueSummary) {
     let (expected, expected_summary) = reference(reader, layout).await;
-    let backlog = ledger();
-    let summary = load_backlog(
-        reader,
-        &QueueStore::new(
-            layout,
-            u64::MAX,
-            0,
-            crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
-        ),
-        &backlog,
-    )
-    .await
-    .unwrap()
-    .summary;
-    assert_eq!(summary, expected_summary);
-    assert_same_ledger(&backlog, &expected);
-    (backlog, summary)
+    // However many walks share the tenants, they load the same.
+    for (walks, queue_reads) in [(1, 1), (2, 1), (3, 8), (64, 4)] {
+        let backlog = ledger();
+        let summary = load_backlog(
+            reader,
+            &QueueStore::new(
+                layout,
+                u64::MAX,
+                0,
+                crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
+            ),
+            &backlog,
+            concurrency(walks, queue_reads),
+        )
+        .await
+        .unwrap()
+        .summary;
+        assert_eq!(summary, expected_summary);
+        assert_same_ledger(&backlog, &expected);
+    }
+    (expected, expected_summary)
 }
 
 pub(super) async fn raw_db(store: Arc<dyn ObjectStore>) -> Db {
@@ -631,7 +646,10 @@ async fn the_row_layout_groups_each_generation_and_resumes_its_sequence() {
         crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
     );
     let backlog = ledger();
-    let summary = load_backlog(&db, &loaded, &backlog).await.unwrap().summary;
+    let summary = load_backlog(&db, &loaded, &backlog, concurrency(16, 4))
+        .await
+        .unwrap()
+        .summary;
     assert_eq!(summary, expected_summary);
     assert_eq!(
         summary,
@@ -711,6 +729,7 @@ async fn a_queue_of_the_other_layout_fails_closed_in_every_scope() {
                     crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
                 ),
                 &ledger(),
+                concurrency(16, 4),
             )
             .await
             .map(|loaded| loaded.summary) else {
@@ -789,7 +808,7 @@ async fn corrupt_keys_values_and_envelopes_fail_closed() {
         )
         .await;
         db.put(&key, &value).await.unwrap();
-        let error = load_backlog(&db, &queues, &ledger())
+        let error = load_backlog(&db, &queues, &ledger(), concurrency(16, 4))
             .await
             .map(|loaded| loaded.summary)
             .expect_err(name);
@@ -906,6 +925,7 @@ async fn a_load_interrupted_at_any_read_reloads_the_same_ledger() {
                 crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
             ),
             &partial,
+            concurrency(3, 2),
         )
         .await
         .map(|loaded| loaded.summary);
@@ -925,6 +945,7 @@ async fn a_load_interrupted_at_any_read_reloads_the_same_ledger() {
                 crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
             ),
             &backlog,
+            concurrency(3, 2),
         )
         .await
         .unwrap();
@@ -1223,7 +1244,7 @@ fn is_secondary(definition: &ValidatedDynamicIndexDefinition) -> bool {
 }
 
 /// Each queue is validated against its own scope's records, whichever scope
-/// yielded the queue before it. Index IDs are global, so checking a tenant
+/// is charged before it. Index IDs are global, so checking a tenant
 /// queue against the legacy scope's records, or another tenant's, misses
 /// its index and skips validation: a tenant queue owned by a secondary
 /// index, or holding another family or element kind than its owner, fails
@@ -1448,6 +1469,7 @@ async fn a_load_reads_like_the_reference_and_tombstones_only_drained_history() {
             crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
         ),
         &backlog,
+        concurrency(16, 4),
     )
     .await
     .unwrap();
@@ -1479,6 +1501,7 @@ async fn a_load_reads_like_the_reference_and_tombstones_only_drained_history() {
             crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
         ),
         &again,
+        concurrency(16, 4),
     )
     .await
     .unwrap();
@@ -1540,7 +1563,9 @@ async fn an_enqueue_to_one_drained_queue_aborts_every_tombstone() {
     for (written, untouched) in [(first, second), (second, first)] {
         let db = raw_db_at(OWNERS, Arc::new(fixture.fork())).await;
         let backlog = ledger();
-        let loaded = load_backlog(&db, &queues, &backlog).await.unwrap();
+        let loaded = load_backlog(&db, &queues, &backlog, concurrency(16, 4))
+            .await
+            .unwrap();
         let staged = loaded
             .stage_tombstones(&db, &backlog)
             .await
@@ -1560,7 +1585,9 @@ async fn an_enqueue_to_one_drained_queue_aborts_every_tombstone() {
             );
         }
         let reloaded = ledger();
-        let loaded = load_backlog(&db, &queues, &reloaded).await.unwrap();
+        let loaded = load_backlog(&db, &queues, &reloaded, concurrency(16, 4))
+            .await
+            .unwrap();
         assert!(
             reloaded.charges().contains_key(&late.id()),
             "the late enqueue is kept"
@@ -1591,7 +1618,9 @@ async fn an_enqueue_before_the_tombstones_began_keeps_only_its_queue() {
     for (written, untouched) in [(first, second), (second, first)] {
         let db = raw_db_at(OWNERS, Arc::new(fixture.fork())).await;
         let backlog = ledger();
-        let loaded = load_backlog(&db, &queues, &backlog).await.unwrap();
+        let loaded = load_backlog(&db, &queues, &backlog, concurrency(16, 4))
+            .await
+            .unwrap();
         let late = vector(9, &[9.0, 9.0]);
         enqueue(&db, &queues, written, std::slice::from_ref(&late)).await;
         assert_eq!(
@@ -1626,7 +1655,9 @@ async fn only_writes_to_a_drained_key_or_charges_of_its_target_keep_it() {
         crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
     );
     let backlog = ledger();
-    let loaded = load_backlog(&db, &queues, &backlog).await.unwrap();
+    let loaded = load_backlog(&db, &queues, &backlog, concurrency(16, 4))
+        .await
+        .unwrap();
     let staged = loaded
         .stage_tombstones(&db, &backlog)
         .await
@@ -1644,7 +1675,9 @@ async fn only_writes_to_a_drained_key_or_charges_of_its_target_keep_it() {
         super::recovery::DrainedTombstones::Committed { queues: 1 }
     );
     let again = ledger();
-    let loaded = load_backlog(&db, &queues, &again).await.unwrap();
+    let loaded = load_backlog(&db, &queues, &again, concurrency(16, 4))
+        .await
+        .unwrap();
     assert!(
         loaded
             .stage_tombstones(&db, &again)
@@ -1657,7 +1690,9 @@ async fn only_writes_to_a_drained_key_or_charges_of_its_target_keep_it() {
 
     let db = raw_db_at(OWNERS, Arc::new(fixture.fork())).await;
     let charged = ledger();
-    let loaded = load_backlog(&db, &queues, &charged).await.unwrap();
+    let loaded = load_backlog(&db, &queues, &charged, concurrency(16, 4))
+        .await
+        .unwrap();
     charged.load_durable(drained, [(vector(11, &[0.0, 1.0]).id(), node(11), 10)]);
     assert_eq!(
         loaded.tombstone_drained(&db, &charged).await.unwrap(),
@@ -1691,7 +1726,9 @@ async fn a_crash_during_the_tombstones_leaves_them_to_the_next_load() {
             crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
         );
         let backlog = ledger();
-        let loaded = load_backlog(&db, &queues, &backlog).await.unwrap();
+        let loaded = load_backlog(&db, &queues, &backlog, concurrency(16, 4))
+            .await
+            .unwrap();
         if failing {
             gate.fail();
             assert!(loaded.tombstone_drained(&db, &backlog).await.is_err());
@@ -1725,7 +1762,9 @@ async fn a_crash_during_the_tombstones_leaves_them_to_the_next_load() {
             );
         }
         let reloaded = ledger();
-        let loaded = load_backlog(&db, &queues, &reloaded).await.unwrap();
+        let loaded = load_backlog(&db, &queues, &reloaded, concurrency(16, 4))
+            .await
+            .unwrap();
         assert_eq!(
             loaded.tombstone_drained(&db, &reloaded).await.unwrap(),
             super::recovery::DrainedTombstones::Committed { queues: 2 },
@@ -1824,6 +1863,7 @@ async fn keys_beside_queue_keys_fail_closed() {
                 crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
             ),
             &ledger(),
+            concurrency(16, 4),
         )
         .await
         .map(|loaded| loaded.summary)
@@ -1886,4 +1926,265 @@ async fn every_tenant_first_row_reads_like_the_reference() {
         [inside, before, only].into_iter().collect()
     );
     db.close().await.unwrap();
+}
+
+/// Object store whose reads of sorted runs wait a few polls once armed,
+/// counting those in flight at once.
+#[derive(Debug, Default)]
+struct WaitingSstReads {
+    inner: InMemory,
+    armed: AtomicBool,
+    in_flight: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl std::fmt::Display for WaitingSstReads {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("waiting-sst-reads")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for WaitingSstReads {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> ObjectStoreResult<PutResult> {
+        self.inner.put_opts(location, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: PutMultipartOptions,
+    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        if self.armed.load(Ordering::SeqCst) && location.as_ref().contains("/compacted/") {
+            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(in_flight, Ordering::SeqCst);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, ObjectStoreResult<Path>>,
+    ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> ObjectStoreResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Tenants as a shared cluster holds them: ULIDs in bursts, each with graph
+/// data, some with a queue, some of those drained. Walks wait for storage at
+/// the same time, and charge, tombstone and summarize what one walk does.
+#[tokio::test]
+async fn walks_read_storage_at_once_and_load_what_one_walk_loads() {
+    let store = Arc::new(WaitingSstReads::default());
+    let queues = QueueStore::new(
+        QueueLayout::Map,
+        u64::MAX,
+        0,
+        crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
+    );
+    let db = raw_db(store.clone()).await;
+    let mut drained = Vec::new();
+    for id in 0..200_u128 {
+        let created = 1_790_000_000_000 + (id / 50) * 7 * 86_400_000 + id % 50;
+        let scope = tenant((created << 80) | (id * 0x9E37_79B9_7F4A_7C15));
+        let mut key = Vec::new();
+        scope.encode_key_prefix(&mut key);
+        key.extend_from_slice(&[0x01, 0x02]);
+        // Large enough that tenants spread over several blocks.
+        db.put(&key, vec![u8::try_from(id).unwrap(); 2_048])
+            .await
+            .unwrap();
+        if id % 5 == 0 {
+            let target = queue_target(scope, 1, 1);
+            enqueue(&db, &queues, target, &[text(1, "a"), text(2, "b")]).await;
+            if id % 10 == 0 {
+                drained.push(target);
+            }
+        }
+    }
+    // Acknowledged in a run of their own, so no pair is merged at flush.
+    flush(&db).await;
+    for target in &drained {
+        acknowledge(&db, &queues, *target, 2).await;
+    }
+    flush(&db).await;
+    store.armed.store(true, Ordering::SeqCst);
+    assert_loads_like_the_reference(&db, QueueLayout::Map).await;
+
+    let mut most = Vec::new();
+    for walks in [1, 16] {
+        store.most.store(0, Ordering::SeqCst);
+        let backlog = ledger();
+        let loaded = load_backlog(&db, &queues, &backlog, concurrency(walks, 4))
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.summary,
+            LoadedQueueSummary {
+                queues: 20,
+                operations: 40
+            }
+        );
+        most.push(store.most.load(Ordering::SeqCst));
+        // Staged and dropped: nothing is deleted, so the next load finds them.
+        assert!(loaded
+            .stage_tombstones(&db, &backlog)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    // One walk reads several runs at once, and 16 walks many times that.
+    assert!(most[1] >= 4 * most[0], "reads in flight: {most:?}");
+    let backlog = ledger();
+    let loaded = load_backlog(&db, &queues, &backlog, concurrency(16, 4))
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.tombstone_drained(&db, &backlog).await.unwrap(),
+        super::recovery::DrainedTombstones::Committed {
+            queues: drained.len() as u64
+        }
+    );
+    assert_loads_like_the_reference(&db, QueueLayout::Map).await;
+    db.close().await.unwrap();
+}
+
+/// A load that fails has charged nothing, whichever walk failed.
+#[tokio::test]
+async fn a_failed_load_charges_nothing() {
+    let store = Arc::new(WaitingSstReads::default());
+    let db = raw_db(store.clone()).await;
+    let queues = QueueStore::new(
+        QueueLayout::Map,
+        u64::MAX,
+        0,
+        crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
+    );
+    for scope in queued_scopes() {
+        enqueue(&db, &queues, queue_target(scope, 1, 1), &[text(1, "ok")]).await;
+    }
+    let mut key = queue_target(tenant(u128::MAX - 1), 1, 1).key().to_vec();
+    key.push(0x00);
+    db.put(&key, b"x").await.unwrap();
+    // The walks wait for storage in turn, so others are part way when one fails.
+    flush(&db).await;
+    store.armed.store(true, Ordering::SeqCst);
+    for walks in [1, 2, 16] {
+        let backlog = ledger();
+        let result = load_backlog(&db, &queues, &backlog, concurrency(walks, 2)).await;
+        assert!(result.is_err(), "{walks} walks");
+        assert_same_ledger(&backlog, &ledger());
+    }
+    db.close().await.unwrap();
+}
+
+/// No tenant's queues are read without a permit, and each is held until they
+/// are read: with one permit, tenants read theirs one after another.
+#[tokio::test]
+async fn tenant_queues_are_read_under_the_queue_read_limit() {
+    const TENANTS: usize = 8;
+    let store = Arc::new(WaitingSstReads::default());
+    let db = raw_db(store.clone()).await;
+    let queues = QueueStore::new(
+        QueueLayout::Map,
+        u64::MAX,
+        0,
+        crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
+    );
+    // The last IDs there are, one apart: no gap is left to search once every
+    // walk waits, so the reads counted below are the queues' own.
+    for id in 0..TENANTS {
+        let scope = tenant(u128::MAX - 2 * id as u128);
+        surround(&db, scope).await;
+        enqueue(&db, &queues, queue_target(scope, 1, 1), &[text(1, "a")]).await;
+    }
+    flush(&db).await;
+    store.armed.store(true, Ordering::SeqCst);
+    let mut most = Vec::new();
+    for permits in [1, TENANTS] {
+        let limit = tokio::sync::Semaphore::new(permits);
+        let held = limit
+            .acquire_many(u32::try_from(permits).unwrap())
+            .await
+            .unwrap();
+        let walks = NonZeroUsize::new(TENANTS + 1).unwrap();
+        let mut load = std::pin::pin!(read_queues(&db, &queues, walks, &limit));
+        // Every walk finds a tenant and then waits, so what is read once the
+        // permits are free is read holding one. They all wait once no read
+        // has been in flight for a while.
+        let mut quiet = 0;
+        while quiet < 100 {
+            assert!(
+                futures::poll!(&mut load).is_pending(),
+                "the load ended without a permit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            let started = store.most.swap(0, Ordering::SeqCst);
+            let reading = started > 0 || store.in_flight.load(Ordering::SeqCst) > 0;
+            quiet = if reading { 0 } else { quiet + 1 };
+        }
+        drop(held);
+        assert_eq!(load.await.unwrap().len(), TENANTS);
+        most.push(store.most.load(Ordering::SeqCst));
+    }
+    assert!(
+        most[0] <= 2 && most[1] >= TENANTS - 2,
+        "reads in flight with one permit and with one each: {most:?}"
+    );
+    db.close().await.unwrap();
+}
+
+/// Queue reads stay within half the host's memory, one at least and four at
+/// most, whatever limit the stored queues filled under.
+#[test]
+fn queue_reads_follow_the_hosts_memory() {
+    const GB: u64 = 1_000_000_000;
+    for (ceiling, retained, expected) in [
+        (None, GB, 1),
+        (Some(0), GB, 1),
+        (Some(2 * GB), GB, 1),
+        (Some(8 * GB), GB, 2),
+        (Some(12 * GB), GB, 3),
+        (Some(256 * GB), GB, 4),
+        (Some(8 * GB), u64::MAX, 1),
+        // A lowered limit leaves queues that filled under the default one.
+        (Some(4 * GB), 64 << 20, 1),
+        (Some(8 * GB), 64 << 20, 2),
+    ] {
+        assert_eq!(
+            LoadConcurrency::for_host(ceiling, retained),
+            concurrency(16, expected),
+            "{ceiling:?} bytes of memory, {retained} retained"
+        );
+    }
 }

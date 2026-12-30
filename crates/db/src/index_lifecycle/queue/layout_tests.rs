@@ -15,6 +15,7 @@ use slatedb::object_store::ObjectStore;
 use super::backlog::{BacklogLimits, IndexOperationBacklog};
 use super::overlay_tests::{add, delete, drain, text_search, update, vector_search};
 use super::recovery::load_backlog;
+use super::recovery_tests::concurrency;
 use super::storage::QueueStore;
 use super::tests::{install_vector_and_text, open, queued, target};
 use super::QueueTarget;
@@ -444,7 +445,7 @@ async fn corrupt_row_queues_fail_closed() {
         IndexWorkerWakeHandle::default(),
     );
     assert!(matches!(
-        load_backlog(storage.as_ref(), &store, &backlog)
+        load_backlog(storage.as_ref(), &store, &backlog, concurrency(16, 4))
             .await
             .map(|loaded| loaded.summary),
         Err(HelixDbError::IndexCatalogCorruption(_))
@@ -461,7 +462,7 @@ async fn corrupt_row_queues_fail_closed() {
         .await
         .unwrap();
     assert!(matches!(
-        load_backlog(storage.as_ref(), &store, &backlog)
+        load_backlog(storage.as_ref(), &store, &backlog, concurrency(16, 4))
             .await
             .map(|loaded| loaded.summary),
         Err(HelixDbError::IndexCatalogCorruption(_))
