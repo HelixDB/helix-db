@@ -2165,7 +2165,7 @@ async fn tenant_queues_are_read_under_the_queue_read_limit() {
 }
 
 /// Queue reads stay within half the host's memory, one at least and four at
-/// most.
+/// most, whatever limit the stored queues filled under.
 #[test]
 fn queue_reads_follow_the_hosts_memory() {
     const GB: u64 = 1_000_000_000;
@@ -2177,7 +2177,9 @@ fn queue_reads_follow_the_hosts_memory() {
         (Some(12 * GB), GB, 3),
         (Some(256 * GB), GB, 4),
         (Some(8 * GB), u64::MAX, 1),
-        (Some(8 * GB), 0, 4),
+        // A lowered limit leaves queues that filled under the default one.
+        (Some(4 * GB), 64 << 20, 1),
+        (Some(8 * GB), 64 << 20, 2),
     ] {
         assert_eq!(
             LoadConcurrency::for_host(ceiling, retained),

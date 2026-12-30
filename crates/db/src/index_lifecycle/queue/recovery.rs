@@ -19,7 +19,7 @@ use futures::StreamExt;
 use slatedb::{Db, DbIterator, DbReadOps, DbTransaction, IsolationLevel, KeyValue};
 use tokio::sync::Semaphore;
 
-use crate::config::QueueLayout;
+use crate::config::{IndexOperationQueueTuning, QueueLayout};
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::decode_index_record;
@@ -121,8 +121,16 @@ impl LoadConcurrency {
     /// each retain at most `max_retained_bytes`: queue reads hold at most
     /// half of its memory, unless one alone holds more. An unknown ceiling
     /// allows one queue read at a time.
+    ///
+    /// A stored queue may be larger than today's limit, having filled under
+    /// an earlier one, so no queue is taken to be smaller than the default
+    /// limit allows.
     pub(crate) fn for_host(memory_ceiling: Option<u64>, max_retained_bytes: u64) -> Self {
-        let largest_read = max_retained_bytes.saturating_mul(2).max(1);
+        let largest_read = IndexOperationQueueTuning::default()
+            .max_retained_bytes()
+            .get()
+            .max(max_retained_bytes)
+            .saturating_mul(2);
         let queue_reads = memory_ceiling
             .and_then(|ceiling| usize::try_from(ceiling / 2 / largest_read).ok())
             .and_then(|reads| NonZeroUsize::new(reads.min(MAX_QUEUE_READS)))
