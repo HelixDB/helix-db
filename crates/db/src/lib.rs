@@ -5037,6 +5037,15 @@ impl HelixDB {
             writer.db(),
             &self.inner.index_queue_store,
             &self.inner.index_operation_backlog,
+            recovery::LoadConcurrency::for_host(
+                config::memory_ceiling_bytes(),
+                self.inner
+                    .config
+                    .db()
+                    .index_operation_queue()
+                    .max_retained_bytes()
+                    .get(),
+            ),
         )
         .await?;
         let summary = loaded.summary;

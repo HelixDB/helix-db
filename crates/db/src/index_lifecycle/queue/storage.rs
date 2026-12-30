@@ -1032,8 +1032,8 @@ pub(crate) struct DiscoveredQueue {
 }
 
 /// Turns the rows of [`discovery_range`]s into generation queues as a scan
-/// yields them, so startup holds one queue at a time rather than all of a
-/// scope's.
+/// yields them, so startup holds one queue's rows at a time rather than all
+/// of a scope's.
 ///
 /// # Contract
 ///

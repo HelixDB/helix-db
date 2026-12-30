@@ -279,10 +279,20 @@ async fn measure_writer_open_over_a_large_backlog() {
                 crate::index_lifecycle::queue::resolutions::ResolutionBudget::default(),
             );
             let loading = Instant::now();
-            let summary = super::recovery::load_backlog(&db, &store, &backlog)
-                .await
-                .unwrap()
-                .summary;
+            let summary = super::recovery::load_backlog(
+                &db,
+                &store,
+                &backlog,
+                super::recovery::LoadConcurrency::for_host(
+                    crate::config::memory_ceiling_bytes(),
+                    IndexOperationQueueTuning::default()
+                        .max_retained_bytes()
+                        .get(),
+                ),
+            )
+            .await
+            .unwrap()
+            .summary;
             let elapsed = loading.elapsed();
             let (_, peak) = memory();
             println!(
