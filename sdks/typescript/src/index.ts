@@ -110,8 +110,9 @@ export class HelixError extends Error {
       serverDetails?: unknown;
       rawBody: string;
     },
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause === undefined ? undefined : { cause });
     this.name = "HelixError";
     this.kind = kind;
     this.details = details;
@@ -123,11 +124,11 @@ export class HelixError extends Error {
     this.rawBody = remote?.rawBody;
   }
 
-  static network(message: string, url?: string): HelixError {
+  static network(message: string, url?: string, cause?: unknown): HelixError {
     const hint = url
       ? ` Cannot reach Helix at ${url} — start a local instance with \`helix start\`, or pass the URL of a running instance to \`new Client(url)\`.`
       : "";
-    return new HelixError("Network", `error communicating with server: ${message}.${hint}`, message);
+    return new HelixError("Network", `error communicating with server: ${message}.${hint}`, message, undefined, undefined, cause);
   }
 
   static remote(details: string, code?: string): HelixError;
@@ -589,14 +590,14 @@ export class QueryExecutionRequest<R = unknown> {
     try {
       response = await fetch(url, { method: "POST", headers: requestHeaders, body: query.toJsonString() });
     } catch (error) {
-      throw HelixError.network(error instanceof Error ? error.message : String(error), url);
+      throw HelixError.network(error instanceof Error ? error.message : String(error), url, error);
     }
 
     if (response.status === 200 || response.status === 204) {
       try {
         return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
       } catch (error) {
-        throw HelixError.network(error instanceof Error ? error.message : String(error), url);
+        throw HelixError.network(error instanceof Error ? error.message : String(error), url, error);
       }
     }
 
@@ -700,7 +701,7 @@ export class StatementRequest {
     try {
       response = await fetch(url, { method: "POST", headers: requestHeaders, body });
     } catch (error) {
-      throw HelixError.network(error instanceof Error ? error.message : String(error), url.toString());
+      throw HelixError.network(error instanceof Error ? error.message : String(error), url.toString(), error);
     }
     if (response.status === 204) return undefined;
     if (response.status !== 200) {
@@ -716,7 +717,7 @@ export class StatementRequest {
     try {
       text = await response.text();
     } catch (error) {
-      throw HelixError.network(error instanceof Error ? error.message : String(error), url.toString());
+      throw HelixError.network(error instanceof Error ? error.message : String(error), url.toString(), error);
     }
     try {
       return parseJson(text);

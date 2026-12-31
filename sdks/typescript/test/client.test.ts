@@ -517,6 +517,22 @@ for (const testCase of [
   );
 }
 
+{
+  const server = await spawnCaptureServer();
+  await server.close();
+  const client = new Client(server.base);
+  for (const send of [() => client.query(sampleRequest()).send(), () => client.cypher("RETURN 1 AS x")]) {
+    await assert.rejects(
+      send(),
+      (error: unknown) =>
+        error instanceof HelixError &&
+        error.kind === "Network" &&
+        error.cause instanceof TypeError &&
+        (error.cause.cause as NodeJS.ErrnoException).code === "ECONNREFUSED",
+    );
+  }
+}
+
 // ---- Embedded execution -----------------------------------------------------
 
 await withFakeNativeModule(async (moduleUrl) => {
@@ -1083,15 +1099,27 @@ await withTruncatedResponseServer(200, async (baseUrl) => {
   const client = new Client(baseUrl);
   await assert.rejects(
     client.query(sampleRequest()).send(),
-    (error: unknown) => error instanceof HelixError && error.kind === "Network" && error.message.includes(`${baseUrl}/v2/query`),
+    (error: unknown) =>
+      error instanceof HelixError &&
+      error.kind === "Network" &&
+      error.message.includes(`${baseUrl}/v2/query`) &&
+      error.cause instanceof TypeError,
   );
   await assert.rejects(
     client.cypher("RETURN 1 AS x"),
-    (error: unknown) => error instanceof HelixError && error.kind === "Network" && error.message.includes(`${baseUrl}/v2/cypher`),
+    (error: unknown) =>
+      error instanceof HelixError &&
+      error.kind === "Network" &&
+      error.message.includes(`${baseUrl}/v2/cypher`) &&
+      error.cause instanceof TypeError,
   );
   await assert.rejects(
     client.explainSql("SELECT 1"),
-    (error: unknown) => error instanceof HelixError && error.kind === "Network" && error.message.includes(`${baseUrl}/v2/sql/explain`),
+    (error: unknown) =>
+      error instanceof HelixError &&
+      error.kind === "Network" &&
+      error.message.includes(`${baseUrl}/v2/sql/explain`) &&
+      error.cause instanceof TypeError,
   );
 });
 
