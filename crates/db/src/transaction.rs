@@ -20,6 +20,7 @@ mod reads;
 pub(crate) mod recording;
 #[cfg(test)]
 mod tests;
+pub(crate) mod wal_flush;
 
 /// When a request's commit returns to its caller.
 ///

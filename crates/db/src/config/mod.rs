@@ -23,6 +23,7 @@ pub use cache::{
 };
 pub use db::{
     DbConfig, EdgeEncoding, EdgeUpdatePolicy, HelixConfig, OpenAttribution, QueryTelemetry,
+    WalFlushMode,
 };
 pub use definition_differences::{DefinitionDifference, NonEmptyDefinitionDifferences};
 pub use host_memory::{memory_ceiling_bytes, resident_anonymous_bytes};
