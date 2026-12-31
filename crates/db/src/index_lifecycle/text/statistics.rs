@@ -1,6 +1,6 @@
 //! Exact transactional corpus, term, and entity accounting for text generations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -467,6 +467,7 @@ pub(crate) struct PreparedTextStatisticsTransition {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PreparedTextStatisticsBatch {
     rows: BTreeMap<Bytes, PreparedStatisticsRow>,
+    prefetched: HashMap<Bytes, Option<Bytes>>,
 }
 
 struct TextStatisticsTransitionRequest<'a> {
@@ -521,7 +522,82 @@ impl PreparedTextStatisticsBatch {
         self.rows.get(key).map(|row| row.replacement.clone())
     }
 
-    /// Revalidates the first observation of every composed row.
+    fn prefetched_value(&self, key: &[u8]) -> Option<Option<Bytes>> {
+        self.prefetched.get(key).cloned()
+    }
+
+    pub(crate) async fn prefetch(
+        &mut self,
+        transaction: &DbTransaction,
+        keys: impl IntoIterator<Item = Bytes>,
+    ) -> Result<()> {
+        const PREFETCH_MULTI_GET_CHUNK: usize = 4_096;
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in keys {
+            if self.rows.contains_key(&key) || self.prefetched.contains_key(&key) {
+                continue;
+            }
+            if seen.insert(key.clone()) {
+                missing.push(key);
+            }
+        }
+        for chunk in missing.chunks(PREFETCH_MULTI_GET_CHUNK) {
+            let values = transaction.multi_get(chunk).await?;
+            for (key, value) in chunk.iter().cloned().zip(values) {
+                self.prefetched.insert(key, value);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn incremental_measurements(
+        &self,
+        transition: &PreparedTextStatisticsTransition,
+    ) -> (u64, u64, u64) {
+        let row_bytes = |key: &Bytes, value: Option<&Bytes>| {
+            u64::try_from(key.len().saturating_add(value.map_or(0, Bytes::len))).unwrap_or(u64::MAX)
+        };
+        transition.rows.iter().fold(
+            (0_u64, 0_u64, 0_u64),
+            |(input, ops, output), row| match self.rows.get(&row.key) {
+                None => {
+                    let dirty = row.replacement != row.observed;
+                    (
+                        input.saturating_add(row_bytes(&row.key, row.observed.as_ref())),
+                        ops.saturating_add(u64::from(dirty)),
+                        output.saturating_add(if dirty {
+                            row_bytes(&row.key, row.replacement.as_ref())
+                        } else {
+                            0
+                        }),
+                    )
+                }
+                Some(existing) => {
+                    let was_dirty = existing.replacement != existing.observed;
+                    let is_dirty = row.replacement != existing.observed;
+                    let prev_out = if was_dirty {
+                        row_bytes(&existing.key, existing.replacement.as_ref())
+                    } else {
+                        0
+                    };
+                    let next_out = if is_dirty {
+                        row_bytes(&row.key, row.replacement.as_ref())
+                    } else {
+                        0
+                    };
+                    let added_ops = u64::from(!was_dirty && is_dirty);
+                    (
+                        input,
+                        ops.saturating_add(added_ops),
+                        output.saturating_add(next_out.saturating_sub(prev_out)),
+                    )
+                }
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) async fn validate(&self, transaction: &DbTransaction) -> Result<()> {
         let keys = self.rows.keys().cloned().collect::<Vec<_>>();
         let observations = if keys.is_empty() {
@@ -539,7 +615,7 @@ impl PreparedTextStatisticsBatch {
         Ok(())
     }
 
-    /// Stages only the final replacement for every composed row.
+    #[cfg(test)]
     pub(crate) fn stage_validated(&self, transaction: &DbTransaction) -> Result<()> {
         self.stage_transaction_observed(transaction)
     }
@@ -1064,7 +1140,26 @@ async fn read_value(
     if let Some(value) = batch.and_then(|batch| batch.effective_value(key)) {
         return Ok(value);
     }
+    if let Some(value) = batch.and_then(|batch| batch.prefetched_value(key)) {
+        return Ok(value);
+    }
     Ok(transaction.get(key).await?)
+}
+
+pub(super) fn marker_key(
+    scope: DataScope,
+    index_id: index_lifecycle::IndexId,
+    generation: index_lifecycle::IndexGenerationId,
+    entity: index_keys::IndexEntity,
+) -> Bytes {
+    scoped_key(
+        scope,
+        index_keys::ScopedKey::TextStatisticsEntity(index_keys::TextStatisticsEntityKey {
+            index_id,
+            generation,
+            entity,
+        }),
+    )
 }
 
 /// Builds the exact corpus-statistics key for one generation partition.
@@ -1084,7 +1179,7 @@ pub(super) fn corpus_key(
     )
 }
 
-fn term_key(
+pub(super) fn term_key(
     scope: DataScope,
     index_id: index_lifecycle::IndexId,
     generation: index_lifecycle::IndexGenerationId,

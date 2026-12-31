@@ -383,6 +383,63 @@ pub enum VectorBulkBuildWait {
     Memory,
 }
 
+/// Non-overlapping execution metrics accumulated for one stage of an operation
+/// in the writer process running it.
+///
+/// Each operation runs at most one step at a time, so wall-clock durations
+/// recorded per stage never overlap. A writer process retains these totals for
+/// recently stepped operations without changing persisted operation records;
+/// readers and restarted processes omit them.
+///
+/// ```
+/// use db::index_lifecycle::{IndexOperationStage, IndexOperationStageMetrics};
+///
+/// let metrics = IndexOperationStageMetrics {
+///     stage: IndexOperationStage::Scan,
+///     steps: 2,
+///     duration_micros: 15_000,
+///     source_bytes_read: 4096,
+///     input_bytes: 8192,
+///     output_operations: 10,
+///     output_bytes: 2048,
+///     upload_bytes: 0,
+/// };
+/// let json = serde_json::to_value(metrics).unwrap();
+/// assert_eq!(json["stage"], "scan");
+/// assert_eq!(json["duration_micros"], "15000");
+/// assert_eq!(json["source_bytes_read"], "4096");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct IndexOperationStageMetrics {
+    /// Lifecycle stage whose steps these totals measure.
+    pub stage: IndexOperationStage,
+    /// Steps executed while the operation was at `stage`, including retried
+    /// transient steps.
+    #[serde(with = "u64_string")]
+    pub steps: u64,
+    /// Cumulative non-overlapping wall-clock microseconds spent running steps
+    /// of `stage`, including any end-of-slice WAL flush triggered after a step
+    /// of `stage`.
+    #[serde(with = "u64_string")]
+    pub duration_micros: u64,
+    /// Authoritative graph source bytes (key + value) read from source rows
+    /// during `stage`.
+    #[serde(with = "u64_string")]
+    pub source_bytes_read: u64,
+    /// Total input bytes charged to operation counters during `stage`.
+    #[serde(with = "u64_string")]
+    pub input_bytes: u64,
+    /// Total physical output operations staged during `stage`.
+    #[serde(with = "u64_string")]
+    pub output_operations: u64,
+    /// Total physical output bytes staged during `stage`.
+    #[serde(with = "u64_string")]
+    pub output_bytes: u64,
+    /// Total object-store upload bytes written during `stage`.
+    #[serde(with = "u64_string")]
+    pub upload_bytes: u64,
+}
+
 /// Fields shared by every public operation-status variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexOperationStatusCommon {
@@ -426,6 +483,11 @@ pub struct IndexOperationStatusCommon {
     /// waits to start its first attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_bulk_build: Option<VectorBulkBuildStatus>,
+    /// Non-overlapping per-stage durations and byte counters recorded by the
+    /// writer process running this operation. Absent on readers, before any
+    /// step has run in this process, or after eviction from bounded memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_metrics: Option<Vec<IndexOperationStageMetrics>>,
 }
 
 /// Whether `record` is a vector BUILD at its bulk stage, the one stage a
@@ -559,6 +621,7 @@ impl IndexOperationStatus {
                 bulk_attempt_limit: super::BulkBuildAttempts::LIMIT,
                 phase: None,
             }),
+            stage_metrics: None,
         };
         match record.execution_state() {
             IndexOperationExecutionState::Queued { .. } => Self::Queued { common },
@@ -638,6 +701,22 @@ impl IndexOperationStatus {
             }
             (None, Some(_) | None) => None,
         };
+        self
+    }
+
+    /// Attaches non-overlapping per-stage durations and byte counters recorded
+    /// by this writer process for the operation.
+    #[must_use]
+    pub fn with_stage_metrics(
+        mut self,
+        stage_metrics: Option<Vec<IndexOperationStageMetrics>>,
+    ) -> Self {
+        let (Self::Queued { common }
+        | Self::Running { common }
+        | Self::Blocked { common, .. }
+        | Self::Succeeded { common }
+        | Self::Aborted { common }) = &mut self;
+        common.stage_metrics = stage_metrics.filter(|entries| !entries.is_empty());
         self
     }
 }

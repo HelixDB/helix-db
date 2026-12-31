@@ -36,7 +36,7 @@ pub(super) async fn scan_source(
     progress: &SourceScanProgress,
     limits: SearchIndexBatchLimits,
     scan_tuning: IndexLifecycleScanTuning,
-) -> Result<IndexOperationStepResult> {
+) -> Result<IndexOperationStepExecution> {
     let Some(mut rows) = crate::index_lifecycle::label_source::LabelSource::open(
         source,
         scope,
@@ -48,29 +48,41 @@ pub(super) async fn scan_source(
     )
     .await?
     else {
-        return Ok(progressed_build(TextBuildStage::ScanPartitions(
-            initial_partition_scan(operation, scope, progress.counters)?,
+        return Ok(IndexOperationStepExecution::new(progressed_build(
+            TextBuildStage::ScanPartitions(initial_partition_scan(
+                operation,
+                scope,
+                progress.counters,
+            )?),
         )));
     };
     let mut batch_entities = 0_u64;
     let mut batch_input_bytes = 0_u64;
+    let mut batch_source_bytes_read = 0_u64;
     let mut batch_output_operations = 0_u64;
     let mut batch_output_bytes = 0_u64;
     let mut cursor = progress.cursor.clone();
     let mut writes = Vec::new();
     let mut exhausted = true;
     let mut scratch = property::view::Scratch::new();
-    let blocked = |entity_id, observed, limit| {
-        IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
-            entity_kind: definition.element_kind(),
-            entity_id,
-            observed,
-            limit,
+    let with_source_bytes = |result, source_bytes_read| {
+        IndexOperationStepExecution::new(result).with_resources(StepResourceUsage {
+            source_bytes_read,
+            ..StepResourceUsage::default()
         })
     };
+    let blocked = |entity_id, observed, limit, source_bytes_read| {
+        with_source_bytes(
+            IndexOperationStepResult::Blocked(IndexOperationBlocker::OversizedEntity {
+                entity_kind: definition.element_kind(),
+                entity_id,
+                observed,
+                limit,
+            }),
+            source_bytes_read,
+        )
+    };
 
-    // The label source takes at most `max_entities` ids, so its end ends
-    // the step.
     loop {
         let row = match rows.next().await? {
             crate::index_lifecycle::label_source::LabelRead::Row(row) => row,
@@ -84,6 +96,7 @@ pub(super) async fn scan_source(
         let entity_id = row.entity_id;
         let graph_input_bytes =
             u64::try_from(row.key.len().saturating_add(row.value.len())).unwrap_or(u64::MAX);
+        batch_source_bytes_read = batch_source_bytes_read.saturating_add(graph_input_bytes);
         let admitted_input_bytes = batch_input_bytes.saturating_add(graph_input_bytes);
         if batch_entities > 0 && admitted_input_bytes > limits.max_input_bytes().get() {
             exhausted = false;
@@ -94,11 +107,12 @@ pub(super) async fn scan_source(
             super::super::substring::decode_source(definition, &row.value, &mut scratch)
         else {
             transaction.get(&row.key).await?;
-            return Ok(IndexOperationStepResult::Blocked(
-                IndexOperationBlocker::InvalidSourceData {
+            return Ok(with_source_bytes(
+                IndexOperationStepResult::Blocked(IndexOperationBlocker::InvalidSourceData {
                     entity_kind: definition.element_kind(),
                     entity_id,
-                },
+                }),
+                batch_source_bytes_read,
             ));
         };
         let largest_value = super::super::substring::largest_value_bytes(definition, &properties);
@@ -110,6 +124,7 @@ pub(super) async fn scan_source(
                     entity_id,
                     observed,
                     super::super::substring::MAX_VALUE_BYTES,
+                    batch_source_bytes_read,
                 ));
             }
             Some(_) => {
@@ -159,7 +174,7 @@ pub(super) async fn scan_source(
                 match over_limit {
                     Some((_, observed, limit)) if batch_entities == 0 => {
                         transaction.get(&row.key).await?;
-                        return Ok(blocked(entity_id, observed, limit));
+                        return Ok(blocked(entity_id, observed, limit, batch_source_bytes_read));
                     }
                     Some(_) => {
                         exhausted = false;
@@ -213,5 +228,8 @@ pub(super) async fn scan_source(
     for (key, value) in writes {
         Mutation::put(transaction, key, value)?;
     }
-    Ok(progressed_build(next))
+    Ok(with_source_bytes(
+        progressed_build(next),
+        batch_source_bytes_read,
+    ))
 }

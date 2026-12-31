@@ -9,7 +9,7 @@
 //! immutable replacement before attaching it and retiring its inputs in one
 //! transaction. Retired blob objects are intentionally left in storage.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use bytes::Bytes;
@@ -26,6 +26,7 @@ use crate::index_lifecycle::{
 };
 
 const MAX_COMPACTION_INPUT_ARTIFACTS: usize = 1024;
+const STATE_MULTI_GET_CHUNK: usize = 4_096;
 
 /// Exact row value observed while preparing work outside the commit transaction.
 #[derive(Debug, Clone)]
@@ -241,51 +242,61 @@ pub(super) async fn resolve_live_versions(
     partition: &work::TextPartition,
     document_versions: &[(u64, u64)],
 ) -> Result<ResolvedLiveVersions> {
-    let mut entity_ids = BTreeSet::new();
+    let mut entity_ids = Vec::with_capacity(document_versions.len());
     for (entity_id, logical_version) in document_versions {
         if *logical_version == 0 {
             return Err(corruption(
                 "text compaction input contains a zero logical version",
             ));
         }
-        entity_ids.insert(*entity_id);
+        entity_ids.push(*entity_id);
     }
+    entity_ids.sort_unstable();
+    entity_ids.dedup();
     let mut live_versions = HashMap::with_capacity(entity_ids.len());
     let mut observations = Vec::with_capacity(entity_ids.len());
-    for entity_id in entity_ids {
-        let entity_id = IndexEntityId::new(entity_id);
-        let key = scoped_key(
-            scope,
-            index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
-                root: index_keys::TextManifestRootKey {
-                    index_id: operation.index_id(),
-                    generation: operation.generation(),
-                    partition: partition.fingerprint(),
-                },
-                entity: index_keys::IndexEntity {
-                    kind: operation.identity().element_kind(),
-                    id: entity_id,
-                },
-            }),
-        );
-        let value = transaction.get(&key).await?;
-        if let Some(value) = value.as_ref() {
-            let state = index_values::decode_text_entity_state(value)?;
-            if state.index_id != operation.index_id()
-                || state.generation != operation.generation()
-                || state.partition != *partition
-                || state.entity_kind != operation.identity().element_kind()
-                || state.entity_id != entity_id
-            {
-                return Err(corruption(
-                    "text compaction entity-state ownership disagrees with its key",
-                ));
+    for chunk in entity_ids.chunks(STATE_MULTI_GET_CHUNK) {
+        let keys = chunk
+            .iter()
+            .copied()
+            .map(|entity_id| {
+                scoped_key(
+                    scope,
+                    index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
+                        root: index_keys::TextManifestRootKey {
+                            index_id: operation.index_id(),
+                            generation: operation.generation(),
+                            partition: partition.fingerprint(),
+                        },
+                        entity: index_keys::IndexEntity {
+                            kind: operation.identity().element_kind(),
+                            id: IndexEntityId::new(entity_id),
+                        },
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let values = transaction.multi_get(&keys).await?;
+        for ((entity_id, key), value) in chunk.iter().copied().zip(keys).zip(values) {
+            let entity_id = IndexEntityId::new(entity_id);
+            if let Some(value) = value.as_ref() {
+                let state = index_values::decode_text_entity_state(value)?;
+                if state.index_id != operation.index_id()
+                    || state.generation != operation.generation()
+                    || state.partition != *partition
+                    || state.entity_kind != operation.identity().element_kind()
+                    || state.entity_id != entity_id
+                {
+                    return Err(corruption(
+                        "text compaction entity-state ownership disagrees with its key",
+                    ));
+                }
+                if state.live {
+                    live_versions.insert(entity_id.get(), state.logical_version.get());
+                }
             }
-            if state.live {
-                live_versions.insert(entity_id.get(), state.logical_version.get());
-            }
+            observations.push(RowObservation { key, value });
         }
-        observations.push(RowObservation { key, value });
     }
     Ok(ResolvedLiveVersions {
         live_versions,
@@ -307,9 +318,13 @@ pub(super) async fn stage_input_retirement(
     }
     let mut retirements = Vec::with_capacity(input_artifact_keys.len());
     let mut expected_partition = None;
-    for cursor in input_artifact_keys {
-        let artifact_key = cursor.as_bytes().clone();
-        let Some(artifact_value) = transaction.get(&artifact_key).await? else {
+    let artifact_keys = input_artifact_keys
+        .iter()
+        .map(|cursor| cursor.as_bytes().clone())
+        .collect::<Vec<_>>();
+    let artifact_values = transaction.multi_get(&artifact_keys).await?;
+    for (artifact_key, artifact_value) in artifact_keys.into_iter().zip(artifact_values) {
+        let Some(artifact_value) = artifact_value else {
             return Err(corruption(
                 "text compaction input artifact disappeared before atomic retirement",
             ));
@@ -525,5 +540,77 @@ mod tests {
             .unwrap();
         assert!(transaction.get(&first.0).await.unwrap().is_none());
         assert!(transaction.get(&second.0).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_live_versions_handles_multiple_chunks_and_unsorted_duplicates() {
+        let db = Db::open(
+            "text-compaction-multi-chunk-resolve",
+            Arc::new(InMemory::new()),
+        )
+        .await
+        .expect("test database opens");
+        let transaction = db.begin(IsolationLevel::Snapshot).unwrap();
+        let operation = test_support::operation();
+        let scope = DataScope::LegacyUnscoped;
+        let partition = work::TextPartition::Unpartitioned;
+
+        let total = u64::try_from(STATE_MULTI_GET_CHUNK + 25).unwrap();
+        let mut versions = Vec::with_capacity(usize::try_from(total + 3).unwrap());
+        for entity_id in 0..total {
+            if entity_id % 3 != 0 {
+                let state_key = scoped_key(
+                    scope,
+                    index_keys::ScopedKey::TextEntityState(index_keys::TextEntityStateKey {
+                        root: index_keys::TextManifestRootKey {
+                            index_id: operation.index_id(),
+                            generation: operation.generation(),
+                            partition: partition.fingerprint(),
+                        },
+                        entity: index_keys::IndexEntity {
+                            kind: IndexElementKind::Node,
+                            id: IndexEntityId::new(entity_id),
+                        },
+                    }),
+                );
+                transaction
+                    .put(
+                        state_key,
+                        index_values::encode_text_entity_state(&work::TextEntityStateValue {
+                            index_id: operation.index_id(),
+                            generation: operation.generation(),
+                            partition: partition.clone(),
+                            entity_kind: IndexElementKind::Node,
+                            entity_id: IndexEntityId::new(entity_id),
+                            logical_version: TextLogicalVersion::new(entity_id + 1).unwrap(),
+                            live: entity_id % 3 == 1,
+                        }),
+                    )
+                    .unwrap();
+            }
+            versions.push((total - 1 - entity_id, 1));
+        }
+        versions.push((1, 2));
+        versions.push((4, 3));
+        versions.push((total - 1, 1));
+
+        let resolved =
+            resolve_live_versions(&transaction, scope, &operation, &partition, &versions)
+                .await
+                .unwrap();
+        assert_eq!(resolved.observations.len(), usize::try_from(total).unwrap());
+        for pair in resolved.observations.windows(2) {
+            assert!(pair[0].key < pair[1].key);
+        }
+        for entity_id in 0..total {
+            if entity_id % 3 == 1 {
+                assert_eq!(
+                    resolved.live_versions.get(&entity_id),
+                    Some(&(entity_id + 1))
+                );
+            } else {
+                assert!(!resolved.live_versions.contains_key(&entity_id));
+            }
+        }
     }
 }
