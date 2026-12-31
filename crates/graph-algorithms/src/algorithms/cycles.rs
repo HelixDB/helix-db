@@ -215,67 +215,67 @@ impl Graph {
     }
 
     fn strongly_connected_components(&self) -> Vec<Vec<usize>> {
-        struct Tarjan {
-            next_index: usize,
-            indexes: Vec<Option<usize>>,
-            lowlinks: Vec<usize>,
-            stack: Vec<usize>,
-            on_stack: Vec<bool>,
-            components: Vec<Vec<usize>>,
-        }
-
-        fn visit(graph: &Graph, node: usize, state: &mut Tarjan) {
-            let node_index = state.next_index;
-            state.next_index += 1;
-            state.indexes[node] = Some(node_index);
-            state.lowlinks[node] = node_index;
-            state.stack.push(node);
-            state.on_stack[node] = true;
-            for arc in graph.arcs(node, TraversalDirection::Out) {
-                match state.indexes[arc.neighbor] {
-                    None => {
-                        visit(graph, arc.neighbor, state);
-                        state.lowlinks[node] =
-                            state.lowlinks[node].min(state.lowlinks[arc.neighbor]);
-                    }
-                    Some(index) if state.on_stack[arc.neighbor] => {
-                        state.lowlinks[node] = state.lowlinks[node].min(index);
-                    }
-                    Some(_) => {}
-                }
+        let node_count = self.node_count();
+        let mut next_index = 0;
+        let mut indexes = vec![None::<usize>; node_count];
+        let mut lowlinks = vec![0; node_count];
+        let mut stack = Vec::new();
+        let mut on_stack = vec![false; node_count];
+        let mut components = Vec::new();
+        // Tarjan's search keeps its own frames, each a node and its unvisited
+        // out-arcs, so its depth is bounded by memory rather than by the
+        // thread stack: a recursive search overflows it on a long chain.
+        let mut frames = Vec::new();
+        for root in 0..node_count {
+            if indexes[root].is_some() {
+                continue;
             }
-            if state.lowlinks[node] == node_index {
+            let mut entering = Some(root);
+            loop {
+                if let Some(node) = entering.take() {
+                    indexes[node] = Some(next_index);
+                    lowlinks[node] = next_index;
+                    next_index += 1;
+                    stack.push(node);
+                    on_stack[node] = true;
+                    frames.push((node, self.arcs(node, TraversalDirection::Out)));
+                }
+                let Some((node, arcs)) = frames.last_mut() else {
+                    break;
+                };
+                let node = *node;
+                if let Some(arc) = arcs.next() {
+                    match indexes[arc.neighbor] {
+                        None => entering = Some(arc.neighbor),
+                        Some(index) if on_stack[arc.neighbor] => {
+                            lowlinks[node] = lowlinks[node].min(index);
+                        }
+                        Some(_) => {}
+                    }
+                    continue;
+                }
+                frames.pop();
+                if let Some((parent, _)) = frames.last() {
+                    lowlinks[*parent] = lowlinks[*parent].min(lowlinks[node]);
+                }
+                if Some(lowlinks[node]) != indexes[node] {
+                    continue;
+                }
                 let mut component = Vec::new();
                 loop {
-                    let member = state.stack.pop().expect("SCC root is on the Tarjan stack");
-                    state.on_stack[member] = false;
+                    let member = stack.pop().expect("SCC root is on the Tarjan stack");
+                    on_stack[member] = false;
                     component.push(member);
                     if member == node {
                         break;
                     }
                 }
-                component.sort_by(|left, right| graph.node_id(*left).cmp(graph.node_id(*right)));
-                state.components.push(component);
+                component.sort_by(|left, right| self.node_id(*left).cmp(self.node_id(*right)));
+                components.push(component);
             }
         }
-
-        let mut state = Tarjan {
-            next_index: 0,
-            indexes: vec![None; self.node_count()],
-            lowlinks: vec![0; self.node_count()],
-            stack: Vec::new(),
-            on_stack: vec![false; self.node_count()],
-            components: Vec::new(),
-        };
-        for node in 0..self.node_count() {
-            if state.indexes[node].is_none() {
-                visit(self, node, &mut state);
-            }
-        }
-        state
-            .components
-            .sort_by(|left, right| self.node_id(left[0]).cmp(self.node_id(right[0])));
-        state.components
+        components.sort_by(|left, right| self.node_id(left[0]).cmp(self.node_id(right[0])));
+        components
     }
 }
 
@@ -437,5 +437,99 @@ mod tests {
         assert_eq!(result.cycles.len(), 1);
         assert_eq!(result.cycles[0].node_ids, ["a", "b"]);
         assert_eq!(result.cycles[0].edge_ids.len(), 2);
+    }
+
+    /// A long directed chain is ordinary input (a dependency or event graph),
+    /// and finding its strongly connected components must not recurse once per
+    /// node: that overflows the stack and aborts the process.
+    #[test]
+    fn long_directed_chain_does_not_overflow_the_stack() {
+        const LENGTH: usize = 100_000;
+        let id = |index: usize| format!("n{index:06}");
+        let nodes = (0..LENGTH).map(|index| Node::new(id(index)));
+        let edges = (1..LENGTH)
+            .map(|index| Edge::new(format!("e{index:06}"), id(index - 1), id(index)))
+            .chain([Edge::new("back", id(LENGTH - 1), id(LENGTH - 2))]);
+        let graph = Graph::new(GraphKind::DiGraph, nodes, edges).unwrap();
+        let result = graph.simple_cycles(CycleOptions {
+            length_bound: NonZeroUsize::new(3).unwrap(),
+            max_cycles: None,
+        });
+        assert_eq!(
+            result
+                .cycles
+                .iter()
+                .map(|cycle| cycle.node_ids.clone())
+                .collect::<Vec<_>>(),
+            [vec![id(LENGTH - 2), id(LENGTH - 1)]]
+        );
+        assert!(!result.truncated);
+    }
+
+    /// Two nodes share a strongly connected component exactly when each
+    /// reaches the other, so the components must match a reachability check.
+    #[test]
+    fn strongly_connected_components_match_mutual_reachability() {
+        let mut seed = 0x5eed_u64;
+        for _ in 0..200 {
+            let node_count = 1 + (crate::algorithms::louvain::next_random(&mut seed) % 9) as usize;
+            let id = |index: usize| format!("n{index}");
+            let mut pairs = BTreeSet::new();
+            for _ in 0..crate::algorithms::louvain::next_random(&mut seed) % 20 {
+                let source =
+                    crate::algorithms::louvain::next_random(&mut seed) as usize % node_count;
+                let target =
+                    crate::algorithms::louvain::next_random(&mut seed) as usize % node_count;
+                pairs.insert((source, target));
+            }
+            let graph = Graph::new(
+                GraphKind::DiGraph,
+                (0..node_count).map(|index| Node::new(id(index))),
+                pairs.iter().map(|(source, target)| {
+                    Edge::new(format!("{source}-{target}"), id(*source), id(*target))
+                }),
+            )
+            .unwrap();
+            let mut reaches = vec![vec![false; node_count]; node_count];
+            for (from, row) in reaches.iter_mut().enumerate() {
+                let mut queue = VecDeque::from([from]);
+                row[from] = true;
+                while let Some(node) = queue.pop_front() {
+                    for arc in graph.arcs(node, TraversalDirection::Out) {
+                        if !row[arc.neighbor] {
+                            row[arc.neighbor] = true;
+                            queue.push_back(arc.neighbor);
+                        }
+                    }
+                }
+            }
+            let mut component_of = vec![usize::MAX; node_count];
+            for (component_index, component) in
+                graph.strongly_connected_components().iter().enumerate()
+            {
+                for node in component {
+                    assert_eq!(
+                        component_of[*node],
+                        usize::MAX,
+                        "a node is in one component"
+                    );
+                    component_of[*node] = component_index;
+                }
+            }
+            assert!(
+                component_of
+                    .iter()
+                    .all(|component| *component != usize::MAX),
+                "every node is in a component"
+            );
+            for left in 0..node_count {
+                for right in 0..node_count {
+                    assert_eq!(
+                        component_of[left] == component_of[right],
+                        reaches[left][right] && reaches[right][left],
+                    );
+                }
+            }
+        }
     }
 }
