@@ -238,8 +238,9 @@ projection ends the traversal. To keep it, `bind` the hit and read it with
 `projectBindings`; see
 [Keep search scores after traversing](/database/helix-db/query-guides/projections#keep-search-scores-after-traversing).
 
-`k` must be at least 1: a literal `0` fails with `invalid_search_result_count`, and a
-parameter `k` of `0` or less fails with `invalid_query`.
+`k` must be at least 1, as a literal or a parameter: `0` fails with
+`invalid_search_result_count`, and a negative number or a non-integer with
+`invalid_search_result_count_expression`.
 
 ## Distance values
 
