@@ -1000,6 +1000,14 @@ const (
 	VectorDistanceManhattan VectorDistanceMetric = "manhattan"
 )
 
+type TextAnalyzerKind string
+
+const (
+	TextAnalyzerStandard            TextAnalyzerKind = "standard"
+	TextAnalyzerStandardStemEn      TextAnalyzerKind = "standard_stem_en"
+	TextAnalyzerWhitespaceLowercase TextAnalyzerKind = "whitespace_lowercase"
+)
+
 type RepeatConfig struct {
 	Traversal     SubTraversal `json:"traversal"`
 	Times         *int         `json:"times"`
@@ -1439,11 +1447,17 @@ func NodeVectorIndex(label, property string, dimension uint, metric VectorDistan
 func NodeTextIndex(label, property string, tenantProperty ...string) IndexSpec {
 	return tenantIndex("NodeText", label, property, tenantProperty...)
 }
+func NodeTextIndexWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) IndexSpec {
+	return textIndexWithAnalyzer("NodeText", label, property, analyzer, tenantProperty...)
+}
 func EdgeVectorIndex(label, property string, dimension uint, metric VectorDistanceMetric, tenantProperty ...string) IndexSpec {
 	return vectorIndex("EdgeVector", label, property, dimension, metric, tenantProperty...)
 }
 func EdgeTextIndex(label, property string, tenantProperty ...string) IndexSpec {
 	return tenantIndex("EdgeText", label, property, tenantProperty...)
+}
+func EdgeTextIndexWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) IndexSpec {
+	return textIndexWithAnalyzer("EdgeText", label, property, analyzer, tenantProperty...)
 }
 
 // NodeSubstringIndex is a substring index over one String property of a node
@@ -1478,6 +1492,22 @@ func tenantIndex(kind, label, property string, tenantProperty ...string) IndexSp
 	value := map[string]any{"label": label, "property": property}
 	if len(tenantProperty) > 0 && tenantProperty[0] != "" {
 		value["tenant_property"] = tenantProperty[0]
+	}
+	return IndexSpec{kind: kind, value: value}
+}
+
+func textIndexWithAnalyzer(kind, label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) IndexSpec {
+	switch analyzer {
+	case TextAnalyzerStandard, TextAnalyzerStandardStemEn, TextAnalyzerWhitespaceLowercase:
+	default:
+		panic("helix: unsupported text analyzer kind")
+	}
+	value := map[string]any{"label": label, "property": property}
+	if len(tenantProperty) > 0 && tenantProperty[0] != "" {
+		value["tenant_property"] = tenantProperty[0]
+	}
+	if analyzer != TextAnalyzerStandard {
+		value["analyzer"] = analyzer
 	}
 	return IndexSpec{kind: kind, value: value}
 }
@@ -1614,8 +1644,16 @@ func CreateTextIndexNodesStep(label, property string, tenantProperty ...string) 
 	return createIndexStep(NodeTextIndex(label, property, tenantProperty...))
 }
 
+func CreateTextIndexNodesWithAnalyzerStep(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) Step {
+	return createIndexStep(NodeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
+}
+
 func CreateTextIndexEdgesStep(label, property string, tenantProperty ...string) Step {
 	return createIndexStep(EdgeTextIndex(label, property, tenantProperty...))
+}
+
+func CreateTextIndexEdgesWithAnalyzerStep(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) Step {
+	return createIndexStep(EdgeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
 }
 
 func createIndexStep(spec IndexSpec) Step {
@@ -2262,8 +2300,14 @@ func (t *Traversal) CreateVectorIndexEdges(
 func (t *Traversal) CreateTextIndexNodes(label, property string, tenantProperty ...string) *Traversal {
 	return t.CreateIndexIfNotExists(NodeTextIndex(label, property, tenantProperty...))
 }
+func (t *Traversal) CreateTextIndexNodesWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) *Traversal {
+	return t.CreateIndexIfNotExists(NodeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
+}
 func (t *Traversal) CreateTextIndexEdges(label, property string, tenantProperty ...string) *Traversal {
 	return t.CreateIndexIfNotExists(EdgeTextIndex(label, property, tenantProperty...))
+}
+func (t *Traversal) CreateTextIndexEdgesWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) *Traversal {
+	return t.CreateIndexIfNotExists(EdgeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
 }
 func (t *Traversal) Fold() *Traversal       { return t.add(unitStep("Fold")) }
 func (t *Traversal) Unfold() *Traversal     { return t.add(unitStep("Unfold")) }

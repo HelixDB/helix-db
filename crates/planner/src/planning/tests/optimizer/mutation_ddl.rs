@@ -249,11 +249,16 @@ fn cascades_index_ddl_roots_preserve_secondary_and_search_specs() {
         &steps[3].op,
         ExecOp::IndexDdl {
             plan: IndexDdlPlan::Create {
-                spec: IndexDdlCreateSpec::NodeText { key, scope },
+                spec: IndexDdlCreateSpec::NodeText {
+                    key,
+                    scope,
+                    analyzer,
+                },
                 mode: IndexCreateMode::IfNotExists,
             },
         } if key.label == "Doc"
             && key.property == "body"
+            && *analyzer == helix_ast::index::TextAnalyzerKind::Standard
             && matches!(
                 scope,
                 SearchIndexScope::Tenant { property } if property.as_ref() == "tenant_id"

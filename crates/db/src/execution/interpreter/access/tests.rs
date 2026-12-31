@@ -16,3 +16,5 @@ mod search_access;
 #[cfg(test)]
 mod secondary_indexes;
 pub(in crate::execution::interpreter) mod support;
+#[cfg(test)]
+mod text_analyzer_ddl;

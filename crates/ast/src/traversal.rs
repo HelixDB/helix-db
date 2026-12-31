@@ -2203,6 +2203,22 @@ impl Traversal<Empty, ReadOnly> {
         self.create_index_if_not_exists(IndexSpec::node_text(label, property, tenant_property))
     }
 
+    /// Create a node text index with an explicit analyzer preset.
+    pub fn create_text_index_nodes_with_analyzer(
+        self,
+        label: impl Into<String>,
+        property: impl Into<String>,
+        tenant_property: Option<impl Into<String>>,
+        analyzer: crate::index::TextAnalyzerKind,
+    ) -> Traversal<Terminal, WriteEnabled> {
+        self.create_index_if_not_exists(IndexSpec::node_text_with_analyzer(
+            label,
+            property,
+            tenant_property,
+            analyzer,
+        ))
+    }
+
     /// Create an edge text index.
     pub fn create_text_index_edges(
         self,
@@ -2211,6 +2227,22 @@ impl Traversal<Empty, ReadOnly> {
         tenant_property: Option<impl Into<String>>,
     ) -> Traversal<Terminal, WriteEnabled> {
         self.create_index_if_not_exists(IndexSpec::edge_text(label, property, tenant_property))
+    }
+
+    /// Create an edge text index with an explicit analyzer preset.
+    pub fn create_text_index_edges_with_analyzer(
+        self,
+        label: impl Into<String>,
+        property: impl Into<String>,
+        tenant_property: Option<impl Into<String>>,
+        analyzer: crate::index::TextAnalyzerKind,
+    ) -> Traversal<Terminal, WriteEnabled> {
+        self.create_index_if_not_exists(IndexSpec::edge_text_with_analyzer(
+            label,
+            property,
+            tenant_property,
+            analyzer,
+        ))
     }
 
     /// Add a node.

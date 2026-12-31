@@ -1220,6 +1220,7 @@ pub(super) async fn run_secondary_text_tenant() {
         ir::IndexDdlCreateSpec::NodeText {
             key: property_key(TEXT_PROPERTY),
             scope: catalog::SearchIndexScope::Unscoped,
+            analyzer: helix_ast::index::TextAnalyzerKind::Standard,
         },
     )
     .await;
@@ -1435,6 +1436,7 @@ async fn run_text_drop_fixture(database: &str, measurement: &str, entity_count: 
         ir::IndexDdlCreateSpec::NodeText {
             key: key.clone(),
             scope: catalog::SearchIndexScope::Unscoped,
+            analyzer: helix_ast::index::TextAnalyzerKind::Standard,
         },
     )
     .await;
@@ -2361,6 +2363,7 @@ pub(super) async fn run_blocked_limits() {
             ir::IndexDdlCreateSpec::NodeText {
                 key: property_key(TEXT_PROPERTY),
                 scope: catalog::SearchIndexScope::Unscoped,
+                analyzer: helix_ast::index::TextAnalyzerKind::Standard,
             },
             ir::IndexDdlDropSpec::NodeText {
                 key: property_key(TEXT_PROPERTY),

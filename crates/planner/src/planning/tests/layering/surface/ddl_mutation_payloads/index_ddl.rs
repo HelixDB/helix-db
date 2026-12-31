@@ -68,6 +68,22 @@ fn index_ddl_terminals_preserve_specs() {
             IndexDdlCreateSpec::NodeText {
                 key: ScopedPropertyKey::try_new("Doc", "body").unwrap(),
                 scope: SearchIndexScope::Unscoped,
+                analyzer: helix_ast::index::TextAnalyzerKind::Standard,
+            },
+        ),
+        (
+            IndexSpec::node_text_with_analyzer(
+                "Doc",
+                "summary",
+                Some("tenant_id"),
+                helix_ast::index::TextAnalyzerKind::StandardStemEn,
+            ),
+            IndexDdlCreateSpec::NodeText {
+                key: ScopedPropertyKey::try_new("Doc", "summary").unwrap(),
+                scope: SearchIndexScope::Tenant {
+                    property: NonEmptyString::new("tenant_id").unwrap(),
+                },
+                analyzer: helix_ast::index::TextAnalyzerKind::StandardStemEn,
             },
         ),
         (
@@ -92,6 +108,20 @@ fn index_ddl_terminals_preserve_specs() {
             IndexDdlCreateSpec::EdgeText {
                 key: ScopedPropertyKey::try_new("MENTIONS", "body").unwrap(),
                 scope: SearchIndexScope::Unscoped,
+                analyzer: helix_ast::index::TextAnalyzerKind::Standard,
+            },
+        ),
+        (
+            IndexSpec::edge_text_with_analyzer(
+                "MENTIONS",
+                "code",
+                None::<&str>,
+                helix_ast::index::TextAnalyzerKind::WhitespaceLowercase,
+            ),
+            IndexDdlCreateSpec::EdgeText {
+                key: ScopedPropertyKey::try_new("MENTIONS", "code").unwrap(),
+                scope: SearchIndexScope::Unscoped,
+                analyzer: helix_ast::index::TextAnalyzerKind::WhitespaceLowercase,
             },
         ),
     ];

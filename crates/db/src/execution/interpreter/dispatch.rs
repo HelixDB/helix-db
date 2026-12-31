@@ -475,6 +475,7 @@ mod tests {
                 spec: ir::IndexDdlCreateSpec::NodeText {
                     key: key(),
                     scope: helix_planner::catalog::SearchIndexScope::Unscoped,
+                    analyzer: helix_ast::index::TextAnalyzerKind::Standard,
                 },
                 mode: ir::IndexCreateMode::ErrorIfExists,
             },
@@ -540,6 +541,7 @@ mod tests {
                         spec: ir::IndexDdlCreateSpec::NodeText {
                             key: key(),
                             scope: helix_planner::catalog::SearchIndexScope::Unscoped,
+                            analyzer: helix_ast::index::TextAnalyzerKind::Standard,
                         },
                         mode: ir::IndexCreateMode::ErrorIfExists,
                     },
