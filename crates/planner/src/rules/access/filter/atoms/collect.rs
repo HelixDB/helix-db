@@ -100,6 +100,19 @@ pub(in crate::rules::access::filter) fn access_filter_index_atom(
             }
         };
     }
+    if let helix_ast::expr::Predicate::IsNotNull { property }
+    | helix_ast::expr::Predicate::HasKey { property } = predicate
+    {
+        return match access_index_property(property.clone()) {
+            AccessIndexProperty::Indexable(property) => Ok(AccessFilterIndexAtom::Range {
+                property,
+                range: ir::IndexRange::All,
+            }),
+            AccessIndexProperty::NotIndexable(_) => {
+                Err(AccessFilterIndexPlanRejection::PropertyNotIndexable)
+            }
+        };
+    }
     Err(AccessFilterIndexPlanRejection::NotIndexCandidate)
 }
 

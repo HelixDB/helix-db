@@ -28,6 +28,7 @@ pub(in crate::exec) fn node_access_hard_upper_bound(plan: &ir::NodeAccessPlan) -
         }),
         ir::NodeAccessPlan::ScanThenFilter { source, .. } => node_access_hard_upper_bound(source),
         ir::NodeAccessPlan::SubstringFilter(filter) => node_access_hard_upper_bound(filter.scope()),
+        ir::NodeAccessPlan::OrderedRange { scope, .. } => node_access_hard_upper_bound(scope),
         ir::NodeAccessPlan::BranchResidualUnion(branches) => {
             branches.as_ref().iter().try_fold(0usize, |sum, branch| {
                 node_access_hard_upper_bound(branch.source()).map(|upper| sum.saturating_add(upper))
@@ -68,6 +69,7 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
         }),
         ir::EdgeAccessPlan::ScanThenFilter { source, .. } => edge_access_hard_upper_bound(source),
         ir::EdgeAccessPlan::SubstringFilter(filter) => edge_access_hard_upper_bound(filter.scope()),
+        ir::EdgeAccessPlan::OrderedRange { scope, .. } => edge_access_hard_upper_bound(scope),
         ir::EdgeAccessPlan::BranchResidualUnion(branches) => {
             branches.as_ref().iter().try_fold(0usize, |sum, branch| {
                 edge_access_hard_upper_bound(branch.source()).map(|upper| sum.saturating_add(upper))

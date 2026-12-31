@@ -227,6 +227,117 @@ pub(super) fn range_index_contract(
     .with_range_iteration(iteration)
 }
 
+pub(in crate::rules::physical_contracts::access) fn ordered_range_cost(
+    key: &catalog::ScopedPropertyDirectionKey,
+    iteration: crate::ir::RangeScanIteration,
+    is_label_scope: bool,
+    scope_contract: &AccessPhysicalContract,
+    label_rows: cost::EstimatedRows,
+    demand_limit: Option<u64>,
+    storage: &cost::StorageCostProfile,
+) -> (cost::CostVector, cost::EstimatedRows) {
+    let scope_rows = scope_contract.estimated_rows;
+    let label_count = label_rows.as_rows().max(scope_rows.as_rows()).max(1);
+    let target_count = match demand_limit {
+        Some(limit) => limit.min(scope_rows.as_rows()),
+        None => scope_rows.as_rows(),
+    };
+    let target_rows = cost::EstimatedRows::rows(target_count);
+    let scanned_count = if is_label_scope {
+        target_count.min(label_count)
+    } else if scope_rows.as_rows() == 0 || target_count == 0 {
+        0
+    } else {
+        let ratio = (u128::from(target_count) * u128::from(label_count))
+            .div_ceil(u128::from(scope_rows.as_rows()));
+        (ratio.min(u128::from(u64::MAX)) as u64).min(label_count)
+    };
+    let scanned_rows = cost::EstimatedRows::rows(scanned_count);
+    let effective_direction = iteration.effective_direction(key.direction);
+    let prep_cost = match effective_direction {
+        helix_ast::index::RangeIndexDirection::Desc => {
+            if is_label_scope {
+                if demand_limit.is_some() {
+                    cost::CostVector::ZERO
+                } else {
+                    storage.bitmap_equality_lookup(label_rows)
+                }
+            } else {
+                scope_contract
+                    .secondary_id_cost()
+                    .unwrap_or(scope_contract.cost)
+                    .serial(storage.secondary_set_operation(scanned_rows))
+            }
+        }
+        helix_ast::index::RangeIndexDirection::Asc => {
+            if is_label_scope {
+                storage
+                    .parallel_reads(&[
+                        storage.bitmap_equality_lookup(label_rows),
+                        storage.range_scan(label_rows),
+                    ])
+                    .serial(storage.secondary_set_operation(label_rows))
+            } else {
+                let scope_read = scope_contract
+                    .secondary_id_cost()
+                    .unwrap_or(scope_contract.cost);
+                let direct_threshold = 4 * crate::cost::RECORD_BATCH_ROWS;
+                if scope_rows.as_rows() <= direct_threshold {
+                    scope_read
+                        .serial(storage.authoritative_verification(scope_rows))
+                        .serial(storage.secondary_set_operation(scanned_rows))
+                } else {
+                    storage
+                        .parallel_reads(&[scope_read, storage.range_scan(label_rows)])
+                        .serial(storage.secondary_set_operation(cost::EstimatedRows::rows(
+                            label_count.saturating_add(scanned_count),
+                        )))
+                }
+            }
+        }
+    };
+    let range_cost = if target_count == 0 {
+        cost::CostVector::ZERO
+    } else {
+        storage
+            .ordered_range_scan(scanned_rows, iteration)
+            .serial(storage.authoritative_verification(target_rows))
+            .serial(storage.secondary_row_materialization(target_rows))
+    };
+    (prep_cost.serial(range_cost), target_rows)
+}
+
+pub(super) fn ordered_range_contract(
+    element: properties::ElementKind,
+    key: &catalog::ScopedPropertyDirectionKey,
+    iteration: crate::ir::RangeScanIteration,
+    is_label_scope: bool,
+    scope_contract: AccessPhysicalContract,
+    label_cardinality: Option<u64>,
+    storage: &cost::StorageCostProfile,
+) -> AccessPhysicalContract {
+    let label_rows =
+        label_cardinality.map_or(storage.default_unknown_scan_rows, cost::EstimatedRows::rows);
+    let (cost, rows) = ordered_range_cost(
+        key,
+        iteration,
+        is_label_scope,
+        &scope_contract,
+        label_rows,
+        None,
+        storage,
+    );
+    AccessPhysicalContract::new(
+        physical::PhysicalAccess::OrderedRange,
+        with_ordering(
+            access_delivered_with(element, scope_contract.delivered.cardinality),
+            exec::range_ordering(key, iteration),
+        ),
+        cost,
+        rows,
+    )
+}
+
 pub(super) fn search_contract(
     element: properties::ElementKind,
     access: physical::PhysicalAccess,

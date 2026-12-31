@@ -72,7 +72,9 @@ pub(super) const fn classify_node(source: &ir::NodeAccessPlan) -> AccessSourceKi
             AccessSourceKind::Scan
         }
         ir::NodeAccessPlan::EqualityIndex { .. } => AccessSourceKind::Equality,
-        ir::NodeAccessPlan::RangeIndex { .. } => AccessSourceKind::Range,
+        ir::NodeAccessPlan::RangeIndex { .. } | ir::NodeAccessPlan::OrderedRange { .. } => {
+            AccessSourceKind::Range
+        }
         ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::HybridSearch { .. } => AccessSourceKind::Search,
@@ -97,7 +99,9 @@ pub(super) const fn classify_edge(source: &ir::EdgeAccessPlan) -> AccessSourceKi
             AccessSourceKind::Scan
         }
         ir::EdgeAccessPlan::EqualityIndex { .. } => AccessSourceKind::Equality,
-        ir::EdgeAccessPlan::RangeIndex { .. } => AccessSourceKind::Range,
+        ir::EdgeAccessPlan::RangeIndex { .. } | ir::EdgeAccessPlan::OrderedRange { .. } => {
+            AccessSourceKind::Range
+        }
         ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
         | ir::EdgeAccessPlan::HybridSearch { .. } => AccessSourceKind::Search,

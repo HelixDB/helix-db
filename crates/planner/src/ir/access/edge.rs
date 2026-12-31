@@ -62,6 +62,19 @@ pub enum EdgeAccessPlan {
         #[serde(default)]
         iteration: ir::RangeScanIteration,
     },
+    /// Label-scoped rows ordered by a range index, including rows missing the
+    /// indexed property in full `ORDER BY` total order.
+    OrderedRange {
+        /// Index metadata.
+        index: catalog::EdgeRangeIndexMeta,
+        /// Key.
+        key: catalog::ScopedPropertyDirectionKey,
+        /// Traversal within the physical lane.
+        #[serde(default)]
+        iteration: ir::RangeScanIteration,
+        /// Label-scoped rows ordered by the index.
+        scope: Box<EdgeAccessSourcePlan>,
+    },
     /// Vector search.
     VectorSearch {
         /// Key.

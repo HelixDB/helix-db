@@ -50,7 +50,8 @@ pub(crate) fn node_secondary_set(
         | ir::NodeAccessPlan::HybridSearch { .. }
         | ir::NodeAccessPlan::ScanThenFilter { .. }
         | ir::NodeAccessPlan::SubstringFilter(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
+        | ir::NodeAccessPlan::BranchResidualUnion(_)
+        | ir::NodeAccessPlan::OrderedRange { .. } => None,
     }
 }
 
@@ -99,7 +100,8 @@ pub(crate) fn edge_secondary_set(
         | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
-        | ir::EdgeAccessPlan::BranchResidualUnion(_) => None,
+        | ir::EdgeAccessPlan::BranchResidualUnion(_)
+        | ir::EdgeAccessPlan::OrderedRange { .. } => None,
     }
 }
 

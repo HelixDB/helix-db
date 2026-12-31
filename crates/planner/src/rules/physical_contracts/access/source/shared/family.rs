@@ -24,6 +24,11 @@ pub(in crate::rules) enum AccessSourceParts<'a, Plan> {
         iteration: ir::RangeScanIteration,
         key: &'a catalog::ScopedPropertyDirectionKey,
     },
+    OrderedRange {
+        iteration: ir::RangeScanIteration,
+        key: &'a catalog::ScopedPropertyDirectionKey,
+        scope: &'a Plan,
+    },
     VectorSearch {
         k: &'a ir::SearchLimitPlan,
     },

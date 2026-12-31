@@ -24,6 +24,7 @@ pub(in crate::rules) fn edge_access_contract(
         | ir::EdgeAccessPlan::LabelScan { .. }
         | ir::EdgeAccessPlan::EqualityIndex { .. }
         | ir::EdgeAccessPlan::RangeIndex { .. }
+        | ir::EdgeAccessPlan::OrderedRange { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
         | ir::EdgeAccessPlan::HybridSearch { .. }
@@ -102,6 +103,16 @@ impl shared::AccessSourceFamily for EdgeAccessFamily {
                     iteration: *iteration,
                 }
             }
+            ir::EdgeAccessPlan::OrderedRange {
+                key,
+                iteration,
+                scope,
+                ..
+            } => shared::AccessSourceParts::OrderedRange {
+                key,
+                iteration: *iteration,
+                scope: scope.as_ref(),
+            },
             ir::EdgeAccessPlan::VectorSearch { k, .. } => {
                 shared::AccessSourceParts::VectorSearch { k }
             }

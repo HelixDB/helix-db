@@ -66,6 +66,7 @@ impl ExecutableDagBuilder<'_> {
             | ir::EdgeAccessPlan::LabelScan { .. }
             | ir::EdgeAccessPlan::EqualityIndex { .. }
             | ir::EdgeAccessPlan::RangeIndex { .. }
+            | ir::EdgeAccessPlan::OrderedRange { .. }
             | ir::EdgeAccessPlan::VectorSearch { .. }
             | ir::EdgeAccessPlan::TextSearch { .. }
             | ir::EdgeAccessPlan::HybridSearch { .. } => {

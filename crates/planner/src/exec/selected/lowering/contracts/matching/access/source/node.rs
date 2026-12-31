@@ -44,6 +44,7 @@ pub(super) fn selected_node_access_match(
         )
         | (ir::NodeAccessPlan::LabelScan { .. }, physical::PhysicalAccess::LabelScan)
         | (ir::NodeAccessPlan::RangeIndex { .. }, physical::PhysicalAccess::RangeIndex)
+        | (ir::NodeAccessPlan::OrderedRange { .. }, physical::PhysicalAccess::OrderedRange)
         | (ir::NodeAccessPlan::VectorSearch { .. }, physical::PhysicalAccess::VectorSearch)
         | (ir::NodeAccessPlan::TextSearch { .. }, physical::PhysicalAccess::TextSearch)
         | (ir::NodeAccessPlan::HybridSearch { .. }, physical::PhysicalAccess::HybridSearch) => {
@@ -85,6 +86,7 @@ pub(super) fn selected_node_access_match(
             | ir::NodeAccessPlan::LabelScan { .. }
             | ir::NodeAccessPlan::EqualityIndex { .. }
             | ir::NodeAccessPlan::RangeIndex { .. }
+            | ir::NodeAccessPlan::OrderedRange { .. }
             | ir::NodeAccessPlan::VectorSearch { .. }
             | ir::NodeAccessPlan::TextSearch { .. }
             | ir::NodeAccessPlan::HybridSearch { .. }

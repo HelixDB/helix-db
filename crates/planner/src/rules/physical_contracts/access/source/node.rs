@@ -24,6 +24,7 @@ pub(in crate::rules) fn node_access_contract(
         | ir::NodeAccessPlan::LabelScan { .. }
         | ir::NodeAccessPlan::EqualityIndex { .. }
         | ir::NodeAccessPlan::RangeIndex { .. }
+        | ir::NodeAccessPlan::OrderedRange { .. }
         | ir::NodeAccessPlan::VectorSearch { .. }
         | ir::NodeAccessPlan::TextSearch { .. }
         | ir::NodeAccessPlan::HybridSearch { .. }
@@ -102,6 +103,16 @@ impl shared::AccessSourceFamily for NodeAccessFamily {
                     iteration: *iteration,
                 }
             }
+            ir::NodeAccessPlan::OrderedRange {
+                key,
+                iteration,
+                scope,
+                ..
+            } => shared::AccessSourceParts::OrderedRange {
+                key,
+                iteration: *iteration,
+                scope: scope.as_ref(),
+            },
             ir::NodeAccessPlan::VectorSearch { k, .. } => {
                 shared::AccessSourceParts::VectorSearch { k }
             }

@@ -25,6 +25,12 @@ pub(in crate::exec) enum SimpleEdgeAccessLeaf<'a> {
         range: &'a ir::IndexRange,
         iteration: &'a ir::RangeScanIteration,
     },
+    OrderedRange {
+        index: &'a catalog::EdgeRangeIndexMeta,
+        key: &'a catalog::ScopedPropertyDirectionKey,
+        iteration: &'a ir::RangeScanIteration,
+        scope: &'a ir::EdgeAccessSourcePlan,
+    },
     VectorSearch {
         key: &'a catalog::EdgeSearchIndexKey,
         index: &'a ir::SearchIndexPlan,
@@ -65,6 +71,17 @@ impl<'a> TryFrom<&'a ir::EdgeAccessPlan> for SimpleEdgeAccessLeaf<'a> {
                 key,
                 range,
                 iteration,
+            }),
+            ir::EdgeAccessPlan::OrderedRange {
+                index,
+                key,
+                iteration,
+                scope,
+            } => Ok(Self::OrderedRange {
+                index,
+                key,
+                iteration,
+                scope,
             }),
             ir::EdgeAccessPlan::VectorSearch {
                 key,
@@ -129,6 +146,17 @@ pub(in crate::exec) fn edge_exec_access(plan: SimpleEdgeAccessLeaf<'_>) -> ExecE
             index: index.clone(),
             key: key.clone(),
             range: range.clone(),
+        },
+        SimpleEdgeAccessLeaf::OrderedRange {
+            index,
+            key,
+            iteration,
+            scope,
+        } => ExecEdgeAccessPlan::OrderedRange {
+            iteration: *iteration,
+            index: index.clone(),
+            key: key.clone(),
+            scope: crate::exec::ExecEdgeOrderedRangeScope::of(scope.as_ref()),
         },
         SimpleEdgeAccessLeaf::VectorSearch {
             key,

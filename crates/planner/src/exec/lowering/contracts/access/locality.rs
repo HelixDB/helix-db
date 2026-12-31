@@ -8,7 +8,8 @@ pub(super) fn access_key_locality_from_node_access(
     match plan {
         ir::NodeAccessPlan::LabelScan { .. }
         | ir::NodeAccessPlan::EqualityIndex { .. }
-        | ir::NodeAccessPlan::RangeIndex { .. } => properties::KeyLocality::Close,
+        | ir::NodeAccessPlan::RangeIndex { .. }
+        | ir::NodeAccessPlan::OrderedRange { .. } => properties::KeyLocality::Close,
         ir::NodeAccessPlan::Empty
         | ir::NodeAccessPlan::FromParam { .. }
         | ir::NodeAccessPlan::FromVar { .. }
@@ -31,7 +32,8 @@ pub(super) fn access_key_locality_from_edge_access(
     match plan {
         ir::EdgeAccessPlan::LabelScan { .. }
         | ir::EdgeAccessPlan::EqualityIndex { .. }
-        | ir::EdgeAccessPlan::RangeIndex { .. } => properties::KeyLocality::Close,
+        | ir::EdgeAccessPlan::RangeIndex { .. }
+        | ir::EdgeAccessPlan::OrderedRange { .. } => properties::KeyLocality::Close,
         ir::EdgeAccessPlan::Empty
         | ir::EdgeAccessPlan::FromParam { .. }
         | ir::EdgeAccessPlan::FromVar { .. }
