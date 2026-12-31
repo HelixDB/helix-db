@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
+import pickle
 import unittest
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
@@ -804,6 +806,14 @@ class DslAstTests(unittest.TestCase):
                 }
             },
         )
+
+    def test_query_error_survives_pickling_and_copying(self) -> None:
+        error = QueryError.invalid_datetime("at", 253_402_300_800_000)
+
+        for restored in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+            self.assertIsInstance(restored, QueryError)
+            self.assertEqual(str(restored), str(error))
+            self.assertEqual(vars(restored), vars(error))
 
     def test_row_binding_projection_ast_shape(self) -> None:
         traversal = (

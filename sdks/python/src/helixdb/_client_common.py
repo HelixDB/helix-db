@@ -148,6 +148,9 @@ class HelixError(Exception):
         self.retryable = retryable
         self.__cause__ = cause
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        return type(self), (self.kind, *self.args), self.__dict__
+
     @classmethod
     def network(cls, message: str, *, cause: BaseException | None = None) -> "HelixError":
         return cls(

@@ -144,6 +144,9 @@ class QueryError(ValueError):
         self.path = path
         self.millis = millis
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        return type(self), (self.kind, *self.args), self.__dict__
+
     @classmethod
     def serialize(cls, message: str) -> "QueryError":
         return cls("Serialize", f"json serialization error: {message}")
