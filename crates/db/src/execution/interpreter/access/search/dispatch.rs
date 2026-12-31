@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use helix_planner::ir;
+use helix_planner::{catalog, ir};
 
 use super::limits::SearchReadLimit;
 use super::tenant::{validate_text_search_tenant, validate_vector_search_tenant};
@@ -127,9 +127,11 @@ impl<'db> ExecutionContext<'db> {
         // before pending overlays shrink the physical candidate set, so pending
         // work never lifts it. See `effective_restricted_vector_search_limit`.
         let (k, candidates) = match scope {
-            VectorSearchScope::Unrestricted(limit) => {
-                (self.effective_search_limit(limit).await?, None)
-            }
+            VectorSearchScope::Unrestricted(limit) => (
+                self.effective_search_limit(catalog::SearchIndexKind::Vector, limit)
+                    .await?,
+                None,
+            ),
             VectorSearchScope::Restricted(read) => {
                 let k = self
                     .effective_restricted_vector_search_limit(read.limit)
@@ -234,7 +236,9 @@ impl<'db> ExecutionContext<'db> {
         let tenant_value = self.search_tenant_value(&access.index.tenant).await?;
         validate_text_search_tenant(&definition, &access.index.tenant, tenant_value.as_ref())?;
         let query = self.search_query_text(access.query_text).await?;
-        let k = self.effective_search_limit(limit).await?;
+        let k = self
+            .effective_search_limit(catalog::SearchIndexKind::Text, limit)
+            .await?;
 
         let generation = self
             .managed_text_generation(&definition, tenant_value.as_ref())

@@ -1,6 +1,6 @@
 //! Search query input and limit evaluation contracts.
 
-use helix_planner::ir;
+use helix_planner::{error, ir};
 
 use super::tenant::search_eval_row;
 use super::*;
@@ -50,31 +50,21 @@ impl<'db> ExecutionContext<'db> {
     }
 
     /// A search count: a literal as written, or an expression evaluated
-    /// once, which must be a positive `i64`.
+    /// once, which must be a positive `i64`. `invalid` turns any other value
+    /// into the error planning gives a literal one.
     pub(in crate::execution::interpreter::access) async fn search_limit(
         &self,
         limit: &ir::SearchLimitPlan,
+        invalid: impl FnOnce(ir::SearchLimitPlanError) -> error::PlannerError,
     ) -> Result<std::num::NonZeroUsize> {
         match limit {
             ir::SearchLimitPlan::Literal(limit) => Ok(*limit),
             ir::SearchLimitPlan::Expr(expr) => {
                 let value = self
                     .eval_expr_plan(&search_eval_row(), expr.expression_plan())
-                    .await?
-                    .as_i64()
-                    .ok_or_else(|| {
-                        HelixDbError::Query(
-                            "search limit expression must evaluate to an i64".to_string(),
-                        )
-                    })?;
-                usize::try_from(value)
-                    .ok()
-                    .and_then(std::num::NonZeroUsize::new)
-                    .ok_or_else(|| {
-                        HelixDbError::Query(format!(
-                            "search limit expression returned non-positive value {value}"
-                        ))
-                    })
+                    .await?;
+                ir::SearchLimitPlan::count(value.as_i64())
+                    .map_err(|error| HelixDbError::Planner(invalid(error)))
             }
         }
     }
@@ -151,6 +141,7 @@ pub(in crate::execution::interpreter::access) fn validate_query_vector(
 mod tests {
     use helix_ast::expr::Expr;
     use helix_ast::value::PropertyValue;
+    use helix_planner::catalog;
     use helix_planner::context::ParamBindings;
 
     use super::super::super::super::test_support;
@@ -212,7 +203,8 @@ mod tests {
                 .with_value(test_support::name("text_number"), 7_i64)
                 .with_value(test_support::name("text_empty"), String::new())
                 .with_value(test_support::name("limit_bool"), true)
-                .with_value(test_support::name("limit_zero"), 0_i64),
+                .with_value(test_support::name("limit_zero"), 0_i64)
+                .with_value(test_support::name("limit_negative"), -1_i64),
         );
 
         let vector = ir::VectorQueryInputPlan::Expr(
@@ -230,7 +222,17 @@ mod tests {
 
         let limit =
             ir::SearchLimitPlan::Expr(ir::SearchLimitExprPlan::new(Expr::param("limit")).unwrap());
-        assert_eq!(context.search_limit(&limit).await.unwrap().get(), 7);
+        let vector_count = |error| {
+            error::PlannerError::search_result_count(catalog::SearchIndexKind::Vector, error)
+        };
+        assert_eq!(
+            context
+                .search_limit(&limit, vector_count)
+                .await
+                .unwrap()
+                .get(),
+            7
+        );
 
         let text_number = ir::TextQueryInputPlan::Expr(
             ir::SearchQueryExprPlan::new(Expr::param("text_number")).unwrap(),
@@ -248,20 +250,41 @@ mod tests {
             Err(HelixDbError::Query(message)) if message.contains("must not be empty")
         ));
 
-        let limit_bool = ir::SearchLimitPlan::Expr(
-            ir::SearchLimitExprPlan::new(Expr::param("limit_bool")).unwrap(),
+        // A count that is not a positive integer fails as a literal one does
+        // at planning.
+        let not_an_integer = || error::PlannerError::InvalidSearchResultCountExpression {
+            kind: catalog::SearchIndexKind::Vector,
+            expected: ir::SearchLimitExpected::PositiveInteger,
+        };
+        for (parameter, expected) in [
+            ("limit_bool", not_an_integer()),
+            ("limit_negative", not_an_integer()),
+            (
+                "limit_zero",
+                error::PlannerError::InvalidSearchResultCount {
+                    kind: catalog::SearchIndexKind::Vector,
+                    actual: 0,
+                },
+            ),
+        ] {
+            let limit = ir::SearchLimitPlan::Expr(
+                ir::SearchLimitExprPlan::new(Expr::param(parameter)).unwrap(),
+            );
+            let error = context
+                .search_limit(&limit, vector_count)
+                .await
+                .expect_err(parameter);
+            assert!(
+                matches!(&error, HelixDbError::Planner(actual) if *actual == expected),
+                "{parameter}: {error:?}"
+            );
+        }
+        let limit_unbound = ir::SearchLimitPlan::Expr(
+            ir::SearchLimitExprPlan::new(Expr::param("unbound")).unwrap(),
         );
         assert!(matches!(
-            context.search_limit(&limit_bool).await,
-            Err(HelixDbError::Query(message)) if message.contains("must evaluate to an i64")
-        ));
-
-        let limit_zero = ir::SearchLimitPlan::Expr(
-            ir::SearchLimitExprPlan::new(Expr::param("limit_zero")).unwrap(),
-        );
-        assert!(matches!(
-            context.search_limit(&limit_zero).await,
-            Err(HelixDbError::Query(message)) if message.contains("non-positive value 0")
+            context.search_limit(&limit_unbound, vector_count).await,
+            Err(HelixDbError::UnboundParameter { used_as: crate::error::ParameterUse::Value, name }) if name == "unbound"
         ));
 
         // An expression that cannot be evaluated fails the query input with

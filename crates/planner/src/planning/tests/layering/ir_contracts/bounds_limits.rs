@@ -165,7 +165,7 @@ fn search_limit_plan_requires_positive_literals_or_valid_expressions() {
     assert_eq!(serde_json::to_string(&literal).unwrap(), r#"{"literal":4}"#);
     assert_eq!(
         SearchLimitPlan::new(StreamBound::Literal(0)).unwrap_err(),
-        SearchLimitPlanError::NonPositiveLiteral { actual: 0 }
+        SearchLimitPlanError::NonPositiveCount { actual: 0 }
     );
     assert_eq!(
         SearchLimitPlan::new(StreamBound::expr(Expr::val(4))).unwrap(),
@@ -173,17 +173,17 @@ fn search_limit_plan_requires_positive_literals_or_valid_expressions() {
     );
     assert_eq!(
         SearchLimitPlan::new(StreamBound::expr(Expr::val(0))).unwrap_err(),
-        SearchLimitPlanError::NonPositiveLiteral { actual: 0 }
+        SearchLimitPlanError::NonPositiveCount { actual: 0 }
     );
     assert_eq!(
         SearchLimitPlan::new(StreamBound::expr(Expr::val(-1))).unwrap_err(),
-        SearchLimitPlanError::StaticLiteral {
+        SearchLimitPlanError::UnexpectedValue {
             expected: SearchLimitExpected::PositiveInteger
         }
     );
     assert_eq!(
         SearchLimitPlan::new(StreamBound::expr(Expr::val("nope"))).unwrap_err(),
-        SearchLimitPlanError::StaticLiteral {
+        SearchLimitPlanError::UnexpectedValue {
             expected: SearchLimitExpected::PositiveInteger
         }
     );

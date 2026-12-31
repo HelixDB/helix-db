@@ -484,9 +484,11 @@ pub enum HybridSearchPlanError {
         /// [`ir::MAX_SEARCH_RESULT_COUNT`]; when read, each is its value.
         arms: usize,
     },
-    /// The literal `limit` is zero.
+    /// The `limit` is zero: a literal at planning, or a parameter when the
+    /// interpreter reads it.
     NonPositiveLimit,
-    /// A static `limit` expression is not a positive integer.
+    /// The `limit` is negative or not an integer: a constant at planning, or a
+    /// parameter when the interpreter reads it.
     LimitExpression {
         /// Expected limit shape.
         expected: ir::SearchLimitExpected,

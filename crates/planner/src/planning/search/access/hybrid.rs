@@ -227,17 +227,8 @@ fn hybrid_search_plan(
     text: ir::HybridTextArmPlan,
     step: HybridSearchAst<'_>,
 ) -> Result<ir::HybridSearchPlan, error::PlannerError> {
-    let limit = ir::SearchLimitPlan::new(step.limit.clone()).map_err(|err| match err {
-        ir::SearchLimitPlanError::NonPositiveLiteral { .. } => {
-            error::PlannerError::InvalidHybridSearch(ir::HybridSearchPlanError::NonPositiveLimit)
-        }
-        ir::SearchLimitPlanError::StaticLiteral { expected } => {
-            error::PlannerError::InvalidHybridSearch(ir::HybridSearchPlanError::LimitExpression {
-                expected,
-            })
-        }
-        ir::SearchLimitPlanError::Expression(err) => err.into(),
-    })?;
+    let limit = ir::SearchLimitPlan::new(step.limit.clone())
+        .map_err(error::PlannerError::hybrid_search_limit)?;
     ir::HybridSearchPlan::new(label, vector, text, step.rrf_k, limit)
         .map_err(error::PlannerError::InvalidHybridSearch)
 }

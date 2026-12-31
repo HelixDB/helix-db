@@ -860,6 +860,22 @@ class GrepPattern:
         )
 
 
+QueryVectorInput: TypeAlias = "PropertyInput | Expr | ParamRef | PropertyValue | Sequence[float]"
+"""A query vector: a request parameter, an expression, or a literal.
+
+A literal list or tuple of numbers is sent as an f32 array, the only literal vector
+the server accepts.
+"""
+
+
+def _query_vector_input(query_vector: QueryVectorInput) -> PropertyInput:
+    return PropertyInput.from_value(
+        PropertyValue.f32_array(query_vector)
+        if isinstance(query_vector, (list, tuple))
+        else query_vector  # type: ignore[arg-type]
+    )
+
+
 _DEFAULT_RRF_K = 60
 """The default reciprocal rank fusion constant ``c`` in ``1 / (c + rank)``."""
 
@@ -889,20 +905,11 @@ class HybridVectorArm:
     def with_(
         cls,
         property: str,
-        query_vector: "PropertyInput | Expr | ParamRef | PropertyValue | Sequence[float]",
+        query_vector: QueryVectorInput,
         k: "StreamBound | Expr | ParamRef | int",
     ) -> "HybridVectorArm":
-        """An arm whose query vector and ``k`` may be request parameters or expressions.
-
-        A literal list or tuple of numbers is sent as an f32 array, the only literal
-        vector the server accepts.
-        """
-        vector = (
-            PropertyInput.value(PropertyValue.f32_array(query_vector))
-            if isinstance(query_vector, (list, tuple))
-            else PropertyInput.from_value(query_vector)
-        )
-        return cls(property, vector, StreamBound.from_value(k))
+        """An arm whose query vector and ``k`` may be request parameters or expressions."""
+        return cls(property, _query_vector_input(query_vector), StreamBound.from_value(k))
 
     def to_json(self) -> JsonValue:
         return {"property": self.property, "query_vector": self.query_vector, "k": self.k}
@@ -2937,7 +2944,7 @@ class Traversal:
         self,
         label: str,
         property: str,
-        query_vector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+        query_vector: QueryVectorInput,
         k: StreamBound | Expr | ParamRef | int,
         tenant_value: PropertyInput | Expr | ParamRef | PropertyValueInput | None = None,
     ) -> "Traversal":
@@ -2945,7 +2952,7 @@ class Traversal:
             Step.vector_search_nodes(
                 label,
                 property,
-                PropertyInput.from_value(query_vector),
+                _query_vector_input(query_vector),
                 StreamBound.from_value(k),
                 None if tenant_value is None else PropertyInput.from_value(tenant_value),
             ),
@@ -3001,7 +3008,7 @@ class Traversal:
         self,
         label: str,
         property: str,
-        query_vector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+        query_vector: QueryVectorInput,
         k: StreamBound | Expr | ParamRef | int,
         tenant_value: PropertyInput | Expr | ParamRef | PropertyValueInput | None = None,
     ) -> "Traversal":
@@ -3009,7 +3016,7 @@ class Traversal:
             Step.vector_search_edges(
                 label,
                 property,
-                PropertyInput.from_value(query_vector),
+                _query_vector_input(query_vector),
                 StreamBound.from_value(k),
                 None if tenant_value is None else PropertyInput.from_value(tenant_value),
             ),
@@ -3036,7 +3043,7 @@ class Traversal:
         self,
         label: str,
         property: str,
-        query_vector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+        query_vector: QueryVectorInput,
         k: StreamBound | Expr | ParamRef | int,
         tenant_value: PropertyInput | Expr | ParamRef | PropertyValueInput | None = None,
     ) -> "Traversal":
@@ -3050,7 +3057,7 @@ class Traversal:
             step(
                 label,
                 property,
-                PropertyInput.from_value(query_vector),
+                _query_vector_input(query_vector),
                 StreamBound.from_value(k),
                 None if tenant_value is None else PropertyInput.from_value(tenant_value),
             )

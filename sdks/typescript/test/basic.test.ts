@@ -337,6 +337,35 @@ assert.deepEqual(parsed(vector).entries[0].query.root.project.input.vector_searc
   k: { literal: 5 },
 });
 
+// The `With` forms send a literal vector as the plain forms do: an f32 array,
+// whatever its numbers look like. A typed value or a parameter is sent as given.
+for (const literal of [
+  [1, 0, 0],
+  [1.5, 0.5, 0],
+]) {
+  const nodes = g().nWithLabel("Doc");
+  const edges = g().eWithLabel("LINKS_TO");
+  for (const [runtime, plain] of [
+    [g().vectorSearchNodesWith("Doc", "embedding", literal, 5), g().vectorSearchNodes("Doc", "embedding", literal, 5)],
+    [g().vectorSearchEdgesWith("LINKS_TO", "embedding", literal, 5), g().vectorSearchEdges("LINKS_TO", "embedding", literal, 5)],
+    [nodes.vectorSearchWith("Doc", "embedding", literal, 5), nodes.vectorSearch("Doc", "embedding", literal, 5)],
+    [edges.vectorSearchWith("LINKS_TO", "embedding", literal, 5), edges.vectorSearch("LINKS_TO", "embedding", literal, 5)],
+  ]) {
+    assert.equal(stringifyJson(runtime.intoAst()), stringifyJson(plain.intoAst()));
+    assert.ok(stringifyJson(runtime.intoAst()).includes(`"query_vector":{"value":{"f32_array":[${literal.join(",")}]}}`));
+  }
+}
+for (const [input, sent] of [
+  [PropertyValue.f32Array([1, 0]), { value: { f32_array: [1, 0] } }],
+  [PropertyInput.param("v"), { expr: { param: "v" } }],
+  [Expr.param("v"), { expr: { param: "v" } }],
+] as const) {
+  assert.deepEqual(
+    parsed(g().vectorSearchNodesWith("Doc", "embedding", input, Expr.param("k")).intoAst()).vector_search_nodes.query_vector,
+    sent,
+  );
+}
+
 const restrictedVector = readBatch().varAs("hits", g().nWithLabel("Doc").vectorSearch("Doc", "embedding", [1, 0, 0], 5));
 assert.deepEqual(parsed(restrictedVector).entries[0].query.root.vector_search_nodes_within, {
   input: {

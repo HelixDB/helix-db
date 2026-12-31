@@ -50,7 +50,7 @@ pub enum QueryErrorCode {
     /// A search result count is zero, a hybrid arm `k` is above 800, or a
     /// hybrid limit exceeds its arms' counts summed.
     InvalidSearchResultCount,
-    /// A search result-count expression has the wrong shape.
+    /// A search result count is negative or not an integer.
     InvalidSearchResultCountExpression,
     /// A search query input has the wrong shape.
     InvalidSearchInput,

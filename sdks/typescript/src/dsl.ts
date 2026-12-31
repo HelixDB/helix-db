@@ -754,6 +754,15 @@ export class GrepPattern implements Encodable {
   }
 }
 
+/**
+ * A query vector: a request parameter, an expression, or a literal. A literal
+ * `number[]` is sent as an f32 array, the only literal vector the server accepts.
+ */
+export type QueryVectorInput = PropertyInput | Expr | ParamRef | PropertyValue | number[];
+
+const queryVectorInput = (queryVector: QueryVectorInput): PropertyInput =>
+  PropertyInput.from(Array.isArray(queryVector) ? PropertyValue.f32Array(queryVector) : queryVector);
+
 /** The default RRF constant `c` in `1 / (c + rank)`. */
 const DEFAULT_RRF_K = 60;
 
@@ -772,17 +781,9 @@ export class HybridVectorArm implements Encodable {
   static of(property: string, queryVector: number[], k: number): HybridVectorArm {
     return new HybridVectorArm(property, PropertyInput.value(PropertyValue.f32Array(queryVector)), StreamBound.from(k));
   }
-  /**
-   * An arm whose query vector and `k` may be request parameters or expressions.
-   * A literal `number[]` is sent as an f32 array, the only literal vector the server accepts.
-   */
-  static with(
-    property: string,
-    queryVector: PropertyInput | Expr | ParamRef | PropertyValue | number[],
-    k: StreamBound | Expr | ParamRef | number | bigint,
-  ): HybridVectorArm {
-    const input = Array.isArray(queryVector) ? PropertyInput.value(PropertyValue.f32Array(queryVector)) : PropertyInput.from(queryVector);
-    return new HybridVectorArm(property, input, StreamBound.from(k));
+  /** An arm whose query vector and `k` may be request parameters or expressions. */
+  static with(property: string, queryVector: QueryVectorInput, k: StreamBound | Expr | ParamRef | number | bigint): HybridVectorArm {
+    return new HybridVectorArm(property, queryVectorInput(queryVector), StreamBound.from(k));
   }
   toJSON(): JsonValue {
     return { property: this.property, query_vector: this.queryVector, k: this.k };
@@ -2201,7 +2202,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   vectorSearchNodesWith(
     label: string,
     property: string,
-    queryVector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    queryVector: QueryVectorInput,
     k: StreamBound | Expr | ParamRef | number | bigint,
     tenantValue?: PropertyInput | Expr | ParamRef | PropertyValueInput | null,
   ): Traversal<"nodes", M> {
@@ -2209,7 +2210,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
       Step.vectorSearchNodes(
         label,
         property,
-        PropertyInput.from(queryVector as never),
+        queryVectorInput(queryVector),
         StreamBound.from(k),
         tenantValue == null ? null : PropertyInput.from(tenantValue as never),
       ),
@@ -2263,7 +2264,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   vectorSearchEdgesWith(
     label: string,
     property: string,
-    queryVector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    queryVector: QueryVectorInput,
     k: StreamBound | Expr | ParamRef | number | bigint,
     tenantValue?: PropertyInput | Expr | ParamRef | PropertyValueInput | null,
   ): Traversal<"edges", M> {
@@ -2271,7 +2272,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
       Step.vectorSearchEdges(
         label,
         property,
-        PropertyInput.from(queryVector as never),
+        queryVectorInput(queryVector),
         StreamBound.from(k),
         tenantValue == null ? null : PropertyInput.from(tenantValue as never),
       ),
@@ -2301,7 +2302,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
     this: Traversal<T, M>,
     label: string,
     property: string,
-    queryVector: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    queryVector: QueryVectorInput,
     k: StreamBound | Expr | ParamRef | number | bigint,
     tenantValue?: PropertyInput | Expr | ParamRef | PropertyValueInput | null,
   ): Traversal<T, M> {
@@ -2310,14 +2311,14 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
         ? Step.vectorSearchNodesWithin(
             label,
             property,
-            PropertyInput.from(queryVector as never),
+            queryVectorInput(queryVector),
             StreamBound.from(k),
             tenantValue == null ? null : PropertyInput.from(tenantValue as never),
           )
         : Step.vectorSearchEdgesWithin(
             label,
             property,
-            PropertyInput.from(queryVector as never),
+            queryVectorInput(queryVector),
             StreamBound.from(k),
             tenantValue == null ? null : PropertyInput.from(tenantValue as never),
           );

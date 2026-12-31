@@ -4,11 +4,11 @@
 //! runs. A hybrid step returns exactly the reciprocal rank fusion of the
 //! vector and BM25 searches it names, as those searches answer in the same
 //! request: rows carry `$rrf_score`, plus `$distance` / `$score` from the arms
-//! that found them, in sorted key order. Counts that break the hybrid count
-//! rules fail with `invalid_search_result_count`, whether literal or bound
-//! through parameters; a parameter that is not a positive integer fails with
-//! `invalid_query` like the single searches. Tenant-scoped indexes created
-//! through DDL partition both arms, and results survive a disk reopen.
+//! that found them, in sorted key order. A count outside the hybrid count
+//! rules fails with `invalid_search_result_count`, and one that is negative or
+//! not an integer with `invalid_search_result_count_expression`, whether
+//! literal or bound through parameters. Tenant-scoped indexes created through
+//! DDL partition both arms, and results survive a disk reopen.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -557,10 +557,11 @@ async fn bindings_after_a_hybrid_step_project_its_scores() {
     db.close().await.expect("hybrid fixture closes");
 }
 
-/// The source and prefiltered forms share one validation contract: counts
-/// that break the hybrid count rules fail with `invalid_search_result_count`,
-/// whether literal (at planning) or bound through parameters (when read). A
-/// parameter that is not a positive integer fails with `invalid_query`.
+/// The source and prefiltered forms share one validation contract: a count
+/// outside the hybrid count rules fails with `invalid_search_result_count`,
+/// and one that is negative or not an integer with
+/// `invalid_search_result_count_expression`, whether literal (at planning) or
+/// bound through parameters (when read).
 #[tokio::test]
 async fn hybrid_counts_fail_with_the_search_result_count_codes() {
     let db = open_seeded("hybrid-count-errors", None).await;
@@ -681,8 +682,20 @@ async fn hybrid_counts_fail_with_the_search_result_count_codes() {
             (
                 "zero text k",
                 [int(4), int(0), int(1)],
-                QueryErrorCode::InvalidQuery,
-                "non-positive value 0",
+                QueryErrorCode::InvalidSearchResultCount,
+                "text search result count must be positive, got 0",
+            ),
+            (
+                "negative vector k",
+                [int(-1), int(4), int(1)],
+                QueryErrorCode::InvalidSearchResultCountExpression,
+                "vector search result count must be positive integer",
+            ),
+            (
+                "zero limit",
+                [int(4), int(5), int(0)],
+                QueryErrorCode::InvalidSearchResultCount,
+                "hybrid search limit must be positive, got 0",
             ),
             (
                 "limit above the arms",
@@ -693,8 +706,8 @@ async fn hybrid_counts_fail_with_the_search_result_count_codes() {
             (
                 "string limit",
                 [int(4), int(5), QueryValue::String("5".to_owned())],
-                QueryErrorCode::InvalidQuery,
-                "must evaluate to an i64",
+                QueryErrorCode::InvalidSearchResultCountExpression,
+                "hybrid search limit must be positive integer",
             ),
         ] {
             let [vk, tk, limit] = params;

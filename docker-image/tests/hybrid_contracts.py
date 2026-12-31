@@ -291,7 +291,7 @@ def check(client, model, phase):
 
 
 def check_rejections(client):
-    """Count rules fail with 400 whether literal or bound; a parameter k of 0 is 500."""
+    """Count rules fail with 400 whether literal or bound, for hybrid and single searches."""
     query_vector, query_text = QUERIES[0]
     rejected = [
         ({"h": G().hybrid_search_nodes("Doc", VECTOR.of("embedding", query_vector, 801),
@@ -308,11 +308,23 @@ def check_rejections(client):
         ({"h": G().hybrid_search_nodes("Doc", VECTOR.of("embedding", query_vector, 5),
                                        TEXT.of("body", query_text, 5), dsl.Expr.param("limit"))},
          {"limit": 11}, 400, "invalid_search_result_count"),
-        ({"h": G().hybrid_search_nodes(
-            "Doc", VECTOR.with_("embedding", dsl.PropertyInput.value(
-                dsl.PropertyValue.f32_array(query_vector)), dsl.Expr.param("k")),
-            TEXT.of("body", query_text, 5), 5)},
-         {"k": 0}, 500, "invalid_query"),
+        *(({"h": search}, {"k": k}, 400, code)
+          for search in (
+              G().hybrid_search_nodes(
+                  "Doc", VECTOR.with_("embedding", query_vector, dsl.Expr.param("k")),
+                  TEXT.of("body", query_text, 5), 5),
+              G().hybrid_search_nodes(
+                  "Doc", VECTOR.of("embedding", query_vector, 5),
+                  TEXT.of("body", query_text, 5), dsl.Expr.param("k")),
+              G().vector_search_nodes_with("Doc", "embedding", query_vector, dsl.Expr.param("k")),
+              G().n_with_label("Doc").vector_search_with(
+                  "Doc", "embedding", query_vector, dsl.Expr.param("k")),
+              G().text_search_nodes_with("Doc", "body", query_text, dsl.Expr.param("k")),
+              G().n_with_label("Doc").text_search_with(
+                  "Doc", "body", query_text, dsl.Expr.param("k")))
+          for k, code in ((0, "invalid_search_result_count"),
+                          (-1, "invalid_search_result_count_expression"),
+                          ("5", "invalid_search_result_count_expression"))),
     ]
     for traversals, parameters, status, code in rejected:
         try:

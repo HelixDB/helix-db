@@ -1390,6 +1390,49 @@ class HybridSearchTests(unittest.TestCase):
             '"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}',
         )
 
+    def test_vector_search_with_sends_literal_vectors_as_f32_arrays(self):
+        nodes = g().n_with_label("Doc")
+        edges = g().e_with_label("LINKS_TO")
+        for literal in ([1, 0], (1.5, 0.5)):
+            sent = (
+                '"query_vector":{"value":{"f32_array":['
+                + ",".join(str(float(value)) for value in literal)
+                + "]}}"
+            )
+            for runtime, plain in (
+                (
+                    g().vector_search_nodes_with("Doc", "embedding", literal, 5),
+                    g().vector_search_nodes("Doc", "embedding", literal, 5),
+                ),
+                (
+                    g().vector_search_edges_with("LINKS_TO", "embedding", literal, 5),
+                    g().vector_search_edges("LINKS_TO", "embedding", literal, 5),
+                ),
+                (
+                    nodes.vector_search_with("Doc", "embedding", literal, 5),
+                    nodes.vector_search("Doc", "embedding", literal, 5),
+                ),
+                (
+                    edges.vector_search_with("LINKS_TO", "embedding", literal, 5),
+                    edges.vector_search("LINKS_TO", "embedding", literal, 5),
+                ),
+            ):
+                with self.subTest(literal=literal, search=stringify_json(plain.into_ast())):
+                    self.assertEqual(
+                        stringify_json(runtime.into_ast()), stringify_json(plain.into_ast())
+                    )
+                    self.assertIn(sent, stringify_json(runtime.into_ast()))
+        for given, sent in (
+            (PropertyValue.f32_array([1, 0]), {"value": {"f32_array": [1.0, 0.0]}}),
+            (PropertyInput.param("v"), {"expr": {"param": "v"}}),
+            (Expr.param("v"), {"expr": {"param": "v"}}),
+        ):
+            with self.subTest(given=given):
+                search = g().vector_search_nodes_with("Doc", "embedding", given, Expr.param("k"))
+                self.assertEqual(
+                    parsed(search.into_ast())["vector_search_nodes"]["query_vector"], sent
+                )
+
     def test_vector_arm_with_sends_literal_vectors_as_f32_arrays(self):
         for literal in ([1, 0], (1.5, 0.5)):
             with self.subTest(literal=literal):

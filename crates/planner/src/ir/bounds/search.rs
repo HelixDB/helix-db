@@ -45,14 +45,16 @@ impl std::fmt::Display for SearchLimitExpected {
 /// Invalid search-limit plan payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchLimitPlanError {
-    /// Literal result count was not positive.
-    NonPositiveLiteral {
-        /// Invalid literal value.
+    /// The result count is zero: a literal, or an expression's value when the
+    /// interpreter reads it.
+    NonPositiveCount {
+        /// Invalid value.
         actual: usize,
     },
-    /// Static expression result count was not a positive integer literal.
-    StaticLiteral {
-        /// Expected literal shape.
+    /// The result count is negative or not an integer: a constant expression,
+    /// or an expression's value when the interpreter reads it.
+    UnexpectedValue {
+        /// Expected value shape.
         expected: SearchLimitExpected,
     },
     /// Runtime expression failed expression validation.
@@ -149,11 +151,11 @@ impl<'de> Deserialize<'de> for SearchLimitExprPlan {
 ///
 /// assert!(matches!(
 ///     SearchLimitPlan::new(StreamBound::Literal(0)),
-///     Err(SearchLimitPlanError::NonPositiveLiteral { actual: 0 })
+///     Err(SearchLimitPlanError::NonPositiveCount { actual: 0 })
 /// ));
 /// assert!(matches!(
 ///     SearchLimitPlan::new(StreamBound::expr(Expr::val("nope"))),
-///     Err(SearchLimitPlanError::StaticLiteral { expected: SearchLimitExpected::PositiveInteger })
+///     Err(SearchLimitPlanError::UnexpectedValue { expected: SearchLimitExpected::PositiveInteger })
 /// ));
 /// assert!(SearchLimitPlan::new(StreamBound::expr(Expr::param("limit"))).is_ok());
 /// ```
@@ -172,23 +174,16 @@ impl SearchLimitPlan {
         match bound {
             StreamBound::Literal(value) => NonZeroUsize::new(value)
                 .map(Self::Literal)
-                .ok_or(SearchLimitPlanError::NonPositiveLiteral { actual: value }),
+                .ok_or(SearchLimitPlanError::NonPositiveCount { actual: value }),
             StreamBound::Expr(Expr::Constant(PropertyValue::I64(value))) => {
-                match usize::try_from(value) {
-                    Ok(value) => NonZeroUsize::new(value)
-                        .map(Self::Literal)
-                        .ok_or(SearchLimitPlanError::NonPositiveLiteral { actual: value }),
-                    Err(_) => Err(SearchLimitPlanError::StaticLiteral {
-                        expected: SearchLimitExpected::PositiveInteger,
-                    }),
-                }
+                Self::count(Some(value)).map(Self::Literal)
             }
             StreamBound::Expr(expr) => {
                 SearchLimitExprPlan::new(expr)
                     .map(Self::Expr)
                     .map_err(|err| match err {
                         SearchLimitExprPlanError::StaticLiteral { expected } => {
-                            SearchLimitPlanError::StaticLiteral { expected }
+                            SearchLimitPlanError::UnexpectedValue { expected }
                         }
                         SearchLimitExprPlanError::Expression(err) => {
                             SearchLimitPlanError::Expression(err)
@@ -196,6 +191,33 @@ impl SearchLimitPlan {
                     })
             }
         }
+    }
+
+    /// Check an expression's value as a result count, `None` being a value
+    /// that is not an `i64`. Planning checks a constant with it and the
+    /// interpreter a parameter, so both fail alike.
+    ///
+    /// ```
+    /// use helix_planner::ir::{SearchLimitExpected, SearchLimitPlan, SearchLimitPlanError};
+    ///
+    /// assert_eq!(SearchLimitPlan::count(Some(7)).unwrap().get(), 7);
+    /// assert_eq!(
+    ///     SearchLimitPlan::count(Some(0)),
+    ///     Err(SearchLimitPlanError::NonPositiveCount { actual: 0 })
+    /// );
+    /// let unexpected = SearchLimitPlanError::UnexpectedValue {
+    ///     expected: SearchLimitExpected::PositiveInteger,
+    /// };
+    /// assert_eq!(SearchLimitPlan::count(Some(-1)), Err(unexpected.clone()));
+    /// assert_eq!(SearchLimitPlan::count(None), Err(unexpected));
+    /// ```
+    pub fn count(value: Option<i64>) -> Result<NonZeroUsize, SearchLimitPlanError> {
+        let Some(value) = value.and_then(|value| usize::try_from(value).ok()) else {
+            return Err(SearchLimitPlanError::UnexpectedValue {
+                expected: SearchLimitExpected::PositiveInteger,
+            });
+        };
+        NonZeroUsize::new(value).ok_or(SearchLimitPlanError::NonPositiveCount { actual: value })
     }
 }
 

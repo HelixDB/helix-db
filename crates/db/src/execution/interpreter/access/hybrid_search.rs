@@ -8,7 +8,9 @@
 //!   the sum of both `k`s; a value bound through a parameter that breaks either
 //!   rule fails with the same [`error::PlannerError::InvalidHybridSearch`] a
 //!   literal gets (`invalid_search_result_count`, HTTP 400). A parameter that
-//!   is not a positive integer fails like the single searches. Nothing is
+//!   is zero, negative or not an integer also fails as its literal does:
+//!   `invalid_search_result_count` for zero, and
+//!   `invalid_search_result_count_expression` for the rest. Nothing is
 //!   clamped.
 //! - **Demand isolation.** Each arm ranks exactly its own `k` results; the
 //!   downstream demand and `limit` only truncate the fused list, so a later
@@ -232,7 +234,10 @@ impl ExecutionContext<'_> {
             self.hybrid_arm_k(text).await?,
         ];
         let arms = arm_ks.iter().map(|k| k.get()).sum::<usize>();
-        let limit = self.search_limit(plan.limit()).await?.get();
+        let limit = self
+            .search_limit(plan.limit(), error::PlannerError::hybrid_search_limit)
+            .await?
+            .get();
         if limit > arms {
             return Err(HelixDbError::Planner(
                 error::PlannerError::InvalidHybridSearch(
@@ -244,7 +249,11 @@ impl ExecutionContext<'_> {
     }
 
     async fn hybrid_arm_k(&self, arm: ir::RankArmRef<'_>) -> Result<NonZeroUsize> {
-        let k = self.search_limit(arm.k()).await?;
+        let k = self
+            .search_limit(arm.k(), |error| {
+                error::PlannerError::search_result_count(arm.kind(), error)
+            })
+            .await?;
         if k.get() > ir::MAX_SEARCH_RESULT_COUNT {
             return Err(HelixDbError::Planner(
                 error::PlannerError::InvalidHybridSearch(

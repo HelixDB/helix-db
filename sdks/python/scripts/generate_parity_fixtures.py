@@ -828,21 +828,21 @@ def remaining_read_contract() -> Fixture:
         .var_as(
             "vector_edges",
             g()
-            .vector_search_edges("FOLLOWS", "embedding", [1.0, 0.0], 5)
+            .vector_search_edges_with("FOLLOWS", "embedding", [1.0, 0.0], 5)
             .edge_properties(),
         )
         .var_as(
             "vector_nodes_within",
             g()
             .n_with_label("ParityUser")
-            .vector_search("ParityUser", "embedding", [1.0, 0.0, 0.0], 5),
+            .vector_search_with("ParityUser", "embedding", [1.0, 0.0, 0.0], 5),
         )
         .var_as(
             "vector_edges_within",
             g()
             .e(EdgeRef.all())
             .has_label("FOLLOWS")
-            .vector_search("FOLLOWS", "embedding", [1.0, 0.0], 5),
+            .vector_search_with("FOLLOWS", "embedding", [1.0, 0.0], 5),
         )
         .var_as(
             "text_edges",
