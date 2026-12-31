@@ -47,15 +47,8 @@ pub(super) fn search_limit(
     kind: catalog::SearchIndexKind,
     k: &StreamBound,
 ) -> Result<ir::SearchLimitPlan, error::PlannerError> {
-    ir::SearchLimitPlan::new(k.clone()).map_err(|err| match err {
-        ir::SearchLimitPlanError::NonPositiveLiteral { actual } => {
-            error::PlannerError::InvalidSearchResultCount { kind, actual }
-        }
-        ir::SearchLimitPlanError::StaticLiteral { expected } => {
-            error::PlannerError::InvalidSearchResultCountExpression { kind, expected }
-        }
-        ir::SearchLimitPlanError::Expression(err) => err.into(),
-    })
+    ir::SearchLimitPlan::new(k.clone())
+        .map_err(|err| error::PlannerError::search_result_count(kind, err))
 }
 
 #[cfg(test)]

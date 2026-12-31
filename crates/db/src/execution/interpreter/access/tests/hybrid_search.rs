@@ -1227,39 +1227,47 @@ async fn parameter_bounds_are_checked_when_read() {
     let error = query_hits(&db, skipped, strong, &[("vk", int(0)), ("tk", int(4))])
         .await
         .expect_err("a zero k past the window");
-    assert!(matches!(error, HelixDbError::Query(_)), "{error:?}");
+    let zero_k = |kind| PlannerError::InvalidSearchResultCount { kind, actual: 0 };
+    assert!(
+        matches!(
+            &error,
+            HelixDbError::Planner(actual)
+                if *actual == zero_k(catalog::SearchIndexKind::Vector)
+        ),
+        "{error:?}"
+    );
 
-    // Breaking a hybrid count rule fails with the typed error a literal gets;
-    // a value that is not a positive integer fails like the single searches.
-    let vk_801 = ir::HybridSearchPlanError::ArmCountExceeded {
+    // Breaking a count rule fails with the typed error a literal gets.
+    let hybrid = PlannerError::InvalidHybridSearch;
+    let vk_801 = hybrid(ir::HybridSearchPlanError::ArmCountExceeded {
         kind: catalog::SearchIndexKind::Vector,
         actual: 801,
-    };
-    let tk_801 = ir::HybridSearchPlanError::ArmCountExceeded {
+    });
+    let tk_801 = hybrid(ir::HybridSearchPlanError::ArmCountExceeded {
         kind: catalog::SearchIndexKind::Text,
         actual: 801,
-    };
-    let limit_8 = ir::HybridSearchPlanError::LimitExceedsArms { limit: 8, arms: 7 };
-    for (shape, params, hybrid) in [
+    });
+    let limit_8 = hybrid(ir::HybridSearchPlanError::LimitExceedsArms { limit: 8, arms: 7 });
+    for (shape, params, expected) in [
         (
             "vector k above 800",
             [("vk", int(801)), ("tk", int(4)), ("limit", int(5))],
-            Some(&vk_801),
+            vk_801,
         ),
         (
             "text k above 800",
             [("vk", int(3)), ("tk", int(801)), ("limit", int(5))],
-            Some(&tk_801),
+            tk_801,
         ),
         (
             "zero k",
             [("vk", int(0)), ("tk", int(4)), ("limit", int(1))],
-            None,
+            zero_k(catalog::SearchIndexKind::Vector),
         ),
         (
             "limit above the arms",
             [("vk", int(3)), ("tk", int(4)), ("limit", int(8))],
-            Some(&limit_8),
+            limit_8,
         ),
         (
             "non-integer limit",
@@ -1268,26 +1276,30 @@ async fn parameter_bounds_are_checked_when_read() {
                 ("tk", int(4)),
                 ("limit", query::QueryValue::String("5".into())),
             ],
-            None,
+            hybrid(ir::HybridSearchPlanError::LimitExpression {
+                expected: ir::SearchLimitExpected::PositiveInteger,
+            }),
+        ),
+        (
+            "negative limit",
+            [("vk", int(3)), ("tk", int(4)), ("limit", int(-1))],
+            hybrid(ir::HybridSearchPlanError::LimitExpression {
+                expected: ir::SearchLimitExpected::PositiveInteger,
+            }),
+        ),
+        (
+            "zero limit",
+            [("vk", int(3)), ("tk", int(4)), ("limit", int(0))],
+            hybrid(ir::HybridSearchPlanError::NonPositiveLimit),
         ),
     ] {
         let error = query_hits(&db, search(), strong, &params)
             .await
             .expect_err(shape);
-        match hybrid {
-            Some(expected) => assert!(
-                matches!(
-                    &error,
-                    HelixDbError::Planner(PlannerError::InvalidHybridSearch(actual))
-                        if actual == expected
-                ),
-                "{shape}: {error:?}"
-            ),
-            None => assert!(
-                matches!(error, HelixDbError::Query(_)),
-                "{shape}: {error:?}"
-            ),
-        }
+        assert!(
+            matches!(&error, HelixDbError::Planner(actual) if *actual == expected),
+            "{shape}: {error:?}"
+        );
     }
     let error = query_hits(&db, search(), strong, &[("vk", int(3)), ("tk", int(4))])
         .await
@@ -1826,27 +1838,36 @@ async fn within_parameters_are_read_only_for_a_non_empty_input() {
     let error = query_hits(&db, skipped, strong, &[("vk", int(0)), ("tk", int(4))])
         .await
         .expect_err("a zero k past the window");
-    assert!(matches!(error, HelixDbError::Query(_)), "{error:?}");
-    let vk_801 = ir::HybridSearchPlanError::ArmCountExceeded {
+    let zero_k = |kind| PlannerError::InvalidSearchResultCount { kind, actual: 0 };
+    assert!(
+        matches!(
+            &error,
+            HelixDbError::Planner(actual)
+                if *actual == zero_k(catalog::SearchIndexKind::Vector)
+        ),
+        "{error:?}"
+    );
+    let hybrid = PlannerError::InvalidHybridSearch;
+    let vk_801 = hybrid(ir::HybridSearchPlanError::ArmCountExceeded {
         kind: catalog::SearchIndexKind::Vector,
         actual: 801,
-    };
-    let limit_8 = ir::HybridSearchPlanError::LimitExceedsArms { limit: 8, arms: 7 };
-    for (shape, params, hybrid) in [
+    });
+    let limit_8 = hybrid(ir::HybridSearchPlanError::LimitExceedsArms { limit: 8, arms: 7 });
+    for (shape, params, expected) in [
         (
             "vector k above 800",
             [("vk", int(801)), ("tk", int(4)), ("limit", int(5))],
-            Some(&vk_801),
+            vk_801,
         ),
         (
             "zero k",
             [("vk", int(3)), ("tk", int(0)), ("limit", int(1))],
-            None,
+            zero_k(catalog::SearchIndexKind::Text),
         ),
         (
             "limit above the arms",
             [("vk", int(3)), ("tk", int(4)), ("limit", int(8))],
-            Some(&limit_8),
+            limit_8,
         ),
         (
             "non-integer k",
@@ -1855,26 +1876,27 @@ async fn within_parameters_are_read_only_for_a_non_empty_input() {
                 ("tk", int(4)),
                 ("limit", int(5)),
             ],
-            None,
+            PlannerError::InvalidSearchResultCountExpression {
+                kind: catalog::SearchIndexKind::Vector,
+                expected: ir::SearchLimitExpected::PositiveInteger,
+            },
+        ),
+        (
+            "negative k",
+            [("vk", int(3)), ("tk", int(-1)), ("limit", int(1))],
+            PlannerError::InvalidSearchResultCountExpression {
+                kind: catalog::SearchIndexKind::Text,
+                expected: ir::SearchLimitExpected::PositiveInteger,
+            },
         ),
     ] {
         let error = query_hits(&db, search(docs()), strong, &params)
             .await
             .expect_err(shape);
-        match hybrid {
-            Some(expected) => assert!(
-                matches!(
-                    &error,
-                    HelixDbError::Planner(PlannerError::InvalidHybridSearch(actual))
-                        if actual == expected
-                ),
-                "{shape}: {error:?}"
-            ),
-            None => assert!(
-                matches!(error, HelixDbError::Query(_)),
-                "{shape}: {error:?}"
-            ),
-        }
+        assert!(
+            matches!(&error, HelixDbError::Planner(actual) if *actual == expected),
+            "{shape}: {error:?}"
+        );
     }
     let error = query_hits(
         &db,

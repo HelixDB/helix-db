@@ -1,6 +1,6 @@
 //! Search read-limit composition contracts.
 
-use helix_planner::{ir, properties};
+use helix_planner::{catalog, error, ir, properties};
 
 use super::*;
 
@@ -29,10 +29,15 @@ impl<'db> ExecutionContext<'db> {
     /// `access_limit` first, then applies `DEFAULT_MAX_SEARCH_RESULT_COUNT`.
     pub(in crate::execution::interpreter::access::search) async fn effective_search_limit(
         &self,
+        kind: catalog::SearchIndexKind,
         limit: SearchReadLimit<'_>,
     ) -> Result<usize> {
         Ok(limited_search_k(
-            self.search_limit(limit.search_limit).await?.get(),
+            self.search_limit(limit.search_limit, |error| {
+                error::PlannerError::search_result_count(kind, error)
+            })
+            .await?
+            .get(),
             limit.access_limit,
         ))
     }
@@ -58,7 +63,11 @@ impl<'db> ExecutionContext<'db> {
         limit: SearchReadLimit<'_>,
     ) -> Result<usize> {
         Ok(access_limited_k(
-            self.search_limit(limit.search_limit).await?.get(),
+            self.search_limit(limit.search_limit, |error| {
+                error::PlannerError::search_result_count(catalog::SearchIndexKind::Vector, error)
+            })
+            .await?
+            .get(),
             limit.access_limit,
         ))
     }
