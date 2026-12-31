@@ -35,7 +35,7 @@ source control, agent instruction files, or query payloads.
 | Human user | WorkOS OAuth | Cloud discovery and observability, plus query, customer administration, and Foundry tools allowed by current permissions, and `helix_feedback`. |
 | Service credential | Workspace-owned bearer token with explicit project grants | Query, customer administration, and Foundry tools allowed by those grants, and `helix_feedback`. No Cloud discovery or observability tools. |
 | Agent registration | WorkOS agent registration flow | `helix_get_started`, `helix_feedback`, and query tools allowed by registration scopes, restricted to the registration's sandbox tenant. No Cloud discovery, observability, administration, or Foundry tools. |
-| Foundry send token | `hx_ev_` bearer token for one Foundry API source | `helix_foundry_send_pieces` for that source only. See [API sources](/foundry/data/api-sources). |
+| Foundry API source key | `hx_ev_` bearer token for one Foundry API source | `helix_foundry_send_pieces` for that source only. See [API sources](/foundry/data/api-sources). |
 
 Use `https://mcp.helix-db.com/mcp` for every identity. The former separate query and admin
 MCP endpoints are retired. OAuth tokens must target the unified resource audience.
@@ -119,7 +119,7 @@ to list, read, and ask Foundry ontologies. Foundry changes use the same one-time
 through `helix_prepare_foundry_operation` and `helix_execute_foundry_operation`. See
 [Use Foundry from your agent](/foundry/agents/helix-mcp) for each tool and who can call it.
 
-Every identity except a Foundry send token gets `helix_feedback`, which reports a bug, a missing
+Every identity except a Foundry API source key gets `helix_feedback`, which reports a bug, a missing
 capability, or a confusing result to the Helix team: 20 an hour per caller, up to 4,096 bytes each.
 
 ## First query through MCP

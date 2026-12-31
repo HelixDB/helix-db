@@ -45,7 +45,7 @@ change a role, remove someone or manage pending invitations, use the
 | See connections, documents, ontologies, versions, loads, the plan and usage | ✓ | ✓ | ✓ |
 | Ask [Founder](/foundry/ask/founder), explore and read records | ✓ | ✓ | With **Query read** on the database's project, or what [their sources](/foundry/workspace/access) hold |
 | Add, sync, edit and delete connections | ✓ | ✓ | |
-| Create API sources, and make and revoke their send tokens | ✓ | ✓ | |
+| Create API sources, and make and revoke their API keys | ✓ | ✓ | |
 | Upload, move, rename and delete documents and sets | ✓ | ✓ | |
 | Arrange the Connectors explorer for the workspace | ✓ | ✓ | |
 | Create and delete ontologies | ✓ | ✓ | |
@@ -84,7 +84,7 @@ Owners and admins have **Query read** on every project.
 
 An agent you connect through the [Helix MCP](/foundry/agents/helix-mcp) acts with your
 role and rights: it can do only what the table allows you. Each change takes a prepare
-call and then an execute call, except sending pieces to an API source. You enter a
+call and then an execute call, except sending records to an API source. You enter a
 connection's credentials in Foundry, never through the agent. The agent can't invite
 people or change billing.
 

@@ -50,7 +50,7 @@ instead, start it from its
 | --- | --- |
 | **Workspace** | Your team's space, shared with Helix Cloud. It holds connections, documents, ontologies, members and the Foundry plan. |
 | **Connection** | A source Foundry reads, with its credential. Each **sync** copies its tables into a snapshot Foundry keeps, on the plan's schedule or when you ask. |
-| **API source** | A source your apps and agents send pieces of data to, over HTTP or the Helix MCP. |
+| **API source** | A source your own code pushes JSON records to, over HTTP or the Helix MCP. |
 | **Document** | A file of the workspace, such as a contract, kept in Connectors. A load reads text and PDFs for the names and facts they hold, and table files such as CSV as tables. |
 | **Document set** | A folder of documents. A version reads the sets its generation picked. |
 | **Ontology** | The types, links and rules that describe your data, bound to one Helix database. |
@@ -120,7 +120,7 @@ generation attempt has a spending cap of its own.
 
     Connect Claude Code, Codex or another agent through the Helix MCP.
 
-    Push pieces of data to an API source.
+    Push JSON records from your own code.
 
     Answer five business questions on your own data.
 
@@ -332,8 +332,8 @@ side.
 Press <kbd>⌘</kbd> <kbd>K</kbd> (<kbd>Ctrl</kbd> <kbd>K</kbd> on Windows and Linux), or
 select the search icon, to search pages, connections, synced tables, documents,
 ontologies, dashboards and workflows, open Founder, switch workspace or theme, and
-reopen what you opened recently. Owners and admins also get **Add data**, **New API
-source** and **Create an ontology** there. Restricted members, and a workspace still on
+reopen what you opened recently. Owners and admins also get **New connector**, **New
+API source** and **Create an ontology** there. Restricted members, and a workspace still on
 **Get started**, have no search.
 
 ## Account menu and theme
@@ -840,7 +840,7 @@ in full, and the test says so. PostHog syncs at most once a day on every plan (s
 
 You can also sync at any time: select **Sync now** on a connection's page, or **Sync**
 on its row in the explorer. A connection also syncs after you change its settings. An
-[API source](/foundry/data/api-sources) syncs about a minute after pieces arrive, on
+[API source](/foundry/data/api-sources) syncs about a minute after records arrive, on
 every plan; a large one waits longer between syncs (see
 [Read an API source](/foundry/data/api-sources#read-an-api-source)).
 
@@ -904,7 +904,7 @@ Some connections write documents of their own, in sets of their own:
 | [Slack](/foundry/data/connectors#slack) | **Conversations**: each finished day of each channel the app is in. |
 | [Notion](/foundry/data/connectors#notion) | **Pages**: each page shared with the integration. |
 | [Google Workspace](/foundry/data/connectors#google-workspace) | **Docs**: each Google Doc the connection's user can open. **Transcripts**: each WebVTT (`.vtt`) meeting transcript in Drive. **PDFs**: each PDF up to 3 MiB, whose text is read as an uploaded PDF's is. |
-| [API source](/foundry/data/api-sources) read by entity extraction | Its newest 500 pieces. |
+| [API source](/foundry/data/api-sources) read by entity extraction | Its newest 500 records. |
 
 These sets sit under their connection in the Connectors explorer, not in **Documents**,
 and show elsewhere as *connection* / *set*, such as Granola / Notes.
@@ -1120,7 +1120,7 @@ every plan offers every kind: plans differ in
 | [SAP HANA](#sap-hana) | Database user and password | The tables you choose |
 | [Amazon S3](#amazon-s3) | IAM role, or an access key | Parquet, JSON and CSV files as tables |
 | [SharePoint Server](#sharepoint-server) | None: your Helix Gateway pushes | Document libraries, kept as documents too |
-| [API source](/foundry/data/api-sources) | None: senders use send tokens | The pieces your apps and agents send |
+| [API source](/foundry/data/api-sources) | None: your code sends with an API key | The records your apps and agents send |
 
 ## Stripe
 
@@ -1772,7 +1772,7 @@ its setup guide. Then:
 2. Give the gateway's service account a **Full Read** user policy.
 3. Allow outbound HTTPS to the ingest host the form shows,
    `login.microsoftonline.com` and `graph.microsoft.com`.
-4. Create a send token for the connection, put it and the key the form shows in the
+4. Create an API key for the connection, put it and the key the form shows in the
    gateway's settings, and restart the gateway. Then select **Turn on sync**.
 
 Syncs a `documents` table and a **Documents** set, up to 1,000 documents, about a
@@ -1817,68 +1817,70 @@ and the requests decide which connectors are built next.
 
 Page type: Guide
 
-An API source takes data that no connector reads: your app's records, or what an agent
-produces. Your apps and agents send it pieces of data, JSON objects each with an id,
-over HTTP or the [Helix MCP](/foundry/agents/helix-mcp). Foundry keeps every piece,
-merges them by id into one table, `events`, and learns its fields from what arrives.
-Ontologies read that table through mappings, or read each piece's text by entity
-extraction. API sources are on every plan.
+Use an API source when you already have your own connectors or pipeline, or when no
+Foundry connector reads your data. Your code pushes JSON records to Foundry, each with a
+unique id. Foundry keeps every record in one table, `events`, and your ontologies read
+that table. API sources are on every plan.
 
-## Create an API source
+It takes three steps, all on one page: describe your data, send records, then add them to
+an ontology.
 
-An agent can create one too, with the MCP's `create_event_source` operation, which can
-also set the text field, after your confirmation.
+You can leave and come back: until its first record arrives, the source's page is this
+setup. **Edit** on its first step changes the name, the fields and the unique id. Once a
+record arrives that step closes: new fields can still be added by sending them, but the
+unique id stays. If you chose the wrong one, make a new source and send the records again.
 
-Owners and admins rename, describe or delete a source from its page's menu: **Edit API
-source**, **Delete API source**.
+After that, the source's page has **Add to an ontology**, and its **⋯** menu has **Edit API
+source**, for its name and description, and **Delete API source**.
 
-## Send tokens
+## API keys
 
-A send token, `hx_ev_…`, lets whoever holds it add pieces to one source and replace any
-piece in it by its id; it reads nothing. Foundry shows it once and keeps only its hash.
-The source's **Send tokens** list names each by its prefix, with when it was made and
-last used. **Revoke** turns a token off for good: senders using it are refused from then
-on, so make a new one for them. A source holds up to 10 live tokens. Give each app or
-agent that sends on its own a source of its own.
+An API key, `hx_ev_…`, can add and replace records in one source. It can't read anything.
+Foundry keeps only its hash, so a lost key can't be shown again: make a new one.
 
-Owners and admins make and revoke tokens. They can also send as themselves through the
-signed-in Helix MCP, without a token.
+The source's **API keys** list shows when each was made and last used. **Revoke** turns a
+key off for good. A source holds up to 10 live keys. Owners and admins make and revoke
+them.
 
-## Send pieces
+Give each app or agent that sends on its own a source of its own.
 
-The source's **Send pieces** panel has what a sender needs. **Copy prompt** copies
-instructions for Claude Code, Codex or another agent: how to connect, how to send and
-what each answer means.
+## Send records
 
-    `POST https://ingest.helix-db.com/v1/sources/{id}/pieces`, with the send token as
-    its bearer, from a server: never from a browser or an app on someone else's device,
-    which would hand them the token. The panel's curl reads the token from
-    `HELIX_EVENT_TOKEN` and sends `pieces.json`:
+    `POST https://ingest.helix-db.com/v1/sources/{id}/pieces`, with the API key as its
+    bearer. Send from a server: never from a browser or an app on someone else's device,
+    which would hand them the key.
 
     ```bash
-    printf 'Authorization: Bearer %s\n' "$HELIX_EVENT_TOKEN" | curl -sS -X POST \
-      "https://ingest.helix-db.com/v1/sources/<source id>/pieces" \
-      -H @- -H "Content-Type: application/json" --data-binary @pieces.json
-    ```
-
-    ```json pieces.json
+    cat > record.json <<'JSON'
     {
-      "client_token": "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
       "pieces": [
         {
           "id": "ord-1042-1",
           "occurred_at": "2026-10-23T09:30:00Z",
-          "data": { "order_id": "ord-1042", "customer": "Globex Corporation", "quantity": 250 }
+          "data": {
+            "line_id": "ord-1042-1",
+            "order_id": "ord-1042",
+            "customer": "Globex Corporation",
+            "quantity": 250
+          }
         }
       ]
     }
+    JSON
+
+    printf 'Authorization: Bearer %s\n' "$HELIX_EVENT_TOKEN" |
+      curl -sS "https://ingest.helix-db.com/v1/sources/<source id>/pieces" \
+        -H @- -H "Content-Type: application/json" \
+        --data-binary @record.json
     ```
 
-    The body is JSON in UTF-8, uncompressed, and `client_token` is required.
+    The body is JSON in UTF-8, uncompressed, with up to 500 records. Add a
+    [`client_token`](#retry-safely) to retry safely.
 
-    `helix_foundry_send_pieces` takes the same pieces, with each piece's data as JSON
-    text in `data_json`. An agent that sends on its own uses the send token as its
-    bearer and sees only that tool. For Claude Code, in the project's `.mcp.json`:
+    `helix_foundry_send_pieces` takes the same records, with each one's data as JSON text
+    in `data_json`. An agent that sends on its own uses
+    the API key as its bearer and sees only that tool. For Claude Code, in the project's
+    `.mcp.json`:
 
     ```json .mcp.json
     {
@@ -1904,38 +1906,52 @@ what each answer means.
     [signed-in Helix MCP](/foundry/agents/helix-mcp#connect-your-agent), if you're an
     owner or admin.
 
-### What a piece is
+### What a record is
 
 | Field | Rule |
 | --- | --- |
-| `id` | 1 to 128 printable ASCII characters, no spaces, unique within the send. A piece with an id the source holds replaces it. |
+| `id` | The record's unique id, as a string (`"42"`, not `42`): 1 to 128 printable ASCII characters, no spaces, unique within the send. |
 | `occurred_at` | Optional: when it happened, as an RFC 3339 time in the years 1000 to 9999. |
 | `data` | One JSON object, at most 256 KiB and 64 levels deep. Its top-level keys are the source's fields: at most 200 in a source, 1 to 64 bytes each, with no control characters or backticks, and none twice. `id`, `received_at` and `occurred_at` can't be data keys. |
 
-A field keeps the JSON type it first had: string, number, boolean, object or array, and
-`null` is always allowed. A send that changes a field's type is refused and names both
-types.
+A field keeps the JSON type you described, or else the type it first had: string, number,
+boolean, object or array. `null` is always allowed. A send that changes a field's type is
+refused and names both types. A record can carry fields you didn't describe: Foundry adds
+them.
 
-`client_token` is a new random value, such as a UUID, for each send: 16 to 64 printable
-ASCII characters. To retry a send, send it again with the same token and the same
-pieces; Foundry stores nothing new and answers `replayed: true`.
+### Update, backfill and delete
+
+- **Send the whole record every time.** A record with an id the source holds replaces the
+  old one completely: a field you leave out becomes empty.
+- **The last one to arrive wins**, whatever its `occurred_at`. Don't send an old export
+  over newer records.
+- **There is no delete.** Send the whole record again with a field that says so, such as
+  `deleted_at`. It stays in the table and in your ontologies, and Foundry gives the field
+  no special meaning, so say what it means in the goal of the ontology.
+
+### Retry safely
+
+`client_token` names one send: a new random value, such as a UUID, of 16 to 64 printable
+ASCII characters. To retry, send the same records with the same token. Foundry stores
+nothing new and answers `replayed: true`. You can leave it out; each call is then a send
+of its own.
 
 ### Answers
 
 A send that is stored answers 200 with `replayed`, the fields it added (`new_fields`),
-the source's `capacity`, any `warning`, and `next`, a note that pieces reach the table at
-its next sync. One bad piece refuses the whole send, and none of it is stored.
+the source's `capacity`, any `warning`, and `next`, a note that records reach the table
+at its next sync. One bad record refuses the whole send, and none of it is stored.
 
 | Status | Meaning |
 | --- | --- |
-| 400 | A piece or the send breaks a rule; the message says which, and `piece` is its place in `pieces`, from 1. |
-| 401 | The send token is missing, wrong or revoked. |
-| 404 | The source isn't the send token's own. |
+| 400 | A record or the send breaks a rule; the message says which, and `piece` is its place in `pieces`, from 1. |
+| 401 | The API key is missing, wrong or revoked. |
+| 404 | The source isn't the API key's own. |
 | 408 | The body took over 15 seconds to arrive. Send it again with the same `client_token`. |
 | 409 | The source is full or paused, or has all the fields it may have, as `reason` says. |
-| 413 | The body is over 2 MiB. Send fewer pieces at a time. |
+| 413 | The body is over 2 MiB. Send fewer records at a time. |
 | 415 | Send JSON in UTF-8, uncompressed, with `Content-Type: application/json`. |
-| 429 | Too many sends, or the workspace has reached its daily cap of pieces or bytes. Wait as long as `Retry-After` says (for the daily cap, until 00:00 UTC), then retry with the same `client_token`. |
+| 429 | Too many sends, or the workspace has reached its daily cap of records or bytes. Wait as long as `Retry-After` says (for the daily cap, until 00:00 UTC), then retry with the same `client_token`. |
 | 500 to 504 | Wait a second, or as `Retry-After` says, then retry with the same `client_token`. |
 
 A source whose sync fails for good is paused and refuses sends until an owner or admin
@@ -1943,7 +1959,7 @@ selects **Resume** on its page.
 
 ## Read an API source
 
-Pieces reach the source's table at its next sync, about a minute after they arrive, on
+Records reach the source's table at its next sync, about a minute after they arrive, on
 every plan. Each sync rewrites the whole table, so syncs are at least a minute plus 10
 minutes per million rows apart: a source of 2,000,000 rows syncs at most every 21
 minutes.
@@ -1952,31 +1968,31 @@ The source's page lists its recent sends, its fields with the type each first ha
 table and its documents, and how full it is.
 
 A source holds at most 2,000,000 rows or 2 GiB. Its page and each answer warn from 80%;
-once it is full, sends are refused, so send new pieces to a new source before then.
-Foundry keeps every piece until you delete the source.
+once it is full, sends are refused, so send new records to a new source before then.
+Foundry keeps every record until you delete the source.
 
-### Recall pieces
+### Recall records
 
 A source with a text field can be read back through the Helix MCP:
-`helix_foundry_recall` returns its pieces as Markdown notes, newest first or those
+`helix_foundry_recall` returns its records as Markdown notes, newest first or those
 holding some words, from the moment they are sent. Any member of the workspace can
-recall while signed in, unless source grants restrict them. Send tokens can only send.
+recall while signed in, unless source grants restrict them. API keys can only send.
 See [Agent memory](/foundry/agents/agent-memory).
 
 ## How ontologies read it
 
 On [New ontology](/foundry/ontologies/create-an-ontology) and in
 [Generate](/foundry/ontologies/generate-and-version#generate-a-draft), **API sources**
-lists your API sources. Each can be chosen once its first pieces have synced. Choose one,
+lists your API sources. Each can be chosen once its first records have synced. Choose one,
 and how it is read:
 
 - **Structured mappings** suit strictly structured JSON: ids, amounts, statuses, times.
   Its fields map to types and properties, as a synced table's columns do, and every
-  piece is kept.
-- **Entity extraction** suits pieces whose body is text, such as an agent's reply or a
+  record is kept.
+- **Entity extraction** suits records whose body is text, such as an agent's reply or a
   note: Foundry's agent reads the text and finds the entities and facts it describes.
-  Choose the source's **text field**, the top-level field holding each piece's text,
-  which must stay a string, or `null`, in every piece. Its newest 500 pieces become Markdown
+  Choose the source's **text field**, the top-level field holding each record's text,
+  which must stay a string, or `null`, in every record. Its newest 500 records become Markdown
   documents in a set of the source's own, which loads read like any
   [document](/foundry/data/documents).
 
@@ -1986,33 +2002,33 @@ of the sets.
 
 Owners and admins choose the text field, here or in **Documents** on the source's page.
 Saving asks you to confirm and queues one full sync, and the field can't be changed while
-a sync of the source is running. Clearing it removes the source's pieces as documents at
+a sync of the source is running. Clearing it removes the source's records as documents at
 its next sync.
 
-Extraction suits a few hundred pieces a month, not a steady stream. It costs about 1
-cent a piece for each ontology that reads it. Extraction no person started, as pieces
+Extraction suits a few hundred records a month, not a steady stream. It costs about 1
+cent a record for each ontology that reads it. Extraction no person started, as records
 arrive and at refreshes, spends at most $5 a month per source and $20 a month across
-the workspace's sources; past that, new pieces wait for next month. A load you start
+the workspace's sources; past that, new records wait for next month. A load you start
 spends the [loads' budget](/foundry/workspace/usage) instead.
 
-When new pieces sync, ontologies that read the source
+When new records sync, ontologies that read the source
 [refresh by themselves](/foundry/ontologies/load-data#automatic-refreshes), at
 most once per the plan's interval. [Founder](/foundry/ask/founder) answers from
-the current load, so it sees new pieces once a refresh has written them.
+the current load, so it sees new records once a refresh has written them.
 
 ## Limits
 
 | Limit | Value |
 | --- | --- |
 | API sources per workspace | 20 |
-| Live send tokens per source | 10 |
-| Pieces per send | 500, with at most 1 MiB of data together, in a body of at most 2 MiB |
-| Piece | 256 KiB of data |
+| Live API keys per source | 10 |
+| Records per send | 500, with at most 1 MiB of data together, in a body of at most 2 MiB |
+| Record | 256 KiB of data |
 | Fields per source | 200 |
 | Sends | 5 a second per source (bursts of 20), 20 a second per workspace (bursts of 50) |
-| Per workspace, per UTC day | 200,000 pieces and 1 GiB of data |
+| Per workspace, per UTC day | 200,000 records and 1 GiB of data |
 | Rows per source | 2,000,000, and 2 GiB |
-| Pieces read by extraction | The newest 500 |
+| Records read by extraction | The newest 500 |
 | Extraction no person started | $5 a month per source, $20 a month per workspace |
 | Recall | 50 notes and 64 KiB of text a call, from a table of at most 64 MiB |
 
@@ -3590,7 +3606,7 @@ To limit an agent to some of your data, make its key in Foundry under **Settings
 It can't list or sync connections, generate drafts, create ontologies or API sources,
 or settle reviews: those need a person.
 
-An [API source's send token](/foundry/data/api-sources#send-tokens) (`hx_ev_…`) works as a
+An [API source's API key](/foundry/data/api-sources#api-keys) (`hx_ev_…`) works as a
 bearer token too, and sees only `helix_foundry_send_pieces`, for its own source.
 
 ## Report a problem
@@ -3770,16 +3786,19 @@ load.
 
 ## Set it up
 
-    Owners and admins create one: in **Connectors**, select **Add data**, then **API
-    source** under **From your app or agent**. Name it, such as "Agent memory", and describe what its notes hold:
-    Foundry's agent reads the description when it drafts an ontology from the source.
+    Owners and admins create one: in **Connectors**, select **New connector**,
+    then **API source** under **From your app or agent**. Name it, such as "Agent memory",
+    and say what one note is: Foundry's agent reads that when it drafts an ontology from
+    the source. Choose **The first send**, and `id` as its unique id.
     An agent can also create one with the MCP's `create_event_source` operation
     (`helix_foundry_prepare_operation`, then `helix_foundry_execute_operation` once
     you confirm), and give its text field there.
 
     The text field is the top-level field holding each note's text, such as `text`.
     Recall needs one. Owners and admins choose it in **Documents** on the source's page,
-    under **Text field**: a field its pieces have, or **Another field…** by name before any arrive.
+    under **Text field**. Before the first note arrives, open the source from
+    **Connectors**, select **Show its details** in its **⋯** menu, then choose **Another
+    field…** and type its name.
     With a text field, the source's newest 500 notes also become documents, which an
     ontology reading them by [entity extraction](/foundry/data/api-sources#how-ontologies-read-it)
     spends about 1 cent a note on. Extraction no person started spends at most $5 a
@@ -3807,12 +3826,12 @@ other fields it wants to search or map later:
 ```
 
 A note sent again with the same id replaces the old one, so an agent can keep one note
-per topic up to date. See [What a piece is](/foundry/data/api-sources#what-a-piece-is)
+per topic up to date. See [What a record is](/foundry/data/api-sources#what-a-record-is)
 for the rules.
 
 Sending needs an owner or admin's signed-in MCP, or the source's
-[send token](/foundry/data/api-sources#send-tokens). Send only what you have agreed the
-agent may keep.
+[API key](/foundry/data/api-sources#api-keys). Send only what you have agreed the agent
+may keep.
 
 ## Recall
 
@@ -3846,7 +3865,7 @@ ontology that reads the source by entity extraction, then ask
 ## Who can recall
 
 Any member of the workspace, signed in to the MCP, can recall. Service credentials,
-agent keys, send tokens and members whose access is limited to some
+agent keys, API source keys and members whose access is limited to some
 [sources](/foundry/workspace/access) can't.
 
 ## Limits
@@ -3862,7 +3881,7 @@ Recall is part of hosted Foundry's Helix MCP; a local install doesn't offer it.
 
 ## Next steps
 
-    Pieces, send tokens and how ontologies read them.
+    Records, API keys and how ontologies read them.
 
     Connect your agent to Foundry.
 
@@ -3900,7 +3919,7 @@ change a role, remove someone or manage pending invitations, use the
 | See connections, documents, ontologies, versions, loads, the plan and usage | ✓ | ✓ | ✓ |
 | Ask [Founder](/foundry/ask/founder), explore and read records | ✓ | ✓ | With **Query read** on the database's project, or what [their sources](/foundry/workspace/access) hold |
 | Add, sync, edit and delete connections | ✓ | ✓ | |
-| Create API sources, and make and revoke their send tokens | ✓ | ✓ | |
+| Create API sources, and make and revoke their API keys | ✓ | ✓ | |
 | Upload, move, rename and delete documents and sets | ✓ | ✓ | |
 | Arrange the Connectors explorer for the workspace | ✓ | ✓ | |
 | Create and delete ontologies | ✓ | ✓ | |
@@ -3939,7 +3958,7 @@ Owners and admins have **Query read** on every project.
 
 An agent you connect through the [Helix MCP](/foundry/agents/helix-mcp) acts with your
 role and rights: it can do only what the table allows you. Each change takes a prepare
-call and then an execute call, except sending pieces to an API source. You enter a
+call and then an execute call, except sending records to an API source. You enter a
 connection's credentials in Foundry, never through the agent. The agent can't invite
 people or change billing.
 
@@ -4175,8 +4194,8 @@ sidebar, shows what the workspace has spent this month.
 | Row | What it counts | Cap each month |
 | --- | --- | --- |
 | **This month** | Everything below, once | |
-| **Loads** | Reading documents, and API sources' pieces, into your ontologies' loads | $50 |
-| **API sources** | Part of Loads: extracting API sources' pieces that no one started a load for | $20 |
+| **Loads** | Reading documents, and API sources' records, into your ontologies' loads | $50 |
+| **API sources** | Part of Loads: extracting API sources' records that no one started a load for | $20 |
 | **Questions** | Answering questions about your data, from Founder and through the Helix MCP | $15 |
 | **Run assessments** | Assessing how much your ontologies helped your agents' [use case runs](/foundry/agents/helix-mcp#use-cases), shown on each ontology's Usage page | $20 |
 
@@ -4196,7 +4215,7 @@ counts; point at the total for the day the caps start again, the first of each m
 | --- | --- |
 | A load: $10 | The load stops **Partial**, with its tables written. The documents it didn't reach are read into it once it's current and the month has budget. |
 | Loads: $50 a month | New loads are refused, and new documents aren't read, until next month. Work no person started, such as [refreshes](/foundry/ontologies/load-data#automatic-refreshes) and reading connectors' new documents, stops at $40, which leaves the last $10 for loads and uploads you start. |
-| API sources: $5 per source, $20 a month | Extraction no person started stops for the month: new pieces wait for next month, and ontologies keep the pieces they have. |
+| API sources: $5 per source, $20 a month | Extraction no person started stops for the month: new records wait for next month, and ontologies keep the records they have. |
 | A question: $0.50 | The question stops at its limit. Ask something narrower. |
 | Questions: $15 a month | New questions are refused until next month once the month's spend leaves less than one question's $0.50. A question held back by others still running waits until the budget can hold it, or until you cancel it. |
 | A member or agent key limited to source grants: $10 a month, within the workspace's | Their new questions are refused until next month. |
@@ -4253,18 +4272,18 @@ The limits Foundry applies, by area. Each guide explains what happens when you r
 | Limit | Value |
 | --- | --- |
 | API sources per workspace | 20 |
-| Live send tokens per source | 10 |
-| Pieces per send | 500, with at most 1 MiB of data together |
+| Live API keys per source | 10 |
+| Records per send | 500, with at most 1 MiB of data together |
 | Request body over HTTP | 2 MiB, arriving within 15 seconds |
-| Piece | 256 KiB of data, 64 levels deep; an id of 1 to 128 printable ASCII characters, no spaces; field names up to 64 bytes |
+| Record | 256 KiB of data, 64 levels deep; an id of 1 to 128 printable ASCII characters, no spaces; field names up to 64 bytes |
 | Fields per source | 200 |
 | Sends per source | 5 a second, in bursts of up to 20 |
 | Sends per workspace | 20 a second, in bursts of up to 50 |
-| Per workspace, per UTC day | 200,000 pieces and 1 GiB of data |
+| Per workspace, per UTC day | 200,000 records and 1 GiB of data |
 | Rows per source | 2,000,000, and 2 GiB |
 | Sync after a send | About a minute |
 | Time between a source's syncs | At least 1 minute, plus 10 minutes per million rows of its table |
-| Pieces read by entity extraction | The newest 500 |
+| Records read by entity extraction | The newest 500 |
 | Extraction no person started | $5 a month per source, $20 a month per workspace |
 | Recall | 50 notes a call, 20 by default, with at most 64 KiB of text; a query of 10 words and 200 bytes; a source whose table is at most 64 MiB |
 
@@ -4600,15 +4619,17 @@ Find the message Foundry shows, then its cause and fix.
 
 | Message or state | Cause and fix |
 | --- | --- |
-| Waiting for its first pieces | Nothing has been sent to the source yet. Make a send token, or copy the prompt for your agent, from its **Send pieces** panel. |
-| 401 over HTTP, or the MCP refuses the send token | The token is missing, wrong or revoked. Make a new one on the source's page; Foundry never shows a token twice. |
-| 409, the source is full | It holds 2,000,000 rows or 2 GiB. Send new pieces to a new API source. |
+| Waiting for your first record | Nothing has reached the source yet. Run the code under **Send records** on its page with `HELIX_EVENT_TOKEN` set to its API key, and read the answer: a refused send says why. |
+| A record has no … | The sending code found a record without its unique id. Without one, records would replace each other. Send the field, or choose another **Unique id** with **Edit** before the first record arrives. |
+| 401 over HTTP, or the MCP refuses the API key | The key is missing, wrong or revoked. Make a new one on the source's page; Foundry never shows a key twice. |
+| Only one record arrives, or fewer than you sent | Records with the same id replace each other. Send each one under an id that no other record has. |
+| 409, the source is full | It holds 2,000,000 rows or 2 GiB. Send new records to a new API source. |
 | A send is refused for a field's type | A field keeps the JSON type it first had. Send the field with that type, or `null`. |
-| 409, the source has all the fields it may have | A source holds at most 200 fields. Send the pieces to a new source. |
-| 429 | Too many sends at once, or the workspace's pieces for the day. Wait as `Retry-After` says, then retry with the same `client_token`. |
-| The client_token was already used | A retry must send the same pieces. Send new pieces with a new `client_token`. |
-| An API source can't be chosen in Generate | Its first pieces haven't synced yet. Wait about a minute after the first send. |
-| Extraction is paused | The source's $5, or the workspace's $20, for extraction no person started is spent this month. New pieces wait for next month; a load you start reads them. |
+| 409, the source has all the fields it may have | A source holds at most 200 fields. Send the records to a new source. |
+| 429 | Too many sends at once, or the workspace's records for the day. Wait as `Retry-After` says, then retry with the same `client_token`. |
+| The client_token was already used | A retry must send the same records. Send new records with a new `client_token`. |
+| An API source can't be chosen in Generate | Its first records haven't synced yet. Wait about a minute after the first send. |
+| Extraction is paused | The source's $5, or the workspace's $20, for extraction no person started is spent this month. New records wait for next month; a load you start reads them. |
 
 ## Documents
 
@@ -16436,7 +16457,7 @@ source control, agent instruction files, or query payloads.
 | Human user | WorkOS OAuth | Cloud discovery and observability, plus query, customer administration, and Foundry tools allowed by current permissions, and `helix_feedback`. |
 | Service credential | Workspace-owned bearer token with explicit project grants | Query, customer administration, and Foundry tools allowed by those grants, and `helix_feedback`. No Cloud discovery or observability tools. |
 | Agent registration | WorkOS agent registration flow | `helix_get_started`, `helix_feedback`, and query tools allowed by registration scopes, restricted to the registration's sandbox tenant. No Cloud discovery, observability, administration, or Foundry tools. |
-| Foundry send token | `hx_ev_` bearer token for one Foundry API source | `helix_foundry_send_pieces` for that source only. See [API sources](/foundry/data/api-sources). |
+| Foundry API source key | `hx_ev_` bearer token for one Foundry API source | `helix_foundry_send_pieces` for that source only. See [API sources](/foundry/data/api-sources). |
 
 Use `https://mcp.helix-db.com/mcp` for every identity. The former separate query and admin
 MCP endpoints are retired. OAuth tokens must target the unified resource audience.
@@ -16520,7 +16541,7 @@ to list, read, and ask Foundry ontologies. Foundry changes use the same one-time
 through `helix_prepare_foundry_operation` and `helix_execute_foundry_operation`. See
 [Use Foundry from your agent](/foundry/agents/helix-mcp) for each tool and who can call it.
 
-Every identity except a Foundry send token gets `helix_feedback`, which reports a bug, a missing
+Every identity except a Foundry API source key gets `helix_feedback`, which reports a bug, a missing
 capability, or a confusing result to the Helix team: 20 an hour per caller, up to 4,096 bytes each.
 
 ## First query through MCP

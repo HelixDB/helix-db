@@ -46,7 +46,7 @@ Full walkthrough: https://docs.helix-db.com/database/helix-db/start-here/quickst
 - [Connect and sync data](https://docs.helix-db.com/foundry/data/connect-data): Find your way around Helix Foundry's Connectors section, add a source, test its credential, keep its tables synced and read what each table holds — Page type: Guide
 - [Upload and organise documents](https://docs.helix-db.com/foundry/data/documents): Upload Markdown, text, PDF, CSV, JSON, Parquet and other files to a Helix Foundry workspace, keep them in document sets, see how ontologies read each format, and which ontologies read each one — Page type: Guide
 - [Connectors](https://docs.helix-db.com/foundry/data/connectors): What each Helix Foundry source needs, the permissions to give it, the tables it syncs and its limits — Page type: Reference
-- [API sources](https://docs.helix-db.com/foundry/data/api-sources): Send pieces of data to Helix Foundry from your app or agent, over HTTP or the Helix MCP, with send-only tokens, and choose how ontologies read them — Page type: Guide
+- [API sources](https://docs.helix-db.com/foundry/data/api-sources): Push records from your own app, pipeline or agent into Helix Foundry over HTTP or the Helix MCP, and add them to an ontology — Page type: Guide
 
 ## Ontologies
 - [Create an ontology](https://docs.helix-db.com/foundry/ontologies/create-an-ontology): Create a Helix Foundry workspace's first ontology, which Foundry names, drafts and loads for you, or another one step by step on an existing or new Helix database, and read its overview — Page type: Guide
