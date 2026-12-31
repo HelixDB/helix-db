@@ -256,6 +256,58 @@ impl HelixDbServer for GrpcService {
         timed(received, result)
     }
 
+    async fn explain_query(
+        &self,
+        request: Request<QueryJsonRequest>,
+    ) -> Result<Response<QueryJsonResponse>, Status> {
+        let received = Instant::now();
+        let result = async {
+            let QueryJsonRequest {
+                body,
+                warm_only,
+                require_writer,
+                await_durable,
+            } = request.into_inner();
+            if body.len() > MAX_QUERY_BODY_BYTES {
+                return Err(status_with_error_code(
+                    error_code::QueryErrorCode::InvalidRequestBody,
+                    format!("query body exceeds {MAX_QUERY_BODY_BYTES} bytes"),
+                ));
+            }
+            let parsed = match body.try_into_mut() {
+                Ok(mut body) => QueryRequest::from_json_slice_mut(&mut body),
+                Err(shared) => QueryRequest::from_json_slice(&shared),
+            };
+            let query = parsed.map_err(|error| {
+                status_with_error_code(
+                    error_code::QueryErrorCode::InvalidQueryJson,
+                    format!("invalid query JSON: {error}"),
+                )
+            })?;
+            validate_options_for_request_type(
+                warm_only,
+                require_writer,
+                await_durable,
+                QueryRequestType::Read,
+                self.state.db_mode(),
+            )?;
+            let diagnostics = self
+                .state
+                .query_service()
+                .explain_query(query)
+                .await
+                .map_err(status_from_service_error)?;
+            let body = serde_json::to_vec(&diagnostics)
+                .map_err(|e| status_from_service_error(QueryServiceError::JsonSerialize(e)))?;
+            Ok((
+                QueryJsonResponse { body: body.into() },
+                CommitTimings::default(),
+            ))
+        }
+        .await;
+        timed(received, result)
+    }
+
     async fn health(
         &self,
         _request: Request<HealthRequest>,

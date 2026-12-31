@@ -240,6 +240,116 @@
         }
       }
     },
+    "/v2/query/explain": {
+      "post": {
+        "operationId": "explainQuery",
+        "summary": "Explain a HelixDB query",
+        "description": "Validates and plans one read or write batch against the current catalog without executing it, returning value-free planner diagnostics including per-access strategies, selected secondary indexes, and redacted residual predicates. Uses read request options even for a write batch, so Helix Cloud routes it as a read and a read-only key may explain writes. X-Helix-Await-Durable:true is invalid. Local servers accept request bodies up to 16 MiB. Helix Cloud gateways accept request bodies up to 2 MiB after gzip decoding.",
+        "x-helix-request-body-limits": {
+          "localBytes": 16777216,
+          "helixCloudBytes": 2097152
+        },
+        "servers": [
+          {
+            "url": "http://localhost:6969",
+            "description": "Default local HelixDB server"
+          },
+          {
+            "url": "https://{gatewayHost}",
+            "description": "Helix Cloud query gateway from the database connection details",
+            "variables": {
+              "gatewayHost": {
+                "default": "cluster.helix-db.com",
+                "description": "Placeholder only. Replace it with the managed gateway hostname shown in the Helix Cloud dashboard."
+              }
+            }
+          }
+        ],
+        "tags": [
+          "Queries"
+        ],
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseId"
+          },
+          {
+            "$ref": "#/components/parameters/WarmOnly"
+          },
+          {
+            "$ref": "#/components/parameters/RequireWriter"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Query planned without execution.",
+            "headers": {
+              "Server-Timing": {
+                "$ref": "#/components/headers/ServerTiming"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryExplanation"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Helix Cloud completed a cache-warming read and intentionally omitted the response body."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedContentEncoding"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "getHealth",
@@ -2489,6 +2599,145 @@
                 "input_before_mutation"
               ]
             }
+          }
+        }
+      },
+      "SelectedIndex": {
+        "description": "One catalog secondary index selected to serve a graph access.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "property",
+              "unique"
+            ],
+            "properties": {
+              "kind": {
+                "const": "equality"
+              },
+              "property": {
+                "type": "string",
+                "minLength": 1
+              },
+              "unique": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "property"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "range",
+                  "substring",
+                  "vector",
+                  "text"
+                ]
+              },
+              "property": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      },
+      "AccessDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "element",
+          "strategy",
+          "bounded"
+        ],
+        "properties": {
+          "element": {
+            "type": "string",
+            "enum": [
+              "node",
+              "edge"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "all_scan",
+              "label_scan",
+              "point_lookup",
+              "equality_index",
+              "unique_equality_index",
+              "range_index",
+              "index_intersection",
+              "index_union",
+              "authoritative_scan",
+              "substring_index",
+              "vector_search",
+              "text_search",
+              "hybrid_search",
+              "restricted_hybrid_search",
+              "empty"
+            ]
+          },
+          "bounded": {
+            "type": "boolean"
+          },
+          "indexes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectedIndex"
+            }
+          },
+          "residual_predicates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "residual_properties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "QueryExplanation": {
+        "type": "object",
+        "required": [
+          "insights",
+          "statistics"
+        ],
+        "properties": {
+          "accesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccessDiagnostic"
+            },
+            "description": "Selected per-source access strategies, secondary indexes, and value-free residual predicates."
+          },
+          "insights": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Actionable planner findings such as missing indexes, unbounded scans, or deep traversals."
+          },
+          "statistics": {
+            "type": "object",
+            "description": "Aggregate plan counters (node_scans, edge_scans, index_lookups, vector_searches, fulltext_searches, max_traversal_depth)."
           }
         }
       },

@@ -48,6 +48,7 @@ pub(crate) fn router(state: ServerState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v2/diagnostics", get(diagnostics))
         .route("/v2/query", post(execute_query))
+        .route("/v2/query/explain", post(explain_query))
         .route("/v2/cypher", post(execute_cypher))
         .route("/v2/cypher/explain", post(explain_cypher))
         .route("/v2/sql", post(execute_sql))
@@ -184,6 +185,48 @@ async fn execute_query(
             service_error_response(error),
         ),
     }
+}
+
+async fn explain_query(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let options = match RequestOptions::from_headers(&headers) {
+        Ok(options) => options,
+        Err(error) => return error.into_response(),
+    };
+    let bytes = match read_body(body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
+    };
+    let received = Instant::now();
+    let parsed = match bytes.try_into_mut() {
+        Ok(mut body) => QueryRequest::from_json_slice_mut(&mut body),
+        Err(shared) => QueryRequest::from_json_slice(&shared),
+    };
+    let request = match parsed {
+        Ok(request) => request,
+        Err(error) => {
+            return timed(
+                received,
+                CommitTimings::default(),
+                error_response(
+                    error_code::QueryErrorCode::InvalidQueryJson,
+                    format!("invalid query JSON: {error}"),
+                ),
+            );
+        }
+    };
+    if let Err(error) = options.validate_for_request_type(QueryRequestType::Read, state.db_mode()) {
+        return timed(received, CommitTimings::default(), error.into_response());
+    }
+
+    let response = match state.query_service().explain_query(request).await {
+        Ok(diagnostics) => json_response(StatusCode::OK, &diagnostics),
+        Err(error) => service_error_response(error),
+    };
+    timed(received, CommitTimings::default(), response)
 }
 
 /// Report where the server time since `received` went. The clock starts once

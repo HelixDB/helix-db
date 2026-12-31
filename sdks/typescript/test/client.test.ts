@@ -700,6 +700,52 @@ await withFakeNativeModule(async () => {
 }
 
 {
+  const explanation = {
+    accesses: [
+      {
+        element: "edge",
+        label: "REL",
+        strategy: "equality_index",
+        bounded: false,
+        indexes: [{ kind: "equality", property: "stableKey", unique: false }],
+        residual_predicates: ["namespace = ?"],
+      },
+    ],
+    insights: [],
+    statistics: { node_scans: 0, edge_scans: 0, index_lookups: 1, vector_searches: 0, fulltext_searches: 0, max_traversal_depth: 0 },
+  };
+  const server = await spawnCaptureServer({ body: JSON.stringify(explanation) });
+  try {
+    const request = QueryRequest.read(
+      readBatch().varAs("edges", g().eWithLabel("REL").has("namespace", "ns").has("stableKey", "k1")).returning(["edges"]),
+    );
+    const client = new Client(server.base).withDatabaseId("db_query_explain");
+    assert.deepEqual(await client.explainQuery(request), explanation);
+    const captured = await server.captured;
+    assert.equal(captured.method, "POST");
+    assert.equal(captured.path, "/v2/query/explain");
+    assert.equal(captured.headers["x-helix-database-id"], "db_query_explain");
+    assert.deepEqual(JSON.parse(captured.body), JSON.parse(request.toJsonString()));
+  } finally {
+    await server.close();
+  }
+}
+
+{
+  const server = await spawnCaptureServer({ status: 204, body: "" });
+  try {
+    const request = QueryRequest.read(readBatch().varAs("edges", g().eWithLabel("REL")).returning(["edges"]));
+    const client = new Client(server.base);
+    assert.equal(await client.requestBuilder().warmOnly().query(request).explain(), undefined);
+    const captured = await server.captured;
+    assert.equal(captured.path, "/v2/query/explain");
+    assert.equal(captured.headers["x-helix-warm"], "true");
+  } finally {
+    await server.close();
+  }
+}
+
+{
   const explanation = { effect: "Write", operators: [] };
   const server = await spawnCaptureServer({ body: JSON.stringify(explanation) });
   try {
