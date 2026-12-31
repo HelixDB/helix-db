@@ -7,8 +7,11 @@
 //!   `k` must be at most [`ir::MAX_SEARCH_RESULT_COUNT`] and `limit` at most
 //!   the sum of both `k`s; a value bound through a parameter that breaks either
 //!   rule fails with the same [`error::PlannerError::InvalidHybridSearch`] a
-//!   literal gets (`invalid_search_result_count`, HTTP 400). So does a
-//!   parameter that is not a positive integer. Nothing is clamped.
+//!   literal gets (`invalid_search_result_count`, HTTP 400). A parameter that
+//!   is zero, negative or not an integer also fails as its literal does:
+//!   `invalid_search_result_count` for zero, and
+//!   `invalid_search_result_count_expression` for the rest. Nothing is
+//!   clamped.
 //! - **Demand isolation.** Each arm ranks exactly its own `k` results; the
 //!   downstream demand and `limit` only truncate the fused list, so a later
 //!   `limit(1)` returns the best fused row, not the best row of one arm.
