@@ -6,6 +6,7 @@ import os
 import sys
 import types
 import unittest
+from http.client import BadStatusLine, IncompleteRead
 from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -347,6 +348,30 @@ class ClientTests(unittest.TestCase):
         self.assertIsNone(ctx.exception.code)
         self.assertIsNone(ctx.exception.retryable)
         self.assertFalse(ctx.exception.is_retryable())
+
+    def test_truncated_or_malformed_responses_are_network_errors(self) -> None:
+        # http.client raises these as HTTPException, which is not an OSError.
+        class TruncatedResponse(FakeResponse):
+            def read(self) -> bytes:
+                raise IncompleteRead(b'{"ok"', 6)
+
+        client = Client("http://127.0.0.1:6969")
+        methods = {
+            "query": lambda: client.query(QueryRequest.read(read_batch())),
+            "cypher": lambda: client.cypher("RETURN 1"),
+            "sql": lambda: client.sql("SELECT 1"),
+        }
+        failures = {
+            "IncompleteRead": {"return_value": TruncatedResponse()},
+            "BadStatusLine": {"side_effect": BadStatusLine("HTTP/1.1 ???")},
+        }
+        for name, call in methods.items():
+            for error, urlopen in failures.items():
+                with self.subTest(method=name, error=error):
+                    with patch("helixdb.client.urlopen", **urlopen):
+                        with self.assertRaises(HelixError) as ctx:
+                            call()
+                    self.assertEqual(ctx.exception.kind, "Network")
 
     def test_unknown_write_outcome_is_terminal_and_sent_once(self) -> None:
         request = QueryRequest.write(

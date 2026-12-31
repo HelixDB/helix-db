@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -274,9 +275,10 @@ class Client:
                 return route.decode(response.getcode(), response.read())
         except HTTPError as exc:
             raise remote_error(exc.read(), str(exc.reason), status_code=exc.code) from exc
-        except OSError as exc:
+        except (OSError, HTTPException) as exc:
             # URLError and TimeoutError are OSErrors too; a connection dropped
             # while reading the response is raised without the URLError wrapper.
+            # A body cut short raises http.client.IncompleteRead, not an OSError.
             raise HelixError.network(str(exc), cause=exc) from exc
 
     def _graph_response(self, request: QueryRequest, native_spec: Any) -> Any:
@@ -419,7 +421,7 @@ class QueryExecutionRequest:
             ) from exc
         except URLError as exc:
             raise HelixError.network(str(exc.reason), cause=exc) from exc
-        except OSError as exc:
+        except (OSError, HTTPException) as exc:
             raise HelixError.network(str(exc), cause=exc) from exc
 
         if status not in {200, 204}:
