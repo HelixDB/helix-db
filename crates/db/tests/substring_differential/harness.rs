@@ -7,7 +7,7 @@
 //! `index-lifecycle-testing` stepping and publication hooks only.
 
 use std::future::Future;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -372,7 +372,9 @@ async fn open_writer(role: &str) -> HelixDB {
     );
     HelixDB::open_for_index_lifecycle_testing(
         HelixDbSource::InMemory { database },
-        DbConfig::new(),
+        // Steps commit on both databases in turn, and each commit would
+        // otherwise wait out the 100 ms default flush interval.
+        DbConfig::new().with_wal_flush_interval_ms(NonZeroU64::MIN),
         LifecycleTestScheduling::Explicit,
     )
     .await

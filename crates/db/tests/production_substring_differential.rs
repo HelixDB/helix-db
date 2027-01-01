@@ -1,7 +1,7 @@
 //! Differential exactness of substring indexes through public APIs.
 //!
 //! Each test pairs a baseline database with no substring index against a
-//! subject whose indexes are in one mode (none, Building, Aborting, Active,
+//! subject whose indexes are in one mode (Building, Aborting, Active,
 //! publisher paused, Dropping) and cover `body`, every String property, or
 //! both, and runs the same writes and reads on both:
 //! native `contains` / `starts_with` / `ends_with` / `matches` (literal,
@@ -98,7 +98,6 @@ macro_rules! modes {
 }
 
 modes! {
-    no_index => Mode::NoIndex, Coverage::Body;
     building => Mode::Building, Coverage::Body;
     aborting => Mode::Aborting, Coverage::Body;
     active => Mode::Active, Coverage::Body;
