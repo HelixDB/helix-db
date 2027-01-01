@@ -4,3 +4,17 @@
 fail-fast = false
 failure-output = "immediate-final"
 slow-timeout = { period = "120s" }
+
+# The modules with the longest db unit tests start first, so that none of them
+# is left running alone at the end of a partition.
+[[profile.ci.overrides]]
+filter = '''
+package(db) and (
+    test(/^search::vector::hnsw::bulk::tests::/)
+    or test(/^index_lifecycle::queue::presearch_tests::/)
+    or test(/^index_lifecycle::queue::admission_memory_tests::/)
+    or test(/^index_lifecycle::dropped::retire::contracts::/)
+    or test(/^migrations::acceptance_tests::/)
+)
+'''
+priority = 100
