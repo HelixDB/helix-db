@@ -14614,9 +14614,13 @@ either node is missing. To connect nodes by id, use `_start.v$id` and
 
 Comparisons, `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `IS [NOT] TRUE`,
 `IS [NOT] DISTINCT FROM`, `IN` lists, `BETWEEN`, arithmetic, `CASE`, `CAST`, and
-row values such as `(a, b) < (1, 2)` translate with SQL semantics. `||` and
-`CONCAT` join their operands as strings; `||` returns null when an operand is
-null, and `CONCAT` skips nulls, as in PostgreSQL. `CAST` uses Cypher's
+row values such as `(a, b) < (1, 2)` translate with SQL semantics.
+`(a, b) IS NOT DISTINCT FROM (c, d)` is true when every corresponding pair
+matches, including pairs where both fields are null. `IS DISTINCT FROM` is true
+when any pair differs. The rows must have the same number of fields.
+
+`||` and `CONCAT` join their operands as strings. `||` returns null when an operand
+is null, and `CONCAT` skips nulls, as in PostgreSQL. `CAST` uses Cypher's
 conversions: to an integer type it truncates toward zero, and text that does not
 convert becomes null rather than an error. `DECIMAL` and `NUMERIC` become a
 floating-point number, so they lose exact decimal precision.

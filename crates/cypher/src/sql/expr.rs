@@ -655,12 +655,47 @@ impl Translator<'_> {
         negate(test, negated, span)
     }
 
-    /// `a IS [NOT] DISTINCT FROM b` treats two nulls as equal.
+    /// `IS [NOT] DISTINCT FROM` treats two nulls as equal, field by field for rows.
     fn distinct_from(
         &self,
         left: &ast::Expr,
         right: &ast::Expr,
         distinct: bool,
+        scope: &Scope,
+        span: Span,
+    ) -> Result<Expr> {
+        fn unparenthesized(mut value: &ast::Expr) -> &ast::Expr {
+            while let ast::Expr::Nested(inner) = value {
+                value = inner;
+            }
+            value
+        }
+
+        let same = match (unparenthesized(left), unparenthesized(right)) {
+            (ast::Expr::Tuple(left), ast::Expr::Tuple(right)) => {
+                if left.len() != right.len() || left.is_empty() {
+                    return Err(invalid(
+                        detail::INVALID_STATEMENT,
+                        "compared row values need the same number of fields",
+                        span,
+                    ));
+                }
+                let fields = left
+                    .iter()
+                    .zip(right)
+                    .map(|(a, b)| self.not_distinct(a, b, scope, span))
+                    .collect::<Result<Vec<_>>>()?;
+                connective(r::Connective::And, fields, span)?
+            }
+            _ => self.not_distinct(left, right, scope, span)?,
+        };
+        negate(same, distinct, span)
+    }
+
+    fn not_distinct(
+        &self,
+        left: &ast::Expr,
+        right: &ast::Expr,
         scope: &Scope,
         span: Span,
     ) -> Result<Expr> {
@@ -674,15 +709,14 @@ impl Translator<'_> {
         )?;
         let null =
             |value: Expr| Expr::new(ExprKind::Unary(r::Unary::IsNull, Box::new(value)), span);
-        let same = call(
+        call(
             "coalesce",
             vec![
                 equal,
                 connective(r::Connective::And, vec![null(left)?, null(right)?], span)?,
             ],
             span,
-        )?;
-        negate(same, distinct, span)
+        )
     }
 
     /// `LIKE` with a literal pattern of at most a leading and a trailing `%`.
