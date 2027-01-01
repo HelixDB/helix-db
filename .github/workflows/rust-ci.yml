@@ -185,22 +185,19 @@ jobs:
       # The archive skips targets whose required features are off. List every
       # db test target that requires `index-lifecycle-testing` (but not
       # `production-scale`) here; the target-reference validator fails when
-      # one is missing. Unit tests that need the feature live in
-      # `lifecycle_testing_tests` modules; the filter runs only those from the
-      # library, so the archive's unit tests do not run twice. Nextest runs
-      # each test in its own process, so suites that serialize on a
-      # process-wide lock still run in parallel.
+      # one is missing. The library's `lifecycle_testing_tests` modules run in
+      # the benchmark-feature job, which builds the unit tests with a feature
+      # on anyway. Nextest runs each test in its own process, so suites that
+      # serialize on a process-wide lock still run in parallel.
       - run: >-
           cargo nextest run --profile ci --locked -p db
           --features index-lifecycle-testing
-          --lib
           --test index_lifecycle_contracts
           --test production_index_operation_queue
           --test production_text_correctness_regressions
           --test production_text_queue_contracts
           --test production_substring_differential
-          -E 'kind(test) or test(/::lifecycle_testing_tests::/)'
-          --partition hash:${{ matrix.partition }}/3
+          --partition slice:${{ matrix.partition }}/3
 
   doctests:
     name: Doctests and planner corpus
@@ -259,7 +256,7 @@ jobs:
           --test bench_internals_contracts
 
   benchmark-feature:
-    name: Async index benchmark feature
+    name: Feature-gated unit tests
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -271,9 +268,12 @@ jobs:
         with:
           prefix-key: v0-rust-${{ env.CACHE_WEEK }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Benchmark unit tests
+      - uses: taiki-e/install-action@nextest
+      # The other library tests run without these features in the archive.
+      - name: Benchmark and lifecycle unit tests
         run: >-
-          cargo test --locked -p db -p server --lib
-          --features server/async-index-benchmark benchmark::
+          cargo nextest run --profile ci --locked -p db -p server --lib
+          --features server/async-index-benchmark,db/index-lifecycle-testing
+          -E 'test(/benchmark/) or test(/::lifecycle_testing_tests::/)'
       - name: Benchmark doctests
         run: cargo test --locked -p server --doc --features async-index-benchmark benchmark

@@ -72,9 +72,9 @@ Cargo discovers these targets:
 `cargo test -p db --all-targets` skips targets that require
 `index-lifecycle-testing`, `bench-internals`, or `production-scale`. The `DB
 feature-gated contracts` job in `.github/workflows/rust-ci.yml` runs
-each `index-lifecycle-testing` test target by name, plus the library's
-`lifecycle_testing_tests` modules, so a new feature-gated target must be added
-there. `bench-internals` exposes `db::bench_internals`, the internal fixtures
+each `index-lifecycle-testing` test target by name, so a new feature-gated
+target must be added there; its `Feature-gated unit tests` job runs the
+library's `lifecycle_testing_tests` modules. `bench-internals` exposes `db::bench_internals`, the internal fixtures
 the benches drive, and nothing else; `production-scale` exposes
 `db::production_scale` for the release soaks.
 

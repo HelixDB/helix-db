@@ -545,7 +545,7 @@ def module_file(declaring: Path, name: str, path: str | None) -> Path | None:
 
 
 def validate_lifecycle_testing_unit_tests(root: Path) -> list[str]:
-    """Keep feature-gated unit tests where the contracts job selects them.
+    """Keep feature-gated unit tests in the modules Rust CI selects by name.
 
     `--all-targets` builds the library without `index-lifecycle-testing`, so a
     workflow runs the library's `lifecycle_testing_tests` modules by name. That
