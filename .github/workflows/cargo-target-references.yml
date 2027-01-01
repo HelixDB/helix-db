@@ -35,7 +35,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No rust-cache: only main may save an entry, and pushes to main do not
+      # run this workflow.
       - run: python3 scripts/validate-cargo-target-references.py
