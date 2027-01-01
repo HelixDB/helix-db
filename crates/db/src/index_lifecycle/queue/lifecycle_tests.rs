@@ -1499,8 +1499,6 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     const BOUND: Duration = Duration::from_secs(60);
 
     let store = Arc::new(GatedWalStore::default());
-    // For the reopened writer too: at 1 ms it can redo a lost step before the
-    // test reads the progress it resumed from.
     let config = || config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     let db = open(NAME, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     let mut documents = Documents::default();
@@ -1558,6 +1556,23 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     // The crash: the old writer never uploads again.
     drop(db);
 
+    // Read through a reader, which redoes no step: a writer may run the next
+    // one as soon as it opens.
+    let reader = HelixDB::open_reader_with_object_store_for_tests(
+        NAME,
+        Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
+    )
+    .await
+    .expect("a reader opens over the crashed writer");
+    for (id, durable) in ids.into_iter().zip(&durable) {
+        assert_eq!(
+            progress(&reader, id).await,
+            *durable,
+            "{id:?} is stored at its last durable step"
+        );
+    }
+    reader.close().await.unwrap();
+
     let db = tokio::time::timeout(
         BOUND,
         open(
@@ -1569,9 +1584,8 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     .await
     .expect("a new writer opens over the crashed one");
     for (id, durable) in ids.into_iter().zip(&durable) {
-        assert_eq!(
-            progress(&db, id).await,
-            *durable,
+        assert!(
+            progress(&db, id).await.entities >= durable.entities,
             "{id:?} resumes from its last durable step"
         );
     }
