@@ -320,6 +320,17 @@ fn joins_split_and_reject_by_rule() {
 }
 
 #[test]
+fn row_distinctness_requires_matching_field_counts() {
+    for predicate in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+        assert_error(
+            &format!("SELECT (1, 2) {predicate} (1, 2, 3)"),
+            category::SYNTAX_ERROR,
+            detail::INVALID_STATEMENT,
+        );
+    }
+}
+
+#[test]
 fn expressions_translate_with_sql_semantics() {
     for (sql, expected) in [
         (

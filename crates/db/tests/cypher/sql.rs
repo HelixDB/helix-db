@@ -150,6 +150,41 @@ async fn selects_return_sql_shaped_results() {
     );
 }
 
+#[tokio::test]
+async fn row_distinctness_compares_each_field_with_nulls() {
+    let service = movies().await;
+    assert_eq!(
+        rows(
+            &service,
+            "SELECT (1, 2) IS NOT DISTINCT FROM (1, 2) AS equal, \
+             (NULL, NULL) IS DISTINCT FROM (NULL, NULL) AS all_null, \
+             (NULL, 1) IS DISTINCT FROM (NULL, 2) AS unequal, \
+             (NULL, 1) IS DISTINCT FROM (2, 1) AS left_null, \
+             (2, 1) IS NOT DISTINCT FROM (NULL, 1) AS right_null",
+            json!({}),
+        )
+        .await,
+        json!([[true, false, true, true, false]])
+    );
+    for (predicate, expected) in [
+        ("IS NOT DISTINCT FROM", json!([["Ada"], ["Alan"]])),
+        ("IS DISTINCT FROM", json!([["Grace"]])),
+    ] {
+        assert_eq!(
+            rows(
+                &service,
+                &format!(
+                    "SELECT name FROM Person p WHERE ((?, p.missing, p.dept)) \
+                     {predicate} (?, ?, ?) ORDER BY name"
+                ),
+                json!([1, 1, null, "math"]),
+            )
+            .await,
+            expected
+        );
+    }
+}
+
 /// Joins read relationships, through a relationship table in the middle of
 /// a chain or a relationship table on its own.
 #[tokio::test]
