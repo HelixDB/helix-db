@@ -387,12 +387,14 @@ def runs_whole_test_targets(command: str) -> bool:
     return True
 
 
-def validate_feature_gated_tests_run(root: Path, catalog: Catalog) -> list[str]:
-    """Require a workflow to run every test target that `--all-targets` skips.
+def validate_named_tests_run(root: Path, catalog: Catalog) -> list[str]:
+    """Require a workflow to run every test target that only runs by name.
 
-    A reference counts only from a command that runs the whole target: a
-    filtered run of one test leaves the rest of the target unrun. Targets gated
-    on `production-scale` are release-scale soaks run on demand.
+    Those are the targets `--all-targets` skips for their required features,
+    and every db target: Rust CI runs the other crates with `--workspace
+    --exclude db`. A reference counts only from a command that runs the whole
+    target: a filtered run of one test leaves the rest of the target unrun.
+    Targets gated on `production-scale` are release-scale soaks run on demand.
     """
     referenced = {
         match.group("name")
@@ -403,11 +405,11 @@ def validate_feature_gated_tests_run(root: Path, catalog: Catalog) -> list[str]:
         if match.group("flag") == "--test"
     }
     return [
-        f"{package} test target {name!r} requires {', '.join(features)} "
-        "but no workflow runs the whole target with --test"
+        f"no workflow runs the whole {package} test target {name!r} with --test "
+        f"(required features: {', '.join(features) or 'none'})"
         for (package, kind, name), features in sorted(catalog.required_features.items())
         if kind == "test"
-        and features
+        and (features or package == "db")
         and "production-scale" not in features
         and name not in referenced
     ]
@@ -971,7 +973,7 @@ def main() -> int:
     catalog = load_catalog(root)
     errors = []
     errors.extend(validate_references(root, catalog, automation_files(root)))
-    errors.extend(validate_feature_gated_tests_run(root, catalog))
+    errors.extend(validate_named_tests_run(root, catalog))
     errors.extend(validate_benches_run(root, catalog))
     errors.extend(validate_rust_ci_paths(root))
     errors.extend(validate_lifecycle_testing_unit_tests(root))

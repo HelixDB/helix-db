@@ -69,13 +69,19 @@ Cargo discovers these targets:
 | `vector_memory_store` | `bench` | `crates/db/benches/vector_memory_store.rs` | Requires `bench-internals`. Measures resident vector-memory hydration from on-disk SSTs: retained heap against charged bytes, hydration time and allocations, and warm lookup latency. |
 | `write_path_mutations` | `bench` | `crates/db/benches/write_path_mutations.rs` | Measures graph mutation write paths. |
 
+`.github/workflows/rust-ci.yml` runs these targets in separate jobs. `DB unit
+tests` runs the library from its own archive. `DB integration tests` runs every
+example and, by name, each test target without required features, so a new db
+test target must be added there; the target-reference validator fails until it
+is.
+
 `cargo test -p db --all-targets` skips targets that require
 `index-lifecycle-testing`, `bench-internals`, or `production-scale`. The `DB
-feature-gated contracts` job in `.github/workflows/rust-ci.yml` runs
-each `index-lifecycle-testing` test target by name, so a new feature-gated
-target must be added there; its `Feature-gated unit tests` job runs the
-library's `lifecycle_testing_tests` modules. `bench-internals` exposes `db::bench_internals`, the internal fixtures
-the benches drive, and nothing else; `production-scale` exposes
+feature-gated contracts` job runs each `index-lifecycle-testing` test target by
+name, so a new feature-gated target must be added there, and the `Feature-gated
+unit tests` job runs the library's `lifecycle_testing_tests` modules.
+`bench-internals` exposes `db::bench_internals`, the internal fixtures the
+benches drive, and nothing else; `production-scale` exposes
 `db::production_scale` for the release soaks.
 
 The `queue_acceptance_verify` example is an existing-database acceptance
