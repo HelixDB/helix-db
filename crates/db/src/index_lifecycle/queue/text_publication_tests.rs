@@ -19,7 +19,7 @@ use super::publication::{NextTarget, PublicationOutcome, QueuePublisher};
 use super::publication_tests::batch_limits;
 use super::tests::{
     add_text, all_keys, conflict_next_commit, node_count, open, publisher_with_limits, queue,
-    queued, release_within_operand_bound, target, text_of,
+    queued, release_within_operand_bound, target, text_of, DEFAULT_WAL_FLUSH_MS,
 };
 use super::QueueTarget;
 use crate::config::{
@@ -1045,7 +1045,8 @@ async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_
     let db = open(
         "text-retained-uncommitted",
         Arc::clone(&gate) as Arc<dyn ObjectStore>,
-        queued(IndexOperationQueueTuning::default()),
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS),
     )
     .await;
     install(&db, None).await;
@@ -1123,6 +1124,9 @@ async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_
     // keeps no queue.
     set(&db, entity, "body", "fig").await;
     set(&db, entity, "body", "lime").await;
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
     gate.fail();
     assert_eq!(
         narrow.publish_once(target).await.unwrap(),

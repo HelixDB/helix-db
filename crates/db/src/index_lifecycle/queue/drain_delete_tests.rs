@@ -595,6 +595,9 @@ async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
     let first = add_doc(&db, vec![0.0, 0.0], "a").await.unwrap();
     let second = add_doc(&db, vec![1.0, 1.0], "b").await.unwrap();
     let target = super::tests::target(&db, QueueFamily::Vector).await;
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
     gate.fail();
     assert_eq!(
         publisher(&db).publish_once(target).await.unwrap(),
