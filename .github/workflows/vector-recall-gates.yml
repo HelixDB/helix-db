@@ -8,7 +8,8 @@ name: Vector recall gates
 # `public_vector_search_keeps_recall_for_every_metric`
 # (`production_vector_planner`) for the public path end to end.
 # These are the large ones: too slow for a pull request, so they run nightly
-# and on demand.
+# and on demand. They build without rust-cache: their entries would push the
+# pull-request caches out of the full repository cache.
 
 on:
   schedule:
@@ -37,7 +38,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
       - name: Recall@10 over 100 queries, then DROP, compaction and residue
         run: >-
           cargo test --release --locked -p db --features production-scale
@@ -51,7 +51,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
       - name: Scoped search recall and filter semantics
         run: >-
           cargo test --release --locked -p db --features production-scale
@@ -61,11 +60,10 @@ jobs:
   hnsw-recall:
     name: HNSW recall and throughput diagnostic
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
       - name: Vector kernel recall and throughput diagnostic
         run: >-
           cargo test --release --locked -p db --lib

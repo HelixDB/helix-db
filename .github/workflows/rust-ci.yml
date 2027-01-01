@@ -193,10 +193,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+      # No rust-cache: a cold build still finishes well before the unit tests,
+      # and this was the largest entry in the full repository cache.
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --workspace --doc
       - run: scripts/planner-normalized-corpus.sh
 
