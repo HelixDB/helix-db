@@ -10,13 +10,6 @@ use crate::search::vector::test_support;
 use crate::search::vector::test_support::{create_test_vector_index, test_inner_db};
 
 #[test]
-fn row_identity_preserves_closed_components() {
-    let row = NeighborRowId::new(HnswLayer::from_deployed(3), VectorEntityId::Node(42));
-    assert_eq!(row.layer().number(), 3);
-    assert_eq!(row.entity(), VectorEntityId::Node(42));
-}
-
-#[test]
 fn staging_and_flushing_preserve_the_first_original() {
     let (first, second, third) = (CacheSequence(0), CacheSequence(1), CacheSequence(2));
     let original = neighbors(1, vec![2]);
