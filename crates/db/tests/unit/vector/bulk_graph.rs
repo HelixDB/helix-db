@@ -34,6 +34,12 @@ use crate::search::vector::{
 const THREADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 const ONE_THREAD: NonZeroUsize = NonZeroUsize::MIN;
 
+/// Whether the two comparisons with a serially written graph run at the size
+/// `cloud-launch-nightly.yml` uses; pull requests build a smaller graph.
+fn full_size() -> bool {
+    std::env::var_os("BULK_GRAPH_FULL_SIZE").is_some()
+}
+
 /// Deterministic source: `count` vectors of `dimension` components with
 /// entity IDs `10, 20, ..` and layers drawn as the lifecycle draws them.
 fn source(seed: u64, count: usize, dimension: usize, ml: f32) -> Vec<(NodeId, Vec<f32>, u16)> {
@@ -722,7 +728,8 @@ async fn one_thread_build_stores_the_serial_build_rows() {
 async fn concurrent_build_is_symmetric_linked_and_searchable() {
     let dimension = 12;
     let config = config(dimension, 8);
-    let source = source(7, 6_000, dimension, config.ml);
+    let nodes = if full_size() { 6_000 } else { 2_000 };
+    let source = source(7, nodes, dimension, config.ml);
     let index = index::<Euclidean>(dimension);
     let config = VectorIndexConfig {
         index_name: index.name().to_string(),
@@ -737,7 +744,7 @@ async fn concurrent_build_is_symmetric_linked_and_searchable() {
     store_serially(&serial, &index, &source, &config).await;
 
     let metadata = index.get_metadata(bulk.as_ref()).await.unwrap().unwrap();
-    assert_eq!(metadata.count, 6_000);
+    assert_eq!(metadata.count, nodes as u64);
     assert_eq!(
         metadata
             .entry_point
@@ -1606,7 +1613,8 @@ fn memory_estimate_covers_the_held_bytes() {
     let config = config(dimension, 16);
     let source = source(13, 20_000, dimension, config.ml);
     let parameters = BulkParameters::try_from_config(&config).unwrap();
-    let graph = built::<Euclidean>(&source, &config, THREADS);
+    // Construction allocates every row before it links the first vector.
+    let graph = BulkGraph::allocated(vectors::<Euclidean>(&source), parameters);
     let held = graph
         .vectors
         .chunks
@@ -1949,7 +1957,8 @@ async fn found_by_own_vector<D: Distance>(
 async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     let dimension = 8;
     let config = config(dimension, 6);
-    let mut source = source(41, 4_000, dimension, config.ml);
+    let nodes = if full_size() { 4_000 } else { 1_000 };
+    let mut source = source(41, nodes, dimension, config.ml);
     // Exact copies among the built entities.
     (0..source.len())
         .step_by(10)
@@ -1983,7 +1992,7 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
     };
     let top = source.iter().map(|(_, _, layer)| *layer).max().unwrap();
     // New entities between the built ones and above them.
-    let inserted = (0..600_u64)
+    let inserted = (0..nodes as u64 * 3 / 20)
         .map(|new| {
             let layer = vector::select_layer(config.ml, &mut rng);
             SerialWrite::Upsert(new * 71 + 5, vector(&mut rng), layer)
@@ -2031,7 +2040,7 @@ async fn serial_writes_keep_a_concurrently_built_graph_well_formed() {
         }
     }
     let gone = gone.into_iter().collect::<Vec<_>>();
-    assert!(deleted.len() > 400 && gone.len() < deleted.len());
+    assert!(deleted.len() > nodes / 10 && gone.len() < deleted.len());
 
     let searchable = test_support::TestVectorIndex::<Euclidean>::new(
         test_support::configured_like::<Euclidean>(

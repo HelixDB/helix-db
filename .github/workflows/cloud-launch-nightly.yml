@@ -225,6 +225,15 @@ jobs:
           search::vector::hnsw::mutation::locator_tests::stray_locators_never_survive_a_delete_or_upsert
           index_lifecycle::queue::planning_session_tests::every_session_policy_publishes_the_pinned_golden_graph
           --include-ignored --exact --nocapture
+      # Pull requests compare smaller graphs; this runs the full-size ones.
+      - name: Full-size bulk-built graphs against serially written ones
+        env:
+          BULK_GRAPH_FULL_SIZE: "1"
+        run: >-
+          cargo test --release -p db --lib --
+          search::vector::hnsw::bulk::tests::concurrent_build_is_symmetric_linked_and_searchable
+          search::vector::hnsw::bulk::tests::serial_writes_keep_a_concurrently_built_graph_well_formed
+          --exact --nocapture
 
   vector-lifecycle:
     name: Bounded 8k vector lifecycle
