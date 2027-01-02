@@ -58,9 +58,9 @@ not apply this bucket.
 
 | Plan | Sustained rate | Burst capacity |
 | --- | ---: | ---: |
-| Idea | 5 requests per second | 10 requests |
-| Startup | 10 requests per second | 20 requests |
-| Growth | 20 requests per second | 40 requests |
+| Idea | 5 requests per second | 40 requests |
+| Startup | 10 requests per second | 80 requests |
+| Growth | 20 requests per second | 160 requests |
 
 Database-specific overrides can change the sustained rate and burst capacity, but not the
 query attempt budget, which comes from the plan. The values assigned to your database take
