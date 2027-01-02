@@ -82,6 +82,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
+      - run: python3 -m unittest discover -s scripts/tests
       # Exact test-filter references compile test binaries, so they run in
       # cargo-target-references.yml only when a referenced target can change.
       - run: python3 scripts/validate-cargo-target-references.py --skip-test-filters
@@ -96,8 +97,11 @@ jobs:
           cargo clippy --locked -p db -p server --lib --bins --profile test
           --features server/async-index-benchmark -- -D warnings
 
+  # Crate db's unit tests are about 90% of all test time, so they get their own
+  # archive and partitions. `workspace-tests` and `db-integration-tests` build
+  # and run the rest meanwhile.
   build-tests:
-    name: Build test archive
+    name: Build db unit-test archive
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -110,26 +114,28 @@ jobs:
       # set the pull request's time do this.
       - name: Name the cache week
         run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
+      # The jobs that build only `-p db` compile the same dependencies, so they
+      # share this entry and only this job saves it. Other package selections
+      # turn on other dependency features and would rebuild about 140 crates.
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v0-rust-${{ env.CACHE_WEEK }}
+          shared-key: db-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
-      # Bench targets have custom harnesses that nextest cannot list; the
-      # doctests job runs them in test mode instead.
-      - name: Build every workspace test target once
+      - name: Build the db unit tests once
         run: >-
-          cargo nextest archive --locked --workspace --lib --bins --tests --examples
-          --archive-file nextest-archive.tar.zst
+          cargo nextest archive --locked -p db --lib
+          --archive-file db-unit-tests.tar.zst
       - uses: actions/upload-artifact@v4
         with:
-          name: nextest-archive
-          path: nextest-archive.tar.zst
+          name: db-unit-tests
+          path: db-unit-tests.tar.zst
           if-no-files-found: error
           retention-days: 1
 
   test:
-    name: Tests (partition ${{ matrix.partition }}/8)
+    name: DB unit tests (partition ${{ matrix.partition }}/8)
     needs: build-tests
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -139,24 +145,78 @@ jobs:
         partition: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/download-artifact@v5
+        with:
+          name: db-unit-tests
+      # Slices deal tests out in name order, which spreads each module's slow
+      # tests over the partitions.
+      - name: Run partition
+        run: >-
+          cargo nextest run --profile ci
+          --archive-file db-unit-tests.tar.zst
+          --workspace-remap . --extract-to . --extract-overwrite
+          --partition slice:${{ matrix.partition }}/8
+
+  workspace-tests:
+    name: Tests outside crate db
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: sdks/typescript/package-lock.json
       - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Name the cache week
+        run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust-${{ env.CACHE_WEEK }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
+      # The CLI's TypeScript runtime test needs the SDK's packages.
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: sdks/typescript
-      - uses: actions/download-artifact@v5
+      # Bench targets have custom harnesses that nextest cannot list; the
+      # benches job runs them in test mode instead.
+      - run: >-
+          cargo nextest run --profile ci --locked
+          --workspace --exclude db --lib --bins --tests --examples
+
+  db-integration-tests:
+    name: DB integration tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Name the cache week
+        run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: nextest-archive
-      - name: Run partition
-        run: >-
-          cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
-          --workspace-remap . --extract-to . --extract-overwrite
-          --partition hash:${{ matrix.partition }}/8
+          prefix-key: v0-rust-${{ env.CACHE_WEEK }}
+          shared-key: db-tests
+          save-if: false
+      - uses: taiki-e/install-action@nextest
+      # `--tests` would also build db's unit tests, so name every db test
+      # target without required features. The target-reference validator fails
+      # when one is missing.
+      - run: >-
+          cargo nextest run --profile ci --locked -p db --examples
+          --test backup_gc_filter --test backup_gc_filter_logs
+          --test backup_object_store_source --test edge_stream_drop
+          --test hybrid_cache_reuse --test mutation_count_visibility
+          --test mutation_stream_state --test object_storage_contract
+          --test production_contracts --test production_cypher_contracts
+          --test production_index_delete_regressions
+          --test production_row_mode_contract --test production_vector_planner
+          --test public_encoding_compatibility --test stored_writer_epoch
+          --test unique_edge_index_enforcement --test unique_edge_index_reads
+          --test unique_index_enforcement --test writer_fence_contract
 
   feature-contracts:
     name: DB feature-gated contracts (partition ${{ matrix.partition }}/3)
@@ -175,32 +235,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Name the cache week
         run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
-      # The legs build the same thing and share the job's one cache entry
-      # (the key names the job, not the matrix), so only the first saves it.
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v0-rust-${{ env.CACHE_WEEK }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
+          shared-key: db-tests
+          save-if: false
       - uses: taiki-e/install-action@nextest
-      # The archive skips targets whose required features are off. List every
-      # db test target that requires `index-lifecycle-testing` (but not
+      # db-integration-tests leaves out targets that need a feature. List
+      # every db test target that requires `index-lifecycle-testing` (but not
       # `production-scale`) here; the target-reference validator fails when
-      # one is missing. Unit tests that need the feature live in
-      # `lifecycle_testing_tests` modules; the filter runs only those from the
-      # library, so the archive's unit tests do not run twice. Nextest runs
-      # each test in its own process, so suites that serialize on a
-      # process-wide lock still run in parallel.
+      # one is missing. The library's `lifecycle_testing_tests` modules run in
+      # the benchmark-feature job, which builds the unit tests with a feature
+      # on anyway. Nextest runs each test in its own process, so suites that
+      # serialize on a process-wide lock still run in parallel.
       - run: >-
           cargo nextest run --profile ci --locked -p db
           --features index-lifecycle-testing
-          --lib
           --test index_lifecycle_contracts
           --test production_index_operation_queue
           --test production_text_correctness_regressions
           --test production_text_queue_contracts
           --test production_substring_differential
-          -E 'kind(test) or test(/::lifecycle_testing_tests::/)'
-          --partition hash:${{ matrix.partition }}/3
+          --partition slice:${{ matrix.partition }}/3
 
   doctests:
     name: Doctests and planner corpus
@@ -259,7 +315,7 @@ jobs:
           --test bench_internals_contracts
 
   benchmark-feature:
-    name: Async index benchmark feature
+    name: Feature-gated unit tests
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -271,9 +327,12 @@ jobs:
         with:
           prefix-key: v0-rust-${{ env.CACHE_WEEK }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Benchmark unit tests
+      - uses: taiki-e/install-action@nextest
+      # The other library tests run without these features in the jobs above.
+      - name: Benchmark and lifecycle unit tests
         run: >-
-          cargo test --locked -p db -p server --lib
-          --features server/async-index-benchmark benchmark::
+          cargo nextest run --profile ci --locked -p db -p server --lib
+          --features server/async-index-benchmark,db/index-lifecycle-testing
+          -E 'test(/benchmark/) or test(/::lifecycle_testing_tests::/)'
       - name: Benchmark doctests
         run: cargo test --locked -p server --doc --features async-index-benchmark benchmark
