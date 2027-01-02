@@ -107,21 +107,24 @@ class CargoTargetReferenceTests(unittest.TestCase):
             root = Path(directory)
             workflows = root / ".github" / "workflows"
             workflows.mkdir(parents=True)
-            (workflows / "ci.yml").write_text(
+            (workflows / "rust-ci.yml").write_text(
                 "steps:\n  - run: >-\n      cargo test -p db\n"
                 "      --features bench-internals --test listed_contracts\n"
                 "  - run: cargo nextest run -p db --examples --test named_default\n"
                 "  - run: cargo test -p db --test filtered_contracts one_test -- --exact\n"
                 "  - run: cargo clippy -p db --test unlisted_contracts\n"
             )
+            (workflows / "nightly.yml").write_text(
+                "steps:\n  - run: cargo test --release -p db --test unnamed_default\n"
+            )
             self.assertEqual(
                 MODULE.validate_named_tests_run(root, catalog),
                 [
-                    "no workflow runs the whole db test target 'filtered_contracts' "
+                    "rust-ci.yml does not run the whole db test target 'filtered_contracts' "
                     "with --test (required features: index-lifecycle-testing)",
-                    "no workflow runs the whole db test target 'unlisted_contracts' "
+                    "rust-ci.yml does not run the whole db test target 'unlisted_contracts' "
                     "with --test (required features: index-lifecycle-testing)",
-                    "no workflow runs the whole db test target 'unnamed_default' "
+                    "rust-ci.yml does not run the whole db test target 'unnamed_default' "
                     "with --test (required features: none)",
                 ],
             )

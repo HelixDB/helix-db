@@ -388,24 +388,24 @@ def runs_whole_test_targets(command: str) -> bool:
 
 
 def validate_named_tests_run(root: Path, catalog: Catalog) -> list[str]:
-    """Require a workflow to run every test target that only runs by name.
+    """Require Rust CI to run every test target that only runs by name.
 
     Those are the targets `--all-targets` skips for their required features,
     and every db target: Rust CI runs the other crates with `--workspace
     --exclude db`. A reference counts only from a command that runs the whole
     target: a filtered run of one test leaves the rest of the target unrun.
+    A nightly or on-demand workflow does not count, as it tests no pull request.
     Targets gated on `production-scale` are release-scale soaks run on demand.
     """
     referenced = {
         match.group("name")
-        for path in (root / ".github" / "workflows").glob("*.yml")
-        for command in commands(path)
+        for command in commands(root / ".github" / "workflows" / "rust-ci.yml")
         if runs_whole_test_targets(command)
         for match in REFERENCE.finditer(command)
         if match.group("flag") == "--test"
     }
     return [
-        f"no workflow runs the whole {package} test target {name!r} with --test "
+        f"rust-ci.yml does not run the whole {package} test target {name!r} with --test "
         f"(required features: {', '.join(features) or 'none'})"
         for (package, kind, name), features in sorted(catalog.required_features.items())
         if kind == "test"
