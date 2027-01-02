@@ -3062,8 +3062,8 @@ async fn a_store_whose_compactor_has_work_is_not_reclaimed() {
         retention_min_seq: Some(u64::MAX),
     };
     assert!(!registry.discardable(&job).is_empty());
-    // A reclaim shows in `.compactions` the moment it submits a compaction,
-    // seconds before a worker claims it and a row goes.
+    // A reclaim shows in `.compactions` the moment it submits a compaction, and
+    // the last one to finish stays listed there.
     let submitted = || async {
         admin(&db)
             .read_compactions(None)
