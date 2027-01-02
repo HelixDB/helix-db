@@ -18,7 +18,7 @@ use super::publication::PublicationOutcome;
 use super::publication_tests::batch_limits;
 use super::tests::{
     conflict_next_commit, install_vector_and_text, open, publisher_with_limits, queue, queued,
-    target,
+    target, DEFAULT_WAL_FLUSH_MS,
 };
 use super::QueueTarget;
 use crate::config::{
@@ -602,7 +602,8 @@ async fn publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_uncer
     let db = open(
         "queue-retained-uncommitted",
         Arc::clone(&gate) as Arc<dyn ObjectStore>,
-        queued(IndexOperationQueueTuning::default()),
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS),
     )
     .await;
     db.install_index_for_tests(
@@ -686,6 +687,9 @@ async fn publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_uncer
     // keeps no queue.
     update(&db, entity, [1.0, 1.0], "third move").await;
     update(&db, entity, [2.0, 2.0], "fourth move").await;
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
     gate.fail();
     assert_eq!(
         narrow.publish_once(target).await.unwrap(),

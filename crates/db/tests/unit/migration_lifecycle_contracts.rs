@@ -117,9 +117,15 @@ fn database(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4())
 }
 
+/// Opens a raw writer that flushes every millisecond, so fixture writes do
+/// not each wait out SlateDB's 100 ms default.
 async fn raw(database: &str, store: Arc<dyn ObjectStore>) -> Db {
     Db::builder(database, store)
         .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .with_settings(slatedb::Settings {
+            flush_interval: Some(std::time::Duration::from_millis(1)),
+            ..slatedb::Settings::default()
+        })
         .build()
         .await
         .expect("migration contract raw database opens")

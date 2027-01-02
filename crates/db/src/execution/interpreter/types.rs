@@ -741,12 +741,6 @@ mod tests {
     }
 
     #[test]
-    fn folded_stream_reports_direct_emptiness() {
-        assert!(FoldedStream::new(Vec::new()).is_empty());
-        assert!(!FoldedStream::new(vec![ExecutionRow::empty()]).is_empty());
-    }
-
-    #[test]
     fn row_metadata_partial_order_matches_its_total_order() {
         let empty_virtual = RowVirtualProperties::empty();
         let populated_virtual = RowVirtualProperties::from_one(

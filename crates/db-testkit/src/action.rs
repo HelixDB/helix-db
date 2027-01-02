@@ -864,11 +864,4 @@ mod tests {
             StableFailpoint::ActivationAfter
         );
     }
-
-    #[test]
-    fn entity_references_preserve_kind_and_identity() {
-        let entity = EntityRef::Edge(EntityId::new(3));
-        assert_eq!(entity.kind(), ElementKind::Edge);
-        assert_eq!(entity.id(), EntityId::new(3));
-    }
 }

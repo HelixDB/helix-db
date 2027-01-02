@@ -965,9 +965,7 @@ async fn moving_a_value_to_a_later_node_mid_build_does_not_block() {
     for round in 0..10 {
         let db = open(memory(&format!("unique-move-up-{round}"))).await;
         let low = add(&db, "x@x").await.unwrap();
-        for seed in 0..2_000 {
-            add(&db, &format!("seed-{seed}@x")).await.unwrap();
-        }
+        seed(&db, "seed", 2_000).await;
         let high = add(&db, "z@x").await.unwrap();
         let operation = create_unique_index(&db, "email").await;
         tokio::time::sleep(Duration::from_millis(round * 2)).await;

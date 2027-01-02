@@ -80,15 +80,33 @@ async fn open(database: &str) -> HelixDB {
 }
 
 /// Opens a writer whose compaction scheduler never proposes a compaction, so
-/// the only compactions are the ones a contract submits.
+/// the only compactions are the ones a contract submits, which run at once.
 async fn open_quiet(token: ProcessLocalDatabaseToken) -> HelixDB {
+    open_quiet_polling(token, POLL).await
+}
+
+/// SlateDB's default poll interval of the compactor and its worker. A contract
+/// that acts while a compaction is in flight polls this slowly, so what it
+/// submits stays in flight for seconds.
+const UNHURRIED: Duration = Duration::from_secs(5);
+
+/// [`open_quiet`] with a compactor and worker that look for work `every` so
+/// often. Commits and manifest changes show within a moment either way.
+async fn open_quiet_polling(token: ProcessLocalDatabaseToken, every: Duration) -> HelixDB {
     let never = ["min_compaction_sources", "max_compaction_sources"]
         .map(|option| (option.to_string(), "1000000".to_string()));
     HelixDB::open_with_config(
         HelixDbSource::InMemoryToken { token },
         crate::DbConfig::new().with_slate_settings(slatedb::Settings {
+            flush_interval: Some(Duration::from_millis(1)),
+            manifest_poll_interval: POLL,
             compactor_options: Some(slatedb::config::CompactorOptions {
+                poll_interval: every,
                 scheduler_options: HashMap::from(never),
+                worker: Some(slatedb::config::CompactionWorkerOptions {
+                    compactions_poll_interval: every,
+                    ..slatedb::config::CompactionWorkerOptions::default()
+                }),
                 ..slatedb::config::CompactorOptions::default()
             }),
             ..slatedb::Settings::default()
@@ -1461,7 +1479,7 @@ async fn a_table_that_starts_and_ends_under_an_entry_counts_its_prefixes_between
 /// it does its work.
 #[tokio::test]
 async fn a_reclaims_wait_bounds_the_wait_for_a_pass_under_way() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-lock-wait").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-lock-wait", POLL).await;
     let retirer = retirer(&db).await;
     let submitted = || async {
         admin(&db)
@@ -2439,7 +2457,11 @@ async fn a_compaction_that_kept_the_rows_restarts_the_proof() {
 /// it, then tracks its output, which still holds the rows.
 #[tokio::test]
 async fn a_compaction_in_flight_when_an_entry_is_armed_is_waited_for() {
-    let db = open_quiet(ProcessLocalDatabaseToken::new("dropped-retire-in-flight").unwrap()).await;
+    let db = open_quiet_polling(
+        ProcessLocalDatabaseToken::new("dropped-retire-in-flight").unwrap(),
+        UNHURRIED,
+    )
+    .await;
     db.wait_for_background_migrations().await;
     let admin = admin(&db);
     // A compaction commits within about a second of writing its output, so
@@ -2523,7 +2545,11 @@ async fn a_compaction_in_flight_when_an_entry_is_armed_is_waited_for() {
 /// compaction it submitted goes on: the entry retires through it.
 #[tokio::test]
 async fn a_reclaim_that_outlives_its_wait_returns_and_its_compaction_goes_on() {
-    let db = open_quiet(ProcessLocalDatabaseToken::new("dropped-reclaim-timeout").unwrap()).await;
+    let db = open_quiet_polling(
+        ProcessLocalDatabaseToken::new("dropped-reclaim-timeout").unwrap(),
+        UNHURRIED,
+    )
+    .await;
     db.wait_for_background_migrations().await;
     for seed in 0..48 {
         add(&db, "Gone", seed).await;
@@ -3036,8 +3062,8 @@ async fn a_store_whose_compactor_has_work_is_not_reclaimed() {
         retention_min_seq: Some(u64::MAX),
     };
     assert!(!registry.discardable(&job).is_empty());
-    // A reclaim shows in `.compactions` the moment it submits a compaction,
-    // seconds before a worker claims it and a row goes.
+    // A reclaim shows in `.compactions` the moment it submits a compaction, and
+    // the last one to finish stays listed there.
     let submitted = || async {
         admin(&db)
             .read_compactions(None)
@@ -3318,8 +3344,9 @@ async fn compact_l0(db: &HelixDB) {
 /// holds the rows of the dropped `Gone` index among others, the newer run
 /// holds none of them. Returns the store and the prefixes of the dropped
 /// rows, with the entry armed and its proof tracking the older run's tables.
-async fn two_runs_and_a_drop(database: &str) -> (HelixDB, Vec<Bytes>) {
-    let db = open_quiet(ProcessLocalDatabaseToken::new(database).unwrap()).await;
+/// Its compactor looks for work `every` so often.
+async fn two_runs_and_a_drop(database: &str, every: Duration) -> (HelixDB, Vec<Bytes>) {
+    let db = open_quiet_polling(ProcessLocalDatabaseToken::new(database).unwrap(), every).await;
     db.wait_for_background_migrations().await;
     // Enough rows that the nodes, which stay, and the index rows, which go,
     // each fill many blocks: the estimate of the dropped bytes is good to a
@@ -3346,7 +3373,7 @@ async fn two_runs_and_a_drop(database: &str) -> (HelixDB, Vec<Bytes>) {
 /// outcome counts the bytes of the one run.
 #[tokio::test]
 async fn a_reclaim_rewrites_only_the_sorted_run_that_holds_the_dropped_rows() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-scope").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-scope", POLL).await;
     let before = sorted_runs(&db).await;
     let (holding, apart) = (
         *before.keys().next().expect("the older run"),
@@ -3426,7 +3453,7 @@ async fn a_reclaim_rewrites_only_the_sorted_run_that_holds_the_dropped_rows() {
 /// rewrites the same run.
 #[tokio::test]
 async fn the_writer_leaves_dropped_rows_in_a_run_not_worth_rewriting_and_a_caller_does_not() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-declined").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-declined", POLL).await;
     let before = sorted_runs(&db).await;
     let holding = *before.keys().next().expect("the older run");
     let storage = db.dropped_index_storage();
@@ -3505,7 +3532,7 @@ async fn the_writer_leaves_dropped_rows_in_a_run_not_worth_rewriting_and_a_calle
 /// the run, a requested reclaim rewrites it.
 #[tokio::test]
 async fn a_caller_reclaims_a_run_the_writer_would_leave() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-caller").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-caller", POLL).await;
     let before = sorted_runs(&db).await;
     let holding = *before.keys().next().expect("the older run");
     assert!(matches!(
@@ -3607,7 +3634,7 @@ async fn a_reclaim_compacts_the_l0_tables_from_the_newest_that_holds_dropped_row
 /// the writer's reclaim does and a caller's goes on.
 #[tokio::test]
 async fn a_reclaim_starts_nothing_that_a_compaction_in_flight_is_rewriting() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-busy").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-busy", UNHURRIED).await;
     let before = sorted_runs(&db).await;
     let always = Reclaimer::IdleStore(Worth {
         small_run_bytes: u64::MAX,
@@ -3689,7 +3716,7 @@ async fn a_reclaim_starts_nothing_that_a_compaction_in_flight_is_rewriting() {
 /// a compaction of the L0 tables, it takes the second.
 #[tokio::test]
 async fn a_callers_reclaim_runs_beside_a_compaction_of_other_tables() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-beside").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-beside", UNHURRIED).await;
     add(&db, "Other", 1000).await;
     flush(&db).await;
     let manifest = admin(&db)
@@ -3761,7 +3788,7 @@ async fn a_callers_reclaim_runs_beside_a_compaction_of_other_tables() {
 /// finishes the job.
 #[tokio::test]
 async fn a_reclaim_never_takes_the_last_free_slot() {
-    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-last-slot").await;
+    let (db, prefixes) = two_runs_and_a_drop("dropped-reclaim-last-slot", UNHURRIED).await;
     let before = sorted_runs(&db).await;
     let HelixStorage::Writer(shared) = db.storage() else {
         panic!("the contract opens a writer");
@@ -3879,7 +3906,11 @@ async fn a_reclaim_never_takes_the_last_free_slot() {
 /// it says the store is busy, and that compaction discards the rows.
 #[tokio::test]
 async fn a_reclaim_compacts_no_l0_table_beside_a_compaction_of_l0_tables() {
-    let db = open_quiet(ProcessLocalDatabaseToken::new("dropped-reclaim-l0-busy").unwrap()).await;
+    let db = open_quiet_polling(
+        ProcessLocalDatabaseToken::new("dropped-reclaim-l0-busy").unwrap(),
+        UNHURRIED,
+    )
+    .await;
     db.wait_for_background_migrations().await;
     for seed in 0..48 {
         add(&db, "Gone", seed).await;

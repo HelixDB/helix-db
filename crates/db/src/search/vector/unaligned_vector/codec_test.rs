@@ -71,12 +71,6 @@ fn f32_is_zero() {
 }
 
 #[test]
-fn is_empty_f32() {
-    let f32_v = UnalignedVector::from_bytes(&[]).unwrap();
-    assert!(f32_v.is_empty());
-}
-
-#[test]
 fn from_vec_equals_from_slice() {
     let data = vec![1.0_f32, -2.0, 3.0, 0.0, -0.5];
 

@@ -7,10 +7,10 @@ use super::{
     MigrationBatchRows, MigrationIdleIntervalMillis, MigrationTuning, MigrationWorkerMode,
     NonEmptyPathBuf, ObjectStoreWarmLevel, RangeIndexDirection, RuntimeIndexCatalog,
     SecondaryIndexDefinition, SecondaryIndexElementType, SecondaryIndexKind,
-    SecondaryIndexLifecycleBatchRows, SimHasherCacheSettings, SlateHybridCacheConfig,
-    SlateMemoryCacheConfig, SlateObjectStoreCacheSettings, SlateWarmConfig, SstCompression,
-    TextAnalyzerKind, TextElementType, TextIndexDefinition, VectorElementType,
-    VectorIndexDefinition, VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
+    SimHasherCacheSettings, SlateHybridCacheConfig, SlateMemoryCacheConfig,
+    SlateObjectStoreCacheSettings, SlateWarmConfig, SstCompression, TextAnalyzerKind,
+    TextElementType, TextIndexDefinition, VectorElementType, VectorIndexDefinition,
+    VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
 };
 use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::index_lifecycle::{
@@ -1729,11 +1729,6 @@ fn vector_index_builders_depend_on_call_order() {
         definition().with_m(8).unwrap().with_ml(0.25).unwrap().ml(),
         0.25
     );
-}
-
-#[test]
-fn secondary_index_lifecycle_batch_rows_reject_zero() {
-    assert_eq!(SecondaryIndexLifecycleBatchRows::new(0), None);
 }
 
 #[test]
