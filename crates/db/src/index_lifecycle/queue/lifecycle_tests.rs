@@ -23,6 +23,7 @@ use super::publication::PublicationOutcome;
 use super::publication_tests::batch_limits;
 use super::tests::{
     open, publisher_with_limits, queue, queued, release_within_operand_bound, rows, target,
+    DEFAULT_WAL_FLUSH_MS,
 };
 use super::text_publication_tests::{distinct_terms, tight_publication_config};
 use super::QueueTarget;
@@ -897,12 +898,8 @@ async fn a_bulk_build_that_loses_its_wal_tail_discards_its_rows_and_builds_again
     const BOUND: Duration = Duration::from_secs(60);
 
     let store = Arc::new(GatedWalStore::default());
-    let db = open(
-        NAME,
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-        bulk_config(),
-    )
-    .await;
+    let config = || bulk_config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
+    let db = open(NAME, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     let (ids, mut state) = seed_vectors(&db, 120).await;
     let (operation, target, held) =
         create_held(&db, unpartitioned_vector_spec(), QueueFamily::Vector, 1).await;
@@ -945,7 +942,7 @@ async fn a_bulk_build_that_loses_its_wal_tail_discards_its_rows_and_builds_again
         open(
             NAME,
             Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
-            bulk_config(),
+            config(),
         ),
     )
     .await
@@ -1502,6 +1499,7 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     const BOUND: Duration = Duration::from_secs(60);
 
     let store = Arc::new(GatedWalStore::default());
+    let config = || config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     let db = open(NAME, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     let mut documents = Documents::default();
     documents.add(&db, (0..120).map(seeded).collect()).await;
@@ -1558,6 +1556,23 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     // The crash: the old writer never uploads again.
     drop(db);
 
+    // Read through a reader, which redoes no step: a writer may run the next
+    // one as soon as it opens.
+    let reader = HelixDB::open_reader_with_object_store_for_tests(
+        NAME,
+        Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
+    )
+    .await
+    .expect("a reader opens over the crashed writer");
+    for (id, durable) in ids.into_iter().zip(&durable) {
+        assert_eq!(
+            progress(&reader, id).await,
+            *durable,
+            "{id:?} is stored at its last durable step"
+        );
+    }
+    reader.close().await.unwrap();
+
     let db = tokio::time::timeout(
         BOUND,
         open(
@@ -1569,9 +1584,8 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     .await
     .expect("a new writer opens over the crashed one");
     for (id, durable) in ids.into_iter().zip(&durable) {
-        assert_eq!(
-            progress(&db, id).await,
-            *durable,
+        assert!(
+            progress(&db, id).await.entities >= durable.entities,
             "{id:?} resumes from its last durable step"
         );
     }
@@ -2054,6 +2068,7 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
             )
         }),
     ];
+    let narrow = || narrow_cleanup_config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     for (stage, crash_step) in crashes {
         let name = format!("drop-lost-wal-tail-{stage}");
         let store = Arc::new(GatedWalStore::default());
@@ -2064,12 +2079,7 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
         drain(&db, target(&db, QueueFamily::Vector).await).await;
         db.close().await.unwrap();
 
-        let db = open(
-            &name,
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            narrow_cleanup_config(),
-        )
-        .await;
+        let db = open(&name, Arc::clone(&store) as Arc<dyn ObjectStore>, narrow()).await;
         let pause = StepPause::arm(db.inner_db().as_ref(), crash_step);
         let drop_operation = drop_index(&db, vector_spec()).await.unwrap();
         tokio::time::timeout(BOUND, pause.reached())
@@ -2113,7 +2123,7 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
             open(
                 &name,
                 Arc::clone(&restarted) as Arc<dyn ObjectStore>,
-                narrow_cleanup_config(),
+                narrow(),
             ),
         )
         .await
@@ -2154,6 +2164,7 @@ async fn an_entry_whose_commit_is_not_durable_is_not_armed() {
 
     let name = "unarmed-entry-lost-wal-tail";
     let store = Arc::new(GatedWalStore::default());
+    let config = || config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     let db = open(name, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     seed_vectors(&db, 16).await;
     let operation = create(&db, vector_spec()).await;

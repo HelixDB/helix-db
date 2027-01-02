@@ -27,7 +27,7 @@ use super::publication::{
 use super::storage::StoredQueue;
 use super::tests::{
     add_doc, add_text, all_keys, open, publisher_with_limits, queue, queued,
-    release_within_operand_bound, rows, target,
+    release_within_operand_bound, rows, target, DEFAULT_WAL_FLUSH_MS,
 };
 use super::QueueTarget;
 use crate::batch_reads::BatchReads;
@@ -2011,7 +2011,8 @@ impl FencedPublication {
         let db = open(
             name,
             Arc::clone(&gate) as Arc<dyn ObjectStore>,
-            queued(IndexOperationQueueTuning::default()),
+            queued(IndexOperationQueueTuning::default())
+                .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS),
         )
         .await;
         // Only the explicit refresh below publishes a resident store.
@@ -2329,6 +2330,9 @@ async fn a_failure_after_the_batch_applies_evicts_its_rows_and_leaves_the_acknow
         .planning_cache()
         .retained_publication(fixture.target)
         .is_some());
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    fixture.db.wait_for_background_migrations().await;
     fixture.gate.fail();
     assert_eq!(
         publisher(&fixture.db)

@@ -85,13 +85,18 @@ fn record() -> IndexRecordV2 {
 }
 
 /// Opens a raw database with Helix's merge operator, which the label
-/// bitmaps that builds read their rows through need.
+/// bitmaps that builds read their rows through need. It flushes every
+/// millisecond, so commits do not each wait out SlateDB's 100 ms default.
 async fn open_graph_db(
     path: &str,
     store: Arc<InMemory>,
 ) -> std::result::Result<Db, slatedb::Error> {
     Db::builder(path, store)
         .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .with_settings(slatedb::Settings {
+            flush_interval: Some(std::time::Duration::from_millis(1)),
+            ..slatedb::Settings::default()
+        })
         .build()
         .await
 }

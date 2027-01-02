@@ -427,31 +427,7 @@ impl<D: Distance> BulkGraph<D> {
             nodes < EMPTY as usize,
             "bulk ordinals fit below the sentinel"
         );
-        let upper_slots = vectors
-            .levels
-            .iter()
-            .scan(0_u32, |next, level| {
-                let slot = *next;
-                *next = next
-                    .checked_add(u32::from(*level))
-                    .expect("upper link rows fit u32");
-                Some(slot)
-            })
-            .collect::<Vec<_>>();
-        let upper_rows = vectors.levels.iter().map(|level| usize::from(*level)).sum();
-        let mut graph = Self {
-            layer0: LinkRows::new(nodes, parameters.degree(0)),
-            upper: LinkRows::new(upper_rows, parameters.degree(1)),
-            upper_slots,
-            entry: RwLock::new(Entry {
-                node: 0,
-                layer: vectors.levels[0],
-            }),
-            unlinked: vec![false; nodes],
-            linked: nodes,
-            vectors,
-            parameters,
-        };
+        let mut graph = Self::allocated(vectors, parameters);
 
         let all = |position: usize| position as u32;
         linked.store(1, Ordering::Relaxed);
@@ -507,6 +483,36 @@ impl<D: Distance> BulkGraph<D> {
             "bulk vector graph constructed"
         );
         Ok(BulkConstruction::Built(Box::new(graph)))
+    }
+
+    /// A graph over `vectors` with every row allocated and nothing linked.
+    fn allocated(vectors: BulkVectors<D>, parameters: BulkParameters) -> Self {
+        let nodes = vectors.len();
+        let upper_slots = vectors
+            .levels
+            .iter()
+            .scan(0_u32, |next, level| {
+                let slot = *next;
+                *next = next
+                    .checked_add(u32::from(*level))
+                    .expect("upper link rows fit u32");
+                Some(slot)
+            })
+            .collect::<Vec<_>>();
+        let upper_rows = vectors.levels.iter().map(|level| usize::from(*level)).sum();
+        Self {
+            layer0: LinkRows::new(nodes, parameters.degree(0)),
+            upper: LinkRows::new(upper_rows, parameters.degree(1)),
+            upper_slots,
+            entry: RwLock::new(Entry {
+                node: 0,
+                layer: vectors.levels[0],
+            }),
+            unlinked: vec![false; nodes],
+            linked: nodes,
+            vectors,
+            parameters,
+        }
     }
 
     /// Runs `work` for every position below `count` on `threads` scoped

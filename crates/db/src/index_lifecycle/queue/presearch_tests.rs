@@ -152,8 +152,7 @@ async fn run(
     planning: Planning,
     planning_budget: Option<NonZeroU64>,
 ) -> (Vec<Vec<(bytes::Bytes, bytes::Bytes)>>, u64) {
-    let config =
-        queued(IndexOperationQueueTuning::default()).with_wal_flush_interval_ms(NonZeroU64::MIN);
+    let config = queued(IndexOperationQueueTuning::default());
     let config = match planning_budget {
         Some(bytes) => config.with_search_index_backfill_limits(
             SearchIndexBackfillLimits::default().with_vector_build_cache_bytes(bytes),
@@ -217,13 +216,14 @@ async fn run(
 }
 
 async fn assert_identical(
+    seeds: std::ops::Range<u64>,
     metric: VectorDistanceMetric,
     label: &str,
     plannings: &[Planning],
     planning_budget: Option<NonZeroU64>,
 ) -> u64 {
     let mut served = 0;
-    for seed in 0..SEEDS {
+    for seed in seeds {
         let rounds = script(seed.wrapping_mul(0x9E37) ^ 0x5EED);
         let (alone, _) = run(
             &format!("{label}-alone-{seed}"),
@@ -251,27 +251,66 @@ async fn assert_identical(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn euclidean_graphs_are_identical_with_and_without_workers() {
-    let replayed = assert_identical(VectorDistanceMetric::Euclidean, "euclidean", &ALL, None).await;
+    let replayed = assert_identical(
+        0..SEEDS,
+        VectorDistanceMetric::Euclidean,
+        "euclidean",
+        &ALL,
+        None,
+    )
+    .await;
     assert!(replayed > 0, "no planner replayed a distance");
 }
 
+// The longest comparisons are split by seed or budget, so they run in parallel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cosine_graphs_are_identical_with_and_without_workers() {
-    assert_identical(VectorDistanceMetric::Cosine, "cosine", &ALL, None).await;
+async fn cosine_graphs_are_identical_with_and_without_workers_for_the_first_seeds() {
+    assert_identical(
+        0..SEEDS / 2,
+        VectorDistanceMetric::Cosine,
+        "cosine",
+        &ALL,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn graphs_are_identical_when_planning_evicts_between_entities() {
-    for kib in [16, 64, 256] {
-        let budget = NonZeroU64::new(kib * 1024).unwrap();
-        assert_identical(
-            VectorDistanceMetric::Euclidean,
-            &format!("evicting-{kib}"),
-            &[Planning::Replaying(2), Planning::Flaky(2)],
-            Some(budget),
-        )
-        .await;
-    }
+async fn cosine_graphs_are_identical_with_and_without_workers_for_the_last_seeds() {
+    assert_identical(
+        SEEDS / 2..SEEDS,
+        VectorDistanceMetric::Cosine,
+        "cosine",
+        &ALL,
+        None,
+    )
+    .await;
+}
+
+async fn assert_identical_while_evicting(budget_kib: u64) {
+    assert_identical(
+        0..SEEDS,
+        VectorDistanceMetric::Euclidean,
+        &format!("evicting-{budget_kib}"),
+        &[Planning::Replaying(2), Planning::Flaky(2)],
+        Some(NonZeroU64::new(budget_kib * 1024).unwrap()),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graphs_are_identical_when_planning_evicts_between_entities_at_16_kib() {
+    assert_identical_while_evicting(16).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graphs_are_identical_when_planning_evicts_between_entities_at_64_kib() {
+    assert_identical_while_evicting(64).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graphs_are_identical_when_planning_evicts_between_entities_at_256_kib() {
+    assert_identical_while_evicting(256).await;
 }
 
 #[tokio::test]
@@ -313,8 +352,7 @@ async fn a_single_threaded_runtime_runs_workers_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lone_insert_replays_every_distance_its_beams_look_up() {
     const DIMENSION: usize = 32;
-    let config =
-        queued(IndexOperationQueueTuning::default()).with_wal_flush_interval_ms(NonZeroU64::MIN);
+    let config = queued(IndexOperationQueueTuning::default());
     let db = open("presearch-lone-insert", Arc::new(InMemory::new()), config).await;
     let definition = VectorIndexDefinition::new_node(
         "Doc",

@@ -18,7 +18,10 @@ use super::publication::PublicationOutcome;
 use super::publication_tests::{install_vector, publisher};
 use super::recovery_tests::{enqueue, ledger, queue_target, raw_db, text, vector};
 use super::storage::{QueueStore, StagedAcknowledgement};
-use super::tests::{add_doc, add_text, install_text, open, publisher_with_limits, queue, queued};
+use super::tests::{
+    add_doc, add_text, install_text, open, publisher_with_limits, queue, queued,
+    DEFAULT_WAL_FLUSH_MS,
+};
 use super::QueueTarget;
 use crate::config::{IndexOperationQueueTuning, QueueLayout, SearchIndexBatchLimits};
 use crate::encoding::v2::keys::scope::DataScope;
@@ -578,7 +581,10 @@ async fn an_uncertain_delete_that_never_committed_is_not_counted() {
 #[tokio::test]
 async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
     let gate = Arc::new(GatedWalStore::default());
-    let config = || queued(IndexOperationQueueTuning::default());
+    let config = || {
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS)
+    };
     let db = open(
         "drain-wal-lost",
         Arc::clone(&gate) as Arc<dyn ObjectStore>,
@@ -589,6 +595,9 @@ async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
     let first = add_doc(&db, vec![0.0, 0.0], "a").await.unwrap();
     let second = add_doc(&db, vec![1.0, 1.0], "b").await.unwrap();
     let target = super::tests::target(&db, QueueFamily::Vector).await;
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
     gate.fail();
     assert_eq!(
         publisher(&db).publish_once(target).await.unwrap(),
@@ -627,7 +636,10 @@ async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
 #[tokio::test]
 async fn a_crash_before_the_delete_is_durable_reloads_the_whole_queue() {
     let gate = Arc::new(GatedWalStore::default());
-    let config = || queued(IndexOperationQueueTuning::default());
+    let config = || {
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS)
+    };
     let db = Arc::new(
         open(
             "drain-crash",

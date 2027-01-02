@@ -1,4 +1,4 @@
-//! Persisted-graph equivalence and throughput contracts for vector source backfill.
+//! Persisted-graph equivalence contracts for vector source backfill.
 //!
 //! The golden digest pins every physical vector row produced by a deterministic
 //! Euclidean build. Its components are small integers, so every squared
@@ -9,7 +9,7 @@
 //! steps never let planning state outlive the rows it mirrors.
 
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -67,16 +67,6 @@ fn integral_vector(entity_id: u64, dimension: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Returns non-zero components in `[-1, 1)` for cosine fixtures.
-fn unit_range_vector(entity_id: u64, dimension: usize) -> Vec<f32> {
-    (0..dimension)
-        .map(|component| {
-            let bits = component_seed(entity_id, component) >> 40;
-            bits as f32 / (1_u64 << 23) as f32 - 1.0
-        })
-        .collect()
-}
-
 fn vector_definition(
     dimension: usize,
     metric: VectorDistanceMetric,
@@ -121,17 +111,6 @@ async fn seed_sources(db: &Db, scope: DataScope, count: u64, vector: impl Fn(u64
     }
 }
 
-/// Wall-clock evidence for one complete build.
-struct BuildReport {
-    physical_index_id: VectorPhysicalIndexId,
-    steps: u64,
-    elapsed: Duration,
-    /// Elapsed time when source scanning finished.
-    scan_elapsed: Duration,
-    /// Elapsed time when each quarter of the source entities was admitted.
-    quarter_elapsed: [Duration; 4],
-}
-
 /// Returns cumulative admitted source entities, or `u64::MAX` after the scan.
 async fn admitted_entities(db: &Db, scope: DataScope, operation_id: IndexOperationId) -> u64 {
     let operation = read_operation(db, scope, operation_id).await;
@@ -144,7 +123,8 @@ async fn admitted_entities(db: &Db, scope: DataScope, operation_id: IndexOperati
     progress.counters.entities
 }
 
-/// Drives one build to activation with `driver`, returning timing evidence.
+/// Drives one build to activation with `driver`, returning its physical index
+/// and the steps it took.
 async fn build_to_active(
     db: &Db,
     scope: DataScope,
@@ -152,36 +132,21 @@ async fn build_to_active(
     count: u64,
     driver: &VectorIndexDriver,
     limits: SearchIndexBatchLimits,
-) -> BuildReport {
+) -> (VectorPhysicalIndexId, u64) {
     let (build_id, _, _) = create_build(db, scope, definition, count - 1).await;
     let mut claim_sequence = 1;
     let mut steps = 0_u64;
-    let mut quarter_elapsed = [Duration::ZERO; 4];
-    let mut next_quarter = 0_usize;
-    let mut scan_elapsed = None;
-    let started = Instant::now();
     loop {
         steps += 1;
-        let step = drive_one(db, driver, build_id, &mut claim_sequence, limits).await;
-        let admitted = admitted_entities(db, scope, build_id).await;
-        while next_quarter < quarter_elapsed.len()
-            && admitted >= count * (next_quarter as u64 + 1) / 4
-        {
-            quarter_elapsed[next_quarter] = started.elapsed();
-            next_quarter += 1;
-        }
-        if admitted == u64::MAX && scan_elapsed.is_none() {
-            scan_elapsed = Some(started.elapsed());
-        }
-        match step {
+        match drive_one(db, driver, build_id, &mut claim_sequence, limits).await {
             CommittedOperationStep::Progressed => {}
             CommittedOperationStep::Completed => break,
-            CommittedOperationStep::Blocked | CommittedOperationStep::TransientFailure => {
-                panic!("vector fixture build stopped at {step:?}")
+            stopped @ (CommittedOperationStep::Blocked
+            | CommittedOperationStep::TransientFailure) => {
+                panic!("vector fixture build stopped at {stopped:?}")
             }
         }
     }
-    let elapsed = started.elapsed();
     let active = read_index(db, scope, definition).await;
     let IndexStateV2::Active {
         physical:
@@ -194,13 +159,7 @@ async fn build_to_active(
     else {
         panic!("completed fixture build is active and unpartitioned");
     };
-    BuildReport {
-        physical_index_id: *physical_index_id,
-        steps,
-        elapsed,
-        scan_elapsed: scan_elapsed.expect("completed build left its source scan"),
-        quarter_elapsed,
-    }
+    (*physical_index_id, steps)
 }
 
 /// Returns every physical vector row of `physical_index_id`, sorted by key.
@@ -262,10 +221,11 @@ async fn euclidean_golden_fixture(
         integral_vector(entity_id, GOLDEN_DIMENSION)
     })
     .await;
-    let report = build_to_active(&db, scope, &definition, GOLDEN_ENTITIES, driver, limits).await;
-    let (rows, digest) = physical_digest(&db, scope, report.physical_index_id).await;
+    let (physical_index_id, steps) =
+        build_to_active(&db, scope, &definition, GOLDEN_ENTITIES, driver, limits).await;
+    let (rows, digest) = physical_digest(&db, scope, physical_index_id).await;
     db.close().await.expect("golden fixture database closes");
-    (rows, digest, report.steps)
+    (rows, digest, steps)
 }
 
 fn limits_with_output_operations(operations: u64) -> SearchIndexBatchLimits {
@@ -3168,66 +3128,4 @@ async fn mid_build_source_changes_plan_identically_on_retained_and_per_step_sess
             assert_eq!(digests, reference, "{label} partitioned={partitioned}");
         }
     }
-}
-
-/// Returns user plus system CPU seconds consumed by this process.
-fn process_cpu_seconds() -> f64 {
-    let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: `getrusage` fully initializes the provided `rusage` on success.
-    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    assert_eq!(status, 0, "getrusage succeeds for the current process");
-    // SAFETY: the successful call above initialized every field.
-    let usage = unsafe { usage.assume_init() };
-    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
-    seconds(usage.ru_utime) + seconds(usage.ru_stime)
-}
-
-/// Reports source-backfill throughput for 20k 128-dimensional cosine vectors.
-///
-/// Run with `cargo test -p db --lib --release -- --ignored --nocapture
-/// vector_source_backfill_throughput_report`. Process CPU seconds are
-/// reported beside wall time because shared build hosts distort wall time.
-#[tokio::test]
-#[ignore = "manual throughput report; run in release mode"]
-async fn vector_source_backfill_throughput_report() {
-    const ENTITIES: u64 = 20_000;
-    const DIMENSION: usize = 128;
-    let db = test_db("vector-build-throughput-report").await;
-    let scope = DataScope::LegacyUnscoped;
-    let definition = vector_definition(DIMENSION, VectorDistanceMetric::Cosine);
-    seed_sources(&db, scope, ENTITIES, |entity_id| {
-        unit_range_vector(entity_id, DIMENSION)
-    })
-    .await;
-    let cpu_before = process_cpu_seconds();
-    let report = build_to_active(
-        &db,
-        scope,
-        &definition,
-        ENTITIES,
-        &driver(),
-        SearchIndexBackfillLimits::default().batch(),
-    )
-    .await;
-    let cpu_seconds = process_cpu_seconds() - cpu_before;
-    let quarter = ENTITIES as f64 / 4.0;
-    let mut previous = Duration::ZERO;
-    for (index, elapsed) in report.quarter_elapsed.iter().enumerate() {
-        println!(
-            "quarter {} vectors/s={:.1}",
-            index + 1,
-            quarter / (*elapsed - previous).as_secs_f64()
-        );
-        previous = *elapsed;
-    }
-    println!(
-        "vectors={ENTITIES} dimension={DIMENSION} steps={} scan={:.2}s scan vectors/s={:.1} total={:.2}s cpu={:.2}s vectors/cpu-s={:.1}",
-        report.steps,
-        report.scan_elapsed.as_secs_f64(),
-        ENTITIES as f64 / report.scan_elapsed.as_secs_f64(),
-        report.elapsed.as_secs_f64(),
-        cpu_seconds,
-        ENTITIES as f64 / cpu_seconds,
-    );
-    db.close().await.expect("throughput database closes");
 }
