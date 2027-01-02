@@ -20,9 +20,10 @@ load.
 
 <Steps>
   <Step title="Create an API source">
-    Owners and admins create one: in **Connectors**, select **Add data**, then **API
-    source** under **From your app or agent**. Name it, such as "Agent memory", and describe what its notes hold:
-    Foundry's agent reads the description when it drafts an ontology from the source.
+    Owners and admins create one: in **Connectors**, select **New connector**,
+    then **API source** under **From your app or agent**. Name it, such as "Agent memory",
+    and say what one note is: Foundry's agent reads that when it drafts an ontology from
+    the source. Choose **The first send**, and `id` as its unique id.
     An agent can also create one with the MCP's `create_event_source` operation
     (`helix_foundry_prepare_operation`, then `helix_foundry_execute_operation` once
     you confirm), and give its text field there.
@@ -31,7 +32,9 @@ load.
   <Step title="Choose its text field">
     The text field is the top-level field holding each note's text, such as `text`.
     Recall needs one. Owners and admins choose it in **Documents** on the source's page,
-    under **Text field**: a field its pieces have, or **Another field…** by name before any arrive.
+    under **Text field**. Before the first note arrives, open the source from
+    **Connectors**, select **Show its details** in its **⋯** menu, then choose **Another
+    field…** and type its name.
     With a text field, the source's newest 500 notes also become documents, which an
     ontology reading them by [entity extraction](/foundry/data/api-sources#how-ontologies-read-it)
     spends about 1 cent a note on. Extraction no person started spends at most $5 a
@@ -63,12 +66,12 @@ other fields it wants to search or map later:
 ```
 
 A note sent again with the same id replaces the old one, so an agent can keep one note
-per topic up to date. See [What a piece is](/foundry/data/api-sources#what-a-piece-is)
+per topic up to date. See [What a record is](/foundry/data/api-sources#what-a-record-is)
 for the rules.
 
 Sending needs an owner or admin's signed-in MCP, or the source's
-[send token](/foundry/data/api-sources#send-tokens). Send only what you have agreed the
-agent may keep.
+[API key](/foundry/data/api-sources#api-keys). Send only what you have agreed the agent
+may keep.
 
 ## Recall
 
@@ -102,7 +105,7 @@ ontology that reads the source by entity extraction, then ask
 ## Who can recall
 
 Any member of the workspace, signed in to the MCP, can recall. Service credentials,
-agent keys, send tokens and members whose access is limited to some
+agent keys, API source keys and members whose access is limited to some
 [sources](/foundry/workspace/access) can't.
 
 ## Limits
@@ -120,7 +123,7 @@ Recall is part of hosted Foundry's Helix MCP; a local install doesn't offer it.
 
 <CardGroup cols={2}>
   <Card title="API sources" icon="code" href="/foundry/data/api-sources">
-    Pieces, send tokens and how ontologies read them.
+    Records, API keys and how ontologies read them.
   </Card>
   <Card title="Helix MCP" icon="robot" href="/foundry/agents/helix-mcp">
     Connect your agent to Foundry.

@@ -1,103 +1,163 @@
 ---
 title: "API sources"
-description: "Send pieces of data to Helix Foundry from your app or agent, over HTTP or the Helix MCP, with send-only tokens, and choose how ontologies read them"
+description: "Push records from your own app, pipeline or agent into Helix Foundry over HTTP or the Helix MCP, and add them to an ontology"
 sidebarTitle: "API sources"
 pageType: "Guide"
 ---
 
 <div className="flex flex-wrap gap-2"><Badge color="blue" size="sm">Guide</Badge></div>
 
-An API source takes data that no connector reads: your app's records, or what an agent
-produces. Your apps and agents send it pieces of data, JSON objects each with an id,
-over HTTP or the [Helix MCP](/foundry/agents/helix-mcp). Foundry keeps every piece,
-merges them by id into one table, `events`, and learns its fields from what arrives.
-Ontologies read that table through mappings, or read each piece's text by entity
-extraction. API sources are on every plan.
+Use an API source when you already have your own connectors or pipeline, or when no
+Foundry connector reads your data. Your code pushes JSON records to Foundry, each with a
+unique id. Foundry keeps every record in one table, `events`, and your ontologies read
+that table. API sources are on every plan.
 
-## Create an API source
+It takes three steps, all on one page: describe your data, send records, then add them to
+an ontology.
+
+<Note>
+  The HTTP API and the [Helix MCP](/foundry/agents/helix-mcp) use other names for the same
+  things: a record is a *piece*, an API source is an *event source*, and its API key is a
+  *send token*.
+</Note>
+
+## Let your coding agent do it
+
+In **Connectors**, select **New connector**, then **API source** under **From your app or
+agent**. At the top of the page, select **Copy prompt** and paste it into Claude Code,
+Codex or Cursor, in the codebase that holds your data. The agent:
+
+1. Connects to the Helix MCP and has you sign in.
+2. Finds the records worth sending and agrees on them with you.
+3. Creates the API source, and gives you the link where you make its API key.
+4. Writes the server-side code that sends each record as it changes, and a script for the
+   records you already have.
+5. Checks that they arrived, then drafts an ontology with them for you to review.
+
+The prompt holds no key, and tells the agent never to ask for yours in the chat.
+
+## Set it up yourself
+
+Owners and admins create API sources.
 
 <Steps>
-  <Step title="Choose API source">
-    In **Connectors**, select **Add data**, then **API source** under **From your app or
-    agent**.
-  </Step>
+  <Step title="Describe your data">
+    In **Connectors**, select **New connector**, then **API source**. Give it a name, such
+    as "Order lines", and say what one record is. Foundry's agent reads that when it
+    drafts an ontology.
 
-  <Step title="Name and describe it">
-    Give it a name, such as "Order lines", and say what each piece is. Foundry's agent
-    reads the description when it drafts an ontology from the source.
+    Then choose where its fields come from:
+
+    - **An example**: paste one real record as JSON. It isn't sent or stored.
+    - **A JSON schema**: paste the schema of one record. Only its top-level `properties`
+      are read.
+    - **The first send**: Foundry learns the fields from the first records you send.
+
+    Check the **Unique id**: the field that tells two records apart. A record sent again
+    with the same id replaces the one before, so choose a field that no two records
+    share. For order lines that is the line's id, not the order's.
 
     <Frame>
-      <img src="https://assets.helix-db.com/docs/foundry/data/api-source-form.png" alt="The API source form with the name Order lines and a description of what each piece is" />
+      <img src="https://assets.helix-db.com/docs/foundry/data/api-source-describe.png" alt="Step 1, Describe your data: the name Order lines, an example record as JSON, the fields and types read from it, and line_id as the unique id" />
     </Frame>
   </Step>
 
-  <Step title="Make a send token">
-    Select **Create API source**, then **Create a send token** for an app or agent that
-    sends on its own. Copy it at once, and put it in the sender's environment as
-    `HELIX_EVENT_TOKEN`.
+  <Step title="Send records">
+    Select **Create and get API key**. Copy the key at once, since Foundry shows it only
+    once, and set it as `HELIX_EVENT_TOKEN` where your code runs.
+
+    Copy the code in **cURL**, **Node** or **Python**. It is written for your source: its
+    address, its unique id and, for cURL, your example record. The Node and Python code
+    sends once and throws if the send is refused, so in production call it from a job that
+    [retries](#retry-safely). **Coding agent** has a prompt that writes the code in your
+    own codebase instead.
+
+    The page says **Waiting for your first record** until one arrives. If someone else
+    writes the code, **Copy for a teammate** copies a message with a link to this page. It
+    never holds the key.
 
     <Frame>
-      <img src="https://assets.helix-db.com/docs/foundry/data/api-source-send.png" alt="Order lines is ready: a new send token to copy, the send tokens list, Copy prompt for the agent, and Send over HTTP with its curl command and pieces.json" />
+      <img src="https://assets.helix-db.com/docs/foundry/data/api-source-send-records.png" alt="Step 2, Send records: the new API key to copy, the cURL command that sends the example record, and Waiting for your first record" />
+    </Frame>
+  </Step>
+
+  <Step title="Add to an ontology">
+    Choose one of your ontologies, or **New ontology**, then select **Draft with this
+    data**. The button works once the first records have synced, about a minute after they
+    arrive. Foundry opens [Generate](/foundry/ontologies/generate-and-version#generate-a-draft)
+    with the source chosen beside what the ontology already reads, or the
+    [new ontology](/foundry/ontologies/create-an-ontology) steps with the source chosen.
+
+    For an ontology you already have, select **Generate**, review the draft,
+    [make it current](/foundry/ontologies/generate-and-version#make-a-version-current)
+    and [load it](/foundry/ontologies/load-data#start-a-load). You can ask about the
+    records once that load is ready.
+
+    <Frame>
+      <img src="https://assets.helix-db.com/docs/foundry/data/api-source-add-to-ontology.png" alt="Step 3, Add to an ontology: 5 records received, the workspace's ontologies and New ontology to choose from, and Draft with this data" />
     </Frame>
   </Step>
 </Steps>
 
-An agent can create one too, with the MCP's `create_event_source` operation, which can
-also set the text field, after your confirmation.
+You can leave and come back: until its first record arrives, the source's page is this
+setup. **Edit** on its first step changes the name, the fields and the unique id. Once a
+record arrives that step closes: new fields can still be added by sending them, but the
+unique id stays. If you chose the wrong one, make a new source and send the records again.
 
-Owners and admins rename, describe or delete a source from its page's menu: **Edit API
-source**, **Delete API source**.
+After that, the source's page has **Add to an ontology**, and its **⋯** menu has **Edit API
+source**, for its name and description, and **Delete API source**.
 
-## Send tokens
+## API keys
 
-A send token, `hx_ev_…`, lets whoever holds it add pieces to one source and replace any
-piece in it by its id; it reads nothing. Foundry shows it once and keeps only its hash.
-The source's **Send tokens** list names each by its prefix, with when it was made and
-last used. **Revoke** turns a token off for good: senders using it are refused from then
-on, so make a new one for them. A source holds up to 10 live tokens. Give each app or
-agent that sends on its own a source of its own.
+An API key, `hx_ev_…`, can add and replace records in one source. It can't read anything.
+Foundry keeps only its hash, so a lost key can't be shown again: make a new one.
 
-Owners and admins make and revoke tokens. They can also send as themselves through the
-signed-in Helix MCP, without a token.
+The source's **API keys** list shows when each was made and last used. **Revoke** turns a
+key off for good. A source holds up to 10 live keys. Owners and admins make and revoke
+them.
 
-## Send pieces
+Give each app or agent that sends on its own a source of its own.
 
-The source's **Send pieces** panel has what a sender needs. **Copy prompt** copies
-instructions for Claude Code, Codex or another agent: how to connect, how to send and
-what each answer means.
+## Send records
 
 <Tabs>
   <Tab title="Over HTTP">
-    `POST https://ingest.helix-db.com/v1/sources/{id}/pieces`, with the send token as
-    its bearer, from a server: never from a browser or an app on someone else's device,
-    which would hand them the token. The panel's curl reads the token from
-    `HELIX_EVENT_TOKEN` and sends `pieces.json`:
+    `POST https://ingest.helix-db.com/v1/sources/{id}/pieces`, with the API key as its
+    bearer. Send from a server: never from a browser or an app on someone else's device,
+    which would hand them the key.
 
     ```bash
-    printf 'Authorization: Bearer %s\n' "$HELIX_EVENT_TOKEN" | curl -sS -X POST \
-      "https://ingest.helix-db.com/v1/sources/<source id>/pieces" \
-      -H @- -H "Content-Type: application/json" --data-binary @pieces.json
-    ```
-
-    ```json pieces.json
+    cat > record.json <<'JSON'
     {
-      "client_token": "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
       "pieces": [
         {
           "id": "ord-1042-1",
           "occurred_at": "2026-10-23T09:30:00Z",
-          "data": { "order_id": "ord-1042", "customer": "Globex Corporation", "quantity": 250 }
+          "data": {
+            "line_id": "ord-1042-1",
+            "order_id": "ord-1042",
+            "customer": "Globex Corporation",
+            "quantity": 250
+          }
         }
       ]
     }
+    JSON
+
+    printf 'Authorization: Bearer %s\n' "$HELIX_EVENT_TOKEN" |
+      curl -sS "https://ingest.helix-db.com/v1/sources/<source id>/pieces" \
+        -H @- -H "Content-Type: application/json" \
+        --data-binary @record.json
     ```
 
-    The body is JSON in UTF-8, uncompressed, and `client_token` is required.
+    The body is JSON in UTF-8, uncompressed, with up to 500 records. Add a
+    [`client_token`](#retry-safely) to retry safely.
   </Tab>
   <Tab title="Over the Helix MCP">
-    `helix_foundry_send_pieces` takes the same pieces, with each piece's data as JSON
-    text in `data_json`. An agent that sends on its own uses the send token as its
-    bearer and sees only that tool. For Claude Code, in the project's `.mcp.json`:
+    `helix_foundry_send_pieces` takes the same records, with each one's data as JSON text
+    in `data_json`. An agent that sends on its own uses
+    the API key as its bearer and sees only that tool. For Claude Code, in the project's
+    `.mcp.json`:
 
     ```json .mcp.json
     {
@@ -125,38 +185,52 @@ what each answer means.
   </Tab>
 </Tabs>
 
-### What a piece is
+### What a record is
 
 | Field | Rule |
 | --- | --- |
-| `id` | 1 to 128 printable ASCII characters, no spaces, unique within the send. A piece with an id the source holds replaces it. |
+| `id` | The record's unique id, as a string (`"42"`, not `42`): 1 to 128 printable ASCII characters, no spaces, unique within the send. |
 | `occurred_at` | Optional: when it happened, as an RFC 3339 time in the years 1000 to 9999. |
 | `data` | One JSON object, at most 256 KiB and 64 levels deep. Its top-level keys are the source's fields: at most 200 in a source, 1 to 64 bytes each, with no control characters or backticks, and none twice. `id`, `received_at` and `occurred_at` can't be data keys. |
 
-A field keeps the JSON type it first had: string, number, boolean, object or array, and
-`null` is always allowed. A send that changes a field's type is refused and names both
-types.
+A field keeps the JSON type you described, or else the type it first had: string, number,
+boolean, object or array. `null` is always allowed. A send that changes a field's type is
+refused and names both types. A record can carry fields you didn't describe: Foundry adds
+them.
 
-`client_token` is a new random value, such as a UUID, for each send: 16 to 64 printable
-ASCII characters. To retry a send, send it again with the same token and the same
-pieces; Foundry stores nothing new and answers `replayed: true`.
+### Update, backfill and delete
+
+- **Send the whole record every time.** A record with an id the source holds replaces the
+  old one completely: a field you leave out becomes empty.
+- **The last one to arrive wins**, whatever its `occurred_at`. Don't send an old export
+  over newer records.
+- **There is no delete.** Send the whole record again with a field that says so, such as
+  `deleted_at`. It stays in the table and in your ontologies, and Foundry gives the field
+  no special meaning, so say what it means in the goal of the ontology.
+
+### Retry safely
+
+`client_token` names one send: a new random value, such as a UUID, of 16 to 64 printable
+ASCII characters. To retry, send the same records with the same token. Foundry stores
+nothing new and answers `replayed: true`. You can leave it out; each call is then a send
+of its own.
 
 ### Answers
 
 A send that is stored answers 200 with `replayed`, the fields it added (`new_fields`),
-the source's `capacity`, any `warning`, and `next`, a note that pieces reach the table at
-its next sync. One bad piece refuses the whole send, and none of it is stored.
+the source's `capacity`, any `warning`, and `next`, a note that records reach the table
+at its next sync. One bad record refuses the whole send, and none of it is stored.
 
 | Status | Meaning |
 | --- | --- |
-| 400 | A piece or the send breaks a rule; the message says which, and `piece` is its place in `pieces`, from 1. |
-| 401 | The send token is missing, wrong or revoked. |
-| 404 | The source isn't the send token's own. |
+| 400 | A record or the send breaks a rule; the message says which, and `piece` is its place in `pieces`, from 1. |
+| 401 | The API key is missing, wrong or revoked. |
+| 404 | The source isn't the API key's own. |
 | 408 | The body took over 15 seconds to arrive. Send it again with the same `client_token`. |
 | 409 | The source is full or paused, or has all the fields it may have, as `reason` says. |
-| 413 | The body is over 2 MiB. Send fewer pieces at a time. |
+| 413 | The body is over 2 MiB. Send fewer records at a time. |
 | 415 | Send JSON in UTF-8, uncompressed, with `Content-Type: application/json`. |
-| 429 | Too many sends, or the workspace has reached its daily cap of pieces or bytes. Wait as long as `Retry-After` says (for the daily cap, until 00:00 UTC), then retry with the same `client_token`. |
+| 429 | Too many sends, or the workspace has reached its daily cap of records or bytes. Wait as long as `Retry-After` says (for the daily cap, until 00:00 UTC), then retry with the same `client_token`. |
 | 500 to 504 | Wait a second, or as `Retry-After` says, then retry with the same `client_token`. |
 
 A source whose sync fails for good is paused and refuses sends until an owner or admin
@@ -164,7 +238,7 @@ selects **Resume** on its page.
 
 ## Read an API source
 
-Pieces reach the source's table at its next sync, about a minute after they arrive, on
+Records reach the source's table at its next sync, about a minute after they arrive, on
 every plan. Each sync rewrites the whole table, so syncs are at least a minute plus 10
 minutes per million rows apart: a source of 2,000,000 rows syncs at most every 21
 minutes.
@@ -173,35 +247,35 @@ The source's page lists its recent sends, its fields with the type each first ha
 table and its documents, and how full it is.
 
 <Frame>
-  <img src="https://assets.helix-db.com/docs/foundry/data/api-source.png" alt="The Order lines API source: its recent sends, its details with capacity, and its fields order_id, customer, product, quantity, unit_price and currency" />
+  <img src="https://assets.helix-db.com/docs/foundry/data/api-source-page.png" alt="The Order lines API source: its recent sends, its details with capacity, and its fields with their types" />
 </Frame>
 
 A source holds at most 2,000,000 rows or 2 GiB. Its page and each answer warn from 80%;
-once it is full, sends are refused, so send new pieces to a new source before then.
-Foundry keeps every piece until you delete the source.
+once it is full, sends are refused, so send new records to a new source before then.
+Foundry keeps every record until you delete the source.
 
-### Recall pieces
+### Recall records
 
 A source with a text field can be read back through the Helix MCP:
-`helix_foundry_recall` returns its pieces as Markdown notes, newest first or those
+`helix_foundry_recall` returns its records as Markdown notes, newest first or those
 holding some words, from the moment they are sent. Any member of the workspace can
-recall while signed in, unless source grants restrict them. Send tokens can only send.
+recall while signed in, unless source grants restrict them. API keys can only send.
 See [Agent memory](/foundry/agents/agent-memory).
 
 ## How ontologies read it
 
 On [New ontology](/foundry/ontologies/create-an-ontology) and in
 [Generate](/foundry/ontologies/generate-and-version#generate-a-draft), **API sources**
-lists your API sources. Each can be chosen once its first pieces have synced. Choose one,
+lists your API sources. Each can be chosen once its first records have synced. Choose one,
 and how it is read:
 
 - **Structured mappings** suit strictly structured JSON: ids, amounts, statuses, times.
   Its fields map to types and properties, as a synced table's columns do, and every
-  piece is kept.
-- **Entity extraction** suits pieces whose body is text, such as an agent's reply or a
+  record is kept.
+- **Entity extraction** suits records whose body is text, such as an agent's reply or a
   note: Foundry's agent reads the text and finds the entities and facts it describes.
-  Choose the source's **text field**, the top-level field holding each piece's text,
-  which must stay a string, or `null`, in every piece. Its newest 500 pieces become Markdown
+  Choose the source's **text field**, the top-level field holding each record's text,
+  which must stay a string, or `null`, in every record. Its newest 500 records become Markdown
   documents in a set of the source's own, which loads read like any
   [document](/foundry/data/documents).
 
@@ -211,37 +285,37 @@ of the sets.
 
 Owners and admins choose the text field, here or in **Documents** on the source's page.
 Saving asks you to confirm and queues one full sync, and the field can't be changed while
-a sync of the source is running. Clearing it removes the source's pieces as documents at
+a sync of the source is running. Clearing it removes the source's records as documents at
 its next sync.
 
 <Frame>
-  <img src="https://assets.helix-db.com/docs/foundry/ontology/generate-api-sources.png" alt="Generate's API sources section with Order lines chosen and read through Structured mappings" />
+  <img src="https://assets.helix-db.com/docs/foundry/ontology/generate-api-source-records.png" alt="Generate's API sources section with Order lines chosen and read through Structured mappings" />
 </Frame>
 
-Extraction suits a few hundred pieces a month, not a steady stream. It costs about 1
-cent a piece for each ontology that reads it. Extraction no person started, as pieces
+Extraction suits a few hundred records a month, not a steady stream. It costs about 1
+cent a record for each ontology that reads it. Extraction no person started, as records
 arrive and at refreshes, spends at most $5 a month per source and $20 a month across
-the workspace's sources; past that, new pieces wait for next month. A load you start
+the workspace's sources; past that, new records wait for next month. A load you start
 spends the [loads' budget](/foundry/workspace/usage) instead.
 
-When new pieces sync, ontologies that read the source
+When new records sync, ontologies that read the source
 [refresh by themselves](/foundry/ontologies/load-data#automatic-refreshes), at
 most once per the plan's interval. [Founder](/foundry/ask/founder) answers from
-the current load, so it sees new pieces once a refresh has written them.
+the current load, so it sees new records once a refresh has written them.
 
 ## Limits
 
 | Limit | Value |
 | --- | --- |
 | API sources per workspace | 20 |
-| Live send tokens per source | 10 |
-| Pieces per send | 500, with at most 1 MiB of data together, in a body of at most 2 MiB |
-| Piece | 256 KiB of data |
+| Live API keys per source | 10 |
+| Records per send | 500, with at most 1 MiB of data together, in a body of at most 2 MiB |
+| Record | 256 KiB of data |
 | Fields per source | 200 |
 | Sends | 5 a second per source (bursts of 20), 20 a second per workspace (bursts of 50) |
-| Per workspace, per UTC day | 200,000 pieces and 1 GiB of data |
+| Per workspace, per UTC day | 200,000 records and 1 GiB of data |
 | Rows per source | 2,000,000, and 2 GiB |
-| Pieces read by extraction | The newest 500 |
+| Records read by extraction | The newest 500 |
 | Extraction no person started | $5 a month per source, $20 a month per workspace |
 | Recall | 50 notes and 64 KiB of text a call, from a table of at most 64 MiB |
 

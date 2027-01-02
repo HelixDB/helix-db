@@ -43,15 +43,17 @@ Find the message Foundry shows, then its cause and fix.
 
 | Message or state | Cause and fix |
 | --- | --- |
-| Waiting for its first pieces | Nothing has been sent to the source yet. Make a send token, or copy the prompt for your agent, from its **Send pieces** panel. |
-| 401 over HTTP, or the MCP refuses the send token | The token is missing, wrong or revoked. Make a new one on the source's page; Foundry never shows a token twice. |
-| 409, the source is full | It holds 2,000,000 rows or 2 GiB. Send new pieces to a new API source. |
+| Waiting for your first record | Nothing has reached the source yet. Run the code under **Send records** on its page with `HELIX_EVENT_TOKEN` set to its API key, and read the answer: a refused send says why. |
+| A record has no … | The sending code found a record without its unique id. Without one, records would replace each other. Send the field, or choose another **Unique id** with **Edit** before the first record arrives. |
+| 401 over HTTP, or the MCP refuses the API key | The key is missing, wrong or revoked. Make a new one on the source's page; Foundry never shows a key twice. |
+| Only one record arrives, or fewer than you sent | Records with the same id replace each other. Send each one under an id that no other record has. |
+| 409, the source is full | It holds 2,000,000 rows or 2 GiB. Send new records to a new API source. |
 | A send is refused for a field's type | A field keeps the JSON type it first had. Send the field with that type, or `null`. |
-| 409, the source has all the fields it may have | A source holds at most 200 fields. Send the pieces to a new source. |
-| 429 | Too many sends at once, or the workspace's pieces for the day. Wait as `Retry-After` says, then retry with the same `client_token`. |
-| The client_token was already used | A retry must send the same pieces. Send new pieces with a new `client_token`. |
-| An API source can't be chosen in Generate | Its first pieces haven't synced yet. Wait about a minute after the first send. |
-| Extraction is paused | The source's $5, or the workspace's $20, for extraction no person started is spent this month. New pieces wait for next month; a load you start reads them. |
+| 409, the source has all the fields it may have | A source holds at most 200 fields. Send the records to a new source. |
+| 429 | Too many sends at once, or the workspace's records for the day. Wait as `Retry-After` says, then retry with the same `client_token`. |
+| The client_token was already used | A retry must send the same records. Send new records with a new `client_token`. |
+| An API source can't be chosen in Generate | Its first records haven't synced yet. Wait about a minute after the first send. |
+| Extraction is paused | The source's $5, or the workspace's $20, for extraction no person started is spent this month. New records wait for next month; a load you start reads them. |
 
 ## Documents
 

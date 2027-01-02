@@ -49,7 +49,7 @@ every plan offers every kind: plans differ in
 | [SAP HANA](#sap-hana) | Database user and password | The tables you choose |
 | [Amazon S3](#amazon-s3) | IAM role, or an access key | Parquet, JSON and CSV files as tables |
 | [SharePoint Server](#sharepoint-server) | None: your Helix Gateway pushes | Document libraries, kept as documents too |
-| [API source](/foundry/data/api-sources) | None: senders use send tokens | The pieces your apps and agents send |
+| [API source](/foundry/data/api-sources) | None: your code sends with an API key | The records your apps and agents send |
 
 ## Stripe
 
@@ -729,7 +729,7 @@ its setup guide. Then:
 2. Give the gateway's service account a **Full Read** user policy.
 3. Allow outbound HTTPS to the ingest host the form shows,
    `login.microsoftonline.com` and `graph.microsoft.com`.
-4. Create a send token for the connection, put it and the key the form shows in the
+4. Create an API key for the connection, put it and the key the form shows in the
    gateway's settings, and restart the gateway. Then select **Turn on sync**.
 
 Syncs a `documents` table and a **Documents** set, up to 1,000 documents, about a

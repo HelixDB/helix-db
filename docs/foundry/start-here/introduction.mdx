@@ -52,7 +52,7 @@ instead, start it from its
 | --- | --- |
 | **Workspace** | Your team's space, shared with Helix Cloud. It holds connections, documents, ontologies, members and the Foundry plan. |
 | **Connection** | A source Foundry reads, with its credential. Each **sync** copies its tables into a snapshot Foundry keeps, on the plan's schedule or when you ask. |
-| **API source** | A source your apps and agents send pieces of data to, over HTTP or the Helix MCP. |
+| **API source** | A source your own code pushes JSON records to, over HTTP or the Helix MCP. |
 | **Document** | A file of the workspace, such as a contract, kept in Connectors. A load reads text and PDFs for the names and facts they hold, and table files such as CSV as tables. |
 | **Document set** | A folder of documents. A version reads the sets its generation picked. |
 | **Ontology** | The types, links and rules that describe your data, bound to one Helix database. |
@@ -131,7 +131,7 @@ generation attempt has a spending cap of its own.
     Connect Claude Code, Codex or another agent through the Helix MCP.
   </Card>
   <Card title="Send data from your app" icon="code" href="/foundry/data/api-sources">
-    Push pieces of data to an API source.
+    Push JSON records from your own code.
   </Card>
   <Card title="Run a pilot" icon="flag-checkered" href="/foundry/use-cases/run-a-pilot">
     Answer five business questions on your own data.
