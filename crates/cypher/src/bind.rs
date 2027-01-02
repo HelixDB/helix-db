@@ -7,11 +7,16 @@ use std::ops::ControlFlow;
 
 type Scope = BTreeMap<String, r::Slot>;
 
-/// Borrow an input scope or a projection overlay. Projection aliases take
+/// Borrow a clause scope or a projection overlay. Projection aliases take
 /// precedence, while DISTINCT/aggregation can restrict visibility to outputs.
 #[derive(Clone, Copy)]
 enum ScopeRef<'a> {
     Single(&'a Scope),
+    CreateProperties {
+        binder: &'a Binder,
+        first_new_binding: usize,
+        target: r::Slot,
+    },
     Overlay {
         primary: &'a Scope,
         fallback: &'a Scope,
@@ -20,13 +25,28 @@ enum ScopeRef<'a> {
 impl<'a> ScopeRef<'a> {
     fn aggregate_input(self) -> Self {
         match self {
-            Self::Single(_) => self,
+            Self::Single(_) | Self::CreateProperties { .. } => self,
             Self::Overlay { fallback, .. } => Self::Single(fallback),
         }
     }
     fn get(self, name: &str) -> Option<&'a r::Slot> {
         match self {
             Self::Single(scope) => scope.get(name),
+            Self::CreateProperties {
+                binder,
+                first_new_binding,
+                target,
+            } => binder.scope.get(name).filter(|&&slot| {
+                if (slot.0 as usize) < first_new_binding {
+                    return true;
+                }
+                // CREATE stages all nodes, then relationships, then paths.
+                // Slot order reflects staging order only within each kind.
+                let kind = binder.bindings[slot.0 as usize].kind;
+                let target_kind = binder.bindings[target.0 as usize].kind;
+                (kind == target_kind && slot < target)
+                    || (kind == r::BindingType::Node && target_kind == r::BindingType::Relationship)
+            }),
             Self::Overlay { primary, fallback } => primary.get(name).or_else(|| fallback.get(name)),
         }
     }
@@ -879,13 +899,24 @@ impl Binder {
                 });
             }
         }
+        let property_scope = |target| {
+            if create {
+                ScopeRef::CreateProperties {
+                    binder: self,
+                    first_new_binding,
+                    target,
+                }
+            } else {
+                ScopeRef::Single(&self.scope)
+            }
+        };
         let nodes = nodes
             .into_iter()
             .map(|(slot, node)| {
                 Ok(r::NodePattern {
                     slot,
                     label: node.labels.first().cloned(),
-                    properties: self.properties(&node.properties)?,
+                    properties: self.properties(&node.properties, property_scope(slot))?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -898,7 +929,7 @@ impl Binder {
                     to,
                     direction: rel.direction,
                     types: rel.types.clone(),
-                    properties: self.properties(&rel.properties)?,
+                    properties: self.properties(&rel.properties, property_scope(slot))?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -909,7 +940,11 @@ impl Binder {
         })
     }
 
-    fn properties(&self, properties: &[(String, s::Expr)]) -> Result<Vec<(String, r::Expression)>> {
+    fn properties(
+        &self,
+        properties: &[(String, s::Expr)],
+        scope: ScopeRef<'_>,
+    ) -> Result<Vec<(String, r::Expression)>> {
         let mut names = BTreeSet::new();
         properties
             .iter()
@@ -921,10 +956,7 @@ impl Binder {
                         "duplicate property key",
                     ));
                 }
-                Ok((
-                    name.clone(),
-                    self.expression(e, ScopeRef::Single(&self.scope), false)?,
-                ))
+                Ok((name.clone(), self.expression(e, scope, false)?))
             })
             .collect()
     }
