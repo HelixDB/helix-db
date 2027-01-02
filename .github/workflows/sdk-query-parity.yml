@@ -121,14 +121,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
+      # The generator rarely changes, so cache the binary alone (a few MB).
+      # bindings/uniffi-bindgen is its own workspace with its own lock file, so
+      # its sources and the toolchain are a complete key. Only main saves it.
+      - name: Restore Go embedded binding generator
+        id: go-bindgen
+        uses: actions/cache/restore@v4
         with:
-          workspaces: |
-            . -> target
-            bindings/uniffi-bindgen -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          path: bindings/uniffi-bindgen/target/debug/helixdb-uniffi-bindgen-go
+          key: uniffi-bindgen-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'bindings/uniffi-bindgen/**', '!bindings/uniffi-bindgen/target/**') }}
       - name: Add Linux compiler swap
-        if: runner.os == 'Linux'
+        if: steps.go-bindgen.outputs.cache-hit != 'true'
         run: |
           swap_file="$RUNNER_TEMP/helix-uniffi-bindgen.swap"
           sudo fallocate -l 4G "$swap_file"
@@ -137,15 +140,17 @@ jobs:
           sudo swapon "$swap_file"
           free -h
       - name: Fetch locked generator dependencies
+        if: steps.go-bindgen.outputs.cache-hit != 'true'
         run: cargo fetch --locked --manifest-path bindings/uniffi-bindgen/Cargo.toml
       - name: Build Go embedded binding generator
+        if: steps.go-bindgen.outputs.cache-hit != 'true'
         run: >-
           cargo build --locked
           --manifest-path bindings/uniffi-bindgen/Cargo.toml
           --no-default-features --features go
           --bin helixdb-uniffi-bindgen-go
       - name: Remove Linux compiler swap
-        if: always() && runner.os == 'Linux'
+        if: always() && steps.go-bindgen.outputs.cache-hit != 'true'
         run: |
           swap_file="$RUNNER_TEMP/helix-uniffi-bindgen.swap"
           if sudo swapon --show=NAME --noheadings | grep -Fxq "$swap_file"; then
@@ -154,6 +159,12 @@ jobs:
           if test -f "$swap_file"; then
             sudo unlink "$swap_file"
           fi
+      - name: Save Go embedded binding generator
+        if: steps.go-bindgen.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: bindings/uniffi-bindgen/target/debug/helixdb-uniffi-bindgen-go
+          key: ${{ steps.go-bindgen.outputs.cache-primary-key }}
       - name: Package Go embedded binding generator
         run: |
           mkdir -p embedded-go-generator-artifact

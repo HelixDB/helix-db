@@ -1,5 +1,8 @@
 name: Cloud launch nightly
 
+# No job here uses rust-cache: these builds run while nobody waits, and their
+# entries would push the pull-request caches out of the full repository cache.
+
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -23,7 +26,7 @@ jobs:
   planner-matrix:
     name: Planner matrix shard ${{ matrix.shard }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -31,9 +34,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run complete normalized planner shard
         env:
           HELIX_PLANNER_SHARD_COUNT: "4"
@@ -67,8 +67,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz@0.13.2
-      # No rust-cache: the sanitizer build only runs nightly, and its target
-      # directory would push PR caches out of the full repository cache.
       # The sanitized binaries are 300-700 MB, too large for GNU ld's aarch64
       # branches ("relocation truncated to fit: R_AARCH64_CALL26"), so link
       # with the toolchain's rust-lld, which inserts range-extension thunks.
@@ -181,9 +179,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Oversized V4 bitmap cleanup and reopen
         run: >-
           cargo test -p db
@@ -201,9 +196,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Writers, readers, builds, and publication under compaction and restarts
         env:
           SOAK_SEEDS: "4"
@@ -229,13 +221,10 @@ jobs:
   vector-lifecycle:
     name: Bounded 8k vector lifecycle
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Public vector create, search, drop, and residue contract
         run: >-
           cargo test --release -p db --features production-scale

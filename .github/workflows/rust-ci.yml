@@ -46,6 +46,10 @@ on:
       - "sdks/rust/**"
       - "sdks/typescript/**"
       - "tools/**"
+  # Early on Monday, so main saves the new week's caches before pull requests
+  # look for them (see "Name the cache week").
+  schedule:
+    - cron: "10 0 * * 1"
   workflow_dispatch:
   workflow_call:
 
@@ -99,8 +103,16 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
+      # When Cargo.toml or Cargo.lock differ from main's, rust-cache deletes
+      # every restored file older than a week, and a cache hit on main never
+      # refreshes an entry, so the dependencies were all rebuilt (about 90 s).
+      # A new entry each ISO week never gets that old. Only the jobs that can
+      # set the pull request's time do this.
+      - name: Name the cache week
+        run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v0-rust-${{ env.CACHE_WEEK }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
       # Bench targets have custom harnesses that nextest cannot list; the
@@ -161,10 +173,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Name the cache week
+        run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
       # The legs build the same thing and share the job's one cache entry
       # (the key names the job, not the matrix), so only the first saves it.
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v0-rust-${{ env.CACHE_WEEK }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
       - uses: taiki-e/install-action@nextest
       # The archive skips targets whose required features are off. List every
@@ -193,10 +208,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+      # No rust-cache: a cold build still finishes well before the unit tests,
+      # and this was the largest entry in the full repository cache.
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --workspace --doc
       - run: scripts/planner-normalized-corpus.sh
 
@@ -251,8 +265,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Name the cache week
+        run: echo "CACHE_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v0-rust-${{ env.CACHE_WEEK }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Benchmark unit tests
         run: >-

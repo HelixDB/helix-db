@@ -20,6 +20,9 @@ RUN apt-get update \
 
 COPY . .
 
+# The shipped profile (see Cargo.toml). Pull-request CI passes `release` to
+# skip its link-time optimization.
+ARG HELIX_CARGO_PROFILE=dist
 # Benchmark builds only: `docker-image/build.sh --async-index-benchmark`.
 ARG HELIX_CARGO_FEATURES=""
 # Commit the server reports in its telemetry version. Release tags are applied
@@ -29,8 +32,8 @@ ARG HELIX_BUILD_COMMIT=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
-    cargo build --locked --profile dist --package server --bin server --features "${HELIX_CARGO_FEATURES}" \
-    && cp target/dist/server /tmp/helix-server \
+    cargo build --locked --profile "${HELIX_CARGO_PROFILE}" --package server --bin server --features "${HELIX_CARGO_FEATURES}" \
+    && cp "target/${HELIX_CARGO_PROFILE}/server" /tmp/helix-server \
     && readelf -l /tmp/helix-server \
         | grep -Eq '/(lib/ld-linux-aarch64\.so\.1|lib64/ld-linux-x86-64\.so\.2)' \
     && ! readelf -l /tmp/helix-server | grep -qi musl \

@@ -26,9 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No rust-cache: an entry for this on-demand build would push the
+      # pull-request caches out of the full repository cache.
       - name: Build the isolated public vector lifecycle
         run: |
           test_binary="$(

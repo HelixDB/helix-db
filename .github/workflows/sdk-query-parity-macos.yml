@@ -1,12 +1,9 @@
 name: SDK query parity macOS
 
+# Runs after merge, weekly, and on demand, not on pull requests: a cold build
+# takes up to an hour, and sdk-query-parity.yml runs the same parity scripts on
+# Linux ARM for every matching pull request.
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/sdk-query-parity-macos.yml"
-      - "bindings/uniffi/**"
-      - "bindings/uniffi-bindgen/**"
-      - "sdks/**"
   push:
     branches: [main]
     paths:
@@ -22,8 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: sdk-query-parity-macos-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: sdk-query-parity-macos-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   # Labels OSS telemetry from this workflow's Helix processes as internal.
@@ -65,7 +62,7 @@ jobs:
       # The Go generator rarely changes and takes 30-60 min to build cold at
       # one job, so cache the binary alone (tens of MB). bindings/uniffi-bindgen
       # is its own workspace with its own lock file, so its sources and the
-      # toolchain are a complete key. PR runs only read the entry.
+      # toolchain are a complete key. Only main saves the entry.
       - name: Restore Go embedded binding generator
         id: go-bindgen
         uses: actions/cache/restore@v4
